@@ -1184,13 +1184,17 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			}
 			return
 		}
+		accessMode := arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO
+		if strings.EqualFold(strFromMap(spec, "access_mode"), "RWX") {
+			accessMode = arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
+		}
 		s.store.UpsertVolume(&arkv1.Volume{
 			Id:                op.TargetName,
 			TenantId:          tenant,
 			Name:              op.TargetName,
 			PoolName:          strFromMap(spec, "pool_name"),
 			SizeGib:           uint64(intFromMap(spec, "size_gib")),
-			AccessMode:        arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO,
+			AccessMode:        accessMode,
 			Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
 			ImportProgressPct: 100,
 			CreatedAt:         timestamppb.Now(),
@@ -1351,12 +1355,16 @@ func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1
 		actType = arkv1.ActionType_ACTION_TYPE_CREATE_VOLUME
 	}
 	kindName := adapters.KindDisplayName(op.Kind)
+	summary := fmt.Sprintf("%s %s %s", badge, kindName, op.TargetName)
+	if cidr := strFromMap(spec, "cidr_block"); cidr != "" {
+		summary = fmt.Sprintf("%s (%s)", summary, cidr)
+	}
 	return &arkv1.ActionItem{
 		ActionType: actType,
 		BadgeLabel: badge + " " + strings.ToUpper(kindName),
 		TargetKind: kindName,
 		TargetName: op.TargetName,
-		Summary:    fmt.Sprintf("%s %s %s (%v)", badge, kindName, op.TargetName, strFromMap(spec, "cidr_block")),
+		Summary:    summary,
 		StateLabel: "Applied",
 	}
 }
