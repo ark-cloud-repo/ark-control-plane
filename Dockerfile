@@ -1,4 +1,5 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:1-alpine AS builder
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY ark-proto/gen/go ./ark-proto/gen/go
 COPY ark-control-plane/go.mod ark-control-plane/go.sum ./ark-control-plane/

@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: apiserver
-          image: ghcr.io/ark-cloud-os/ark-control-plane:latest
+          image: ghcr.io/ark-cloud-repo/ark-control-plane:latest
           imagePullPolicy: IfNotPresent
           args:
             - --mode=kubernetes
