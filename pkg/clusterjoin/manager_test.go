@@ -125,8 +125,13 @@ func TestTokenTTLPruningAndRoleProfiles(t *testing.T) {
 		if parsed.Cluster.Network.CNI.Name != "none" {
 			t.Fatalf("expected cni none, got %q", parsed.Cluster.Network.CNI.Name)
 		}
-		if len(parsed.Machine.Kubelet.ExtraMounts) != 4 {
-			t.Fatalf("expected 4 kube-ovn extraMounts, got %d", len(parsed.Machine.Kubelet.ExtraMounts))
+		if len(parsed.Machine.Kubelet.ExtraMounts) != 7 {
+			t.Fatalf("expected 7 kube-ovn extraMounts, got %d", len(parsed.Machine.Kubelet.ExtraMounts))
+		}
+		for _, m := range parsed.Machine.Kubelet.ExtraMounts {
+			if m.Source != "/etc/cni/net.d" && (len(m.Source) < 5 || m.Source[:5] != "/var/") {
+				t.Fatalf("mount source %q is not writable under Talos immutable rootfs", m.Source)
+			}
 		}
 		if tc.wantAllowSched != nil {
 			if parsed.Cluster.AllowSchedulingOnControlPlanes == nil || *parsed.Cluster.AllowSchedulingOnControlPlanes != *tc.wantAllowSched {
