@@ -1,0 +1,1449 @@
+package cache
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const DefaultTenant = "prod-core"
+
+type Store struct {
+	mu                sync.RWMutex
+	singleNodeCluster bool
+	workloads         map[string]*arkv1.Workload
+	vpcs              map[string]*arkv1.Vpc
+	subnets           map[string]*arkv1.Subnet
+	volumes           map[string]*arkv1.Volume
+	snapshots         map[string]*arkv1.VolumeSnapshot
+	pools             map[string]*arkv1.StoragePool
+	nodes             map[string]*arkv1.Node
+	plugins           map[string]*arkv1.PluginManifest
+	activities        []*arkv1.ActivityEvent
+
+	ipMu    sync.Mutex
+	ipLocks map[string]string
+
+	broker *Broker
+}
+
+type Broker struct {
+	mu           sync.Mutex
+	workloadSubs map[uint64]chan *arkv1.WatchWorkloadsResponse
+	topologySubs map[uint64]chan *arkv1.WatchTopologyResponse
+	storageSubs  map[uint64]chan *arkv1.WatchStorageResponse
+	activitySubs map[uint64]chan *arkv1.WatchActivitiesResponse
+	pluginSubs   map[uint64]chan *arkv1.WatchPluginsResponse
+	upgradeSubs  map[uint64]chan *arkv1.WatchNodeUpgradeResponse
+	nextID       uint64
+}
+
+func newBroker() *Broker {
+	return &Broker{
+		workloadSubs: make(map[uint64]chan *arkv1.WatchWorkloadsResponse),
+		topologySubs: make(map[uint64]chan *arkv1.WatchTopologyResponse),
+		storageSubs:  make(map[uint64]chan *arkv1.WatchStorageResponse),
+		activitySubs: make(map[uint64]chan *arkv1.WatchActivitiesResponse),
+		pluginSubs:   make(map[uint64]chan *arkv1.WatchPluginsResponse),
+		upgradeSubs:  make(map[uint64]chan *arkv1.WatchNodeUpgradeResponse),
+	}
+}
+
+func NewStore(singleNode bool) *Store {
+	return &Store{
+		singleNodeCluster: singleNode,
+		workloads:         make(map[string]*arkv1.Workload),
+		vpcs:              make(map[string]*arkv1.Vpc),
+		subnets:           make(map[string]*arkv1.Subnet),
+		volumes:           make(map[string]*arkv1.Volume),
+		snapshots:         make(map[string]*arkv1.VolumeSnapshot),
+		pools:             make(map[string]*arkv1.StoragePool),
+		nodes:             make(map[string]*arkv1.Node),
+		plugins:           make(map[string]*arkv1.PluginManifest),
+		ipLocks:           make(map[string]string),
+		broker:            newBroker(),
+	}
+}
+
+func (s *Store) SingleNodeCluster() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.singleNodeCluster
+}
+
+func (s *Store) ReserveIP(ip, owner string) error {
+	if strings.TrimSpace(ip) == "" {
+		return nil
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	if existing, ok := s.ipLocks[ip]; ok && existing != owner {
+		return fmt.Errorf("ip %s already allocated to %s", ip, existing)
+	}
+	s.ipLocks[ip] = owner
+	return nil
+}
+
+func (s *Store) ReleaseIP(ip, owner string) {
+	if strings.TrimSpace(ip) == "" {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	if owner == "" || s.ipLocks[ip] == owner {
+		delete(s.ipLocks, ip)
+	}
+}
+
+func (s *Store) ReleaseIPsByOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	for ip, lockedOwner := range s.ipLocks {
+		if lockedOwner == owner {
+			delete(s.ipLocks, ip)
+		}
+	}
+}
+
+func (s *Store) HasIP(ip string) (string, bool) {
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	owner, ok := s.ipLocks[ip]
+	return owner, ok
+}
+
+func (s *Store) ListIPs() map[string]string {
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	out := make(map[string]string, len(s.ipLocks))
+	for k, v := range s.ipLocks {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) ListWorkloads(tenant string, kind arkv1.WorkloadKind, query string) []*arkv1.Workload {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]*arkv1.Workload, 0, len(s.workloads))
+	for _, w := range s.workloads {
+		if tenant != "" && w.TenantId != tenant {
+			continue
+		}
+		if kind != arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED && w.Kind != kind {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(w.Name), q) && !strings.Contains(strings.ToLower(w.Id), q) {
+			continue
+		}
+		out = append(out, proto.Clone(w).(*arkv1.Workload))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetWorkload(tenant, id string) (*arkv1.Workload, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, w := range s.workloads {
+		if (tenant == "" || w.TenantId == tenant) && (w.Id == id || w.Name == id) {
+			return proto.Clone(w).(*arkv1.Workload), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) UpsertWorkload(w *arkv1.Workload) {
+	clone := proto.Clone(w).(*arkv1.Workload)
+	s.mu.Lock()
+	s.workloads[clone.Id] = clone
+	s.recomputeSubnetCountsLocked()
+	s.recomputeNodeCountsLocked()
+	s.mu.Unlock()
+	s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, clone, "")
+	if clone.Relations != nil {
+		s.PublishTopology(clone.TenantId, clone.Relations.VpcId)
+	}
+}
+
+func (s *Store) DeleteWorkload(id string) bool {
+	s.mu.Lock()
+	w, ok := s.workloads[id]
+	if ok {
+		delete(s.workloads, id)
+		s.recomputeSubnetCountsLocked()
+		s.recomputeNodeCountsLocked()
+	}
+	s.mu.Unlock()
+	if ok {
+		s.ReleaseIPsByOwner(w.Id)
+		s.ReleaseIPsByOwner(w.Name)
+		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, w.Id)
+		if w.Relations != nil {
+			s.PublishTopology(w.TenantId, w.Relations.VpcId)
+		}
+	}
+	return ok
+}
+
+func (s *Store) ListVpcs(tenant string) []*arkv1.Vpc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.Vpc, 0, len(s.vpcs))
+	for _, v := range s.vpcs {
+		if tenant != "" && v.TenantId != tenant {
+			continue
+		}
+		out = append(out, proto.Clone(v).(*arkv1.Vpc))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetVpc(tenant, id string) (*arkv1.Vpc, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, v := range s.vpcs {
+		if (tenant == "" || v.TenantId == tenant) && (v.Id == id || v.Name == id) {
+			return proto.Clone(v).(*arkv1.Vpc), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) UpsertVpc(v *arkv1.Vpc) {
+	clone := proto.Clone(v).(*arkv1.Vpc)
+	s.mu.Lock()
+	s.vpcs[clone.Id] = clone
+	s.mu.Unlock()
+	s.PublishTopology(clone.TenantId, clone.Id)
+}
+
+func (s *Store) DeleteVpc(id string) bool {
+	s.mu.Lock()
+	v, ok := s.vpcs[id]
+	if ok {
+		delete(s.vpcs, id)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.PublishTopology(v.TenantId, v.Id)
+	}
+	return ok
+}
+
+func (s *Store) ListSubnets(tenant, vpcID string) []*arkv1.Subnet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.Subnet, 0, len(s.subnets))
+	for _, sub := range s.subnets {
+		if tenant != "" && sub.TenantId != tenant {
+			continue
+		}
+		if vpcID != "" && sub.VpcId != vpcID {
+			continue
+		}
+		out = append(out, proto.Clone(sub).(*arkv1.Subnet))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetSubnet(tenant, id string) (*arkv1.Subnet, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, sub := range s.subnets {
+		if (tenant == "" || sub.TenantId == tenant) && (sub.Id == id || sub.Name == id) {
+			return proto.Clone(sub).(*arkv1.Subnet), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) UpsertSubnet(sub *arkv1.Subnet) {
+	clone := proto.Clone(sub).(*arkv1.Subnet)
+	s.mu.Lock()
+	s.subnets[clone.Id] = clone
+	s.recomputeSubnetCountsLocked()
+	s.mu.Unlock()
+	s.PublishTopology(clone.TenantId, clone.VpcId)
+}
+
+func (s *Store) DeleteSubnet(id string) bool {
+	s.mu.Lock()
+	sub, ok := s.subnets[id]
+	if ok {
+		delete(s.subnets, id)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.PublishTopology(sub.TenantId, sub.VpcId)
+	}
+	return ok
+}
+
+func (s *Store) ListStoragePools() []*arkv1.StoragePool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.StoragePool, 0, len(s.pools))
+	for _, p := range s.pools {
+		out = append(out, proto.Clone(p).(*arkv1.StoragePool))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetStoragePool(name string) (*arkv1.StoragePool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.pools[name]
+	if !ok {
+		return nil, false
+	}
+	return proto.Clone(p).(*arkv1.StoragePool), true
+}
+
+func (s *Store) ListVolumes(tenant string) []*arkv1.Volume {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.Volume, 0, len(s.volumes))
+	for _, v := range s.volumes {
+		if tenant != "" && v.TenantId != tenant {
+			continue
+		}
+		out = append(out, proto.Clone(v).(*arkv1.Volume))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetVolume(tenant, id string) (*arkv1.Volume, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, v := range s.volumes {
+		if (tenant == "" || v.TenantId == tenant) && (v.Id == id || v.Name == id) {
+			return proto.Clone(v).(*arkv1.Volume), true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) UpsertVolume(v *arkv1.Volume) {
+	clone := proto.Clone(v).(*arkv1.Volume)
+	s.mu.Lock()
+	s.volumes[clone.Id] = clone
+	s.mu.Unlock()
+	s.PublishStorage(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, clone, "")
+}
+
+func (s *Store) DeleteVolume(id string) bool {
+	s.mu.Lock()
+	_, ok := s.volumes[id]
+	if ok {
+		delete(s.volumes, id)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.PublishStorage(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, id)
+	}
+	return ok
+}
+
+func (s *Store) UpsertSnapshot(snap *arkv1.VolumeSnapshot) {
+	clone := proto.Clone(snap).(*arkv1.VolumeSnapshot)
+	s.mu.Lock()
+	s.snapshots[clone.Id] = clone
+	s.mu.Unlock()
+}
+
+func (s *Store) ListNodes() []*arkv1.Node {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.Node, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		out = append(out, proto.Clone(n).(*arkv1.Node))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (s *Store) GetNode(name string) (*arkv1.Node, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.nodes[name]
+	if !ok {
+		return nil, false
+	}
+	return proto.Clone(n).(*arkv1.Node), true
+}
+
+func (s *Store) UpsertNode(n *arkv1.Node) {
+	clone := proto.Clone(n).(*arkv1.Node)
+	s.mu.Lock()
+	s.nodes[clone.Name] = clone
+	s.mu.Unlock()
+}
+
+func (s *Store) ListPlugins() []*arkv1.PluginManifest {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*arkv1.PluginManifest, 0, len(s.plugins))
+	for _, p := range s.plugins {
+		out = append(out, proto.Clone(p).(*arkv1.PluginManifest))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
+	return out
+}
+
+func (s *Store) GetPlugin(id string) (*arkv1.PluginManifest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.plugins[id]
+	if !ok {
+		return nil, false
+	}
+	return proto.Clone(p).(*arkv1.PluginManifest), true
+}
+
+func (s *Store) UpsertPlugin(p *arkv1.PluginManifest) {
+	clone := proto.Clone(p).(*arkv1.PluginManifest)
+	s.mu.Lock()
+	s.plugins[clone.Id] = clone
+	s.mu.Unlock()
+	s.PublishPlugin(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, clone)
+}
+
+func (s *Store) RecordActivity(ev *arkv1.ActivityEvent) {
+	if ev == nil {
+		return
+	}
+	clone := proto.Clone(ev).(*arkv1.ActivityEvent)
+	s.mu.Lock()
+	s.activities = append([]*arkv1.ActivityEvent{clone}, s.activities...)
+	s.mu.Unlock()
+	s.PublishActivity(clone)
+}
+
+func (s *Store) ListActivities(tenant, query string, filter arkv1.ActionType, limit uint32) []*arkv1.ActivityEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []*arkv1.ActivityEvent
+	for _, ev := range s.activities {
+		if tenant != "" && ev.TenantId != tenant {
+			continue
+		}
+		if filter != arkv1.ActionType_ACTION_TYPE_UNSPECIFIED {
+			matched := false
+			for _, a := range ev.Actions {
+				if a.ActionType == filter {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if q != "" {
+			haystack := strings.ToLower(ev.Title + " " + ev.Actor + " " + ev.Id)
+			for _, a := range ev.Actions {
+				haystack += " " + strings.ToLower(a.TargetName+" "+a.TargetKind+" "+a.Summary)
+			}
+			if !strings.Contains(haystack, q) {
+				continue
+			}
+		}
+		out = append(out, proto.Clone(ev).(*arkv1.ActivityEvent))
+		if limit > 0 && len(out) >= int(limit) {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	topo := &arkv1.NetworkTopology{}
+	includedVpcs := make(map[string]bool)
+	for _, v := range s.vpcs {
+		if tenant != "" && v.TenantId != tenant {
+			continue
+		}
+		if vpcID != "" && v.Id != vpcID {
+			continue
+		}
+		includedVpcs[v.Id] = true
+		topo.Nodes = append(topo.Nodes, &arkv1.TopologyNode{
+			Id:            v.Id,
+			Kind:          "vpc",
+			Label:         v.Name,
+			PrimaryAddr:   v.CidrBlock,
+			SecondaryAddr: v.RouterName,
+			Status:        "Synced",
+			Metadata: map[string]string{
+				"vni": fmt.Sprintf("%d", v.Vni),
+				"mtu": fmt.Sprintf("%d", v.Mtu),
+			},
+		})
+	}
+	includedSubnets := make(map[string]bool)
+	for _, sub := range s.subnets {
+		if tenant != "" && sub.TenantId != tenant {
+			continue
+		}
+		if vpcID != "" && sub.VpcId != vpcID {
+			continue
+		}
+		includedSubnets[sub.Id] = true
+		topo.Nodes = append(topo.Nodes, &arkv1.TopologyNode{
+			Id:            sub.Id,
+			Kind:          "subnet",
+			Label:         sub.Name,
+			PrimaryAddr:   sub.CidrBlock,
+			SecondaryAddr: sub.GatewayIp,
+			Status:        "Synced",
+			Metadata: map[string]string{
+				"vlan": fmt.Sprintf("%d", sub.VlanId),
+				"nat":  fmt.Sprintf("%v", sub.NatOutgoing),
+			},
+		})
+		if includedVpcs[sub.VpcId] {
+			topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
+				Id:       fmt.Sprintf("edge-%s-%s", sub.VpcId, sub.Id),
+				SourceId: sub.VpcId,
+				TargetId: sub.Id,
+				Label:    fmt.Sprintf("VLAN %d", sub.VlanId),
+			})
+		}
+	}
+	for _, w := range s.workloads {
+		if tenant != "" && w.TenantId != tenant {
+			continue
+		}
+		if w.Spec == nil {
+			continue
+		}
+		primaryIP := ""
+		floatingIP := ""
+		connected := false
+		for _, nic := range w.Spec.Nics {
+			if primaryIP == "" {
+				primaryIP = nic.IpAddress
+			}
+			if floatingIP == "" {
+				floatingIP = nic.FloatingIp
+			}
+			if includedSubnets[nic.SubnetId] {
+				connected = true
+				topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
+					Id:       fmt.Sprintf("edge-%s-%s-%s", nic.SubnetId, w.Id, nic.NicName),
+					SourceId: nic.SubnetId,
+					TargetId: w.Id,
+					Label:    nic.IpAddress,
+				})
+			}
+		}
+		if vpcID != "" && !connected {
+			continue
+		}
+		kindStr := "vm"
+		if w.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+			kindStr = "pod"
+		}
+		topo.Nodes = append(topo.Nodes, &arkv1.TopologyNode{
+			Id:            w.Id,
+			Kind:          kindStr,
+			Label:         w.Name,
+			PrimaryAddr:   primaryIP,
+			SecondaryAddr: floatingIP,
+			Status:        w.Status.String(),
+		})
+	}
+	sort.Slice(topo.Nodes, func(i, j int) bool { return topo.Nodes[i].Id < topo.Nodes[j].Id })
+	sort.Slice(topo.Edges, func(i, j int) bool { return topo.Edges[i].Id < topo.Edges[j].Id })
+	return topo
+}
+
+func (s *Store) SubscribeWorkloads(ctx context.Context) <-chan *arkv1.WatchWorkloadsResponse {
+	ch := make(chan *arkv1.WatchWorkloadsResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.workloadSubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.workloadSubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishWorkload(evType arkv1.WatchEventType, w *arkv1.Workload, deletedID string) {
+	var clone *arkv1.Workload
+	if w != nil {
+		clone = proto.Clone(w).(*arkv1.Workload)
+	}
+	msg := &arkv1.WatchWorkloadsResponse{
+		EventType: evType,
+		Workload:  clone,
+		DeletedId: deletedID,
+	}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.workloadSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) SubscribeTopology(ctx context.Context) <-chan *arkv1.WatchTopologyResponse {
+	ch := make(chan *arkv1.WatchTopologyResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.topologySubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.topologySubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishTopology(tenantID, vpcID string) {
+	topo := s.BuildTopology(tenantID, vpcID)
+	msg := &arkv1.WatchTopologyResponse{Topology: topo}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.topologySubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) SubscribeStorage(ctx context.Context) <-chan *arkv1.WatchStorageResponse {
+	ch := make(chan *arkv1.WatchStorageResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.storageSubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.storageSubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishStorage(evType arkv1.WatchEventType, v *arkv1.Volume, deletedID string) {
+	var clone *arkv1.Volume
+	if v != nil {
+		clone = proto.Clone(v).(*arkv1.Volume)
+	}
+	msg := &arkv1.WatchStorageResponse{
+		EventType: evType,
+		Volume:    clone,
+		DeletedId: deletedID,
+	}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.storageSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) SubscribeActivities(ctx context.Context) <-chan *arkv1.WatchActivitiesResponse {
+	ch := make(chan *arkv1.WatchActivitiesResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.activitySubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.activitySubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishActivity(ev *arkv1.ActivityEvent) {
+	if ev == nil {
+		return
+	}
+	msg := &arkv1.WatchActivitiesResponse{Event: proto.Clone(ev).(*arkv1.ActivityEvent)}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.activitySubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) SubscribePlugins(ctx context.Context) <-chan *arkv1.WatchPluginsResponse {
+	ch := make(chan *arkv1.WatchPluginsResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.pluginSubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.pluginSubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishPlugin(evType arkv1.WatchEventType, p *arkv1.PluginManifest) {
+	if p == nil {
+		return
+	}
+	msg := &arkv1.WatchPluginsResponse{
+		EventType: evType,
+		Plugin:    proto.Clone(p).(*arkv1.PluginManifest),
+	}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.pluginSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) SubscribeNodeUpgrade(ctx context.Context) <-chan *arkv1.WatchNodeUpgradeResponse {
+	ch := make(chan *arkv1.WatchNodeUpgradeResponse, 64)
+	s.broker.mu.Lock()
+	s.broker.nextID++
+	id := s.broker.nextID
+	s.broker.upgradeSubs[id] = ch
+	s.broker.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		s.broker.mu.Lock()
+		delete(s.broker.upgradeSubs, id)
+		close(ch)
+		s.broker.mu.Unlock()
+	}()
+	return ch
+}
+
+func (s *Store) PublishUpgradeEvent(ev *arkv1.UpgradeStatusEvent) {
+	if ev == nil {
+		return
+	}
+	msg := &arkv1.WatchNodeUpgradeResponse{Event: proto.Clone(ev).(*arkv1.UpgradeStatusEvent)}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	for _, ch := range s.broker.upgradeSubs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+}
+
+func (s *Store) Seed(ctx context.Context, engine *gitengine.Engine) error {
+	now := timestamppb.New(time.Now().UTC())
+
+	s.mu.Lock()
+	s.pools["ceph-nvme-block"] = &arkv1.StoragePool{
+		Name:        "ceph-nvme-block",
+		CsiDriver:   "rook-ceph.rbd.csi.ceph.com",
+		TotalBytes:  4 * 1024 * 1024 * 1024 * 1024,
+		UsedBytes:   320 * 1024 * 1024 * 1024,
+		SupportsRwx: false,
+		DefaultPool: true,
+	}
+	s.pools["longhorn-rwx"] = &arkv1.StoragePool{
+		Name:        "longhorn-rwx",
+		CsiDriver:   "driver.longhorn.io",
+		TotalBytes:  2 * 1024 * 1024 * 1024 * 1024,
+		UsedBytes:   120 * 1024 * 1024 * 1024,
+		SupportsRwx: true,
+		DefaultPool: false,
+	}
+
+	s.nodes["ark-node-01"] = &arkv1.Node{
+		Name:           "ark-node-01",
+		InternalIp:     "192.168.10.11",
+		TalosVersion:   "v1.9.1",
+		K8SVersion:     "v1.32.2",
+		ActiveSlot:     "A",
+		Roles:          []arkv1.NodeRole{arkv1.NodeRole_NODE_ROLE_CONTROLLER, arkv1.NodeRole_NODE_ROLE_NETWORK_GW, arkv1.NodeRole_NODE_ROLE_COMPUTE, arkv1.NodeRole_NODE_ROLE_STORAGE},
+		Ready:          true,
+		Cordoned:       false,
+		CpuCores:       32,
+		CpuUsedPercent: 28.5,
+		MemoryTotalMib: 131072,
+		MemoryUsedMib:  24576,
+		RunningVms:     3,
+		RunningPods:    2,
+	}
+
+	vpc := &arkv1.Vpc{
+		Id:         "prod-vpc",
+		TenantId:   DefaultTenant,
+		Name:       "prod-vpc",
+		CidrBlock:  "10.20.0.0/16",
+		RouterName: "prod-router",
+		Vni:        1001,
+		Mtu:        1450,
+		Synced:     true,
+	}
+	s.vpcs[vpc.Id] = vpc
+
+	subnetApp := &arkv1.Subnet{
+		Id:          "subnet-app",
+		TenantId:    DefaultTenant,
+		VpcId:       "prod-vpc",
+		Name:        "subnet-app",
+		CidrBlock:   "10.20.1.0/24",
+		GatewayIp:   "10.20.1.1",
+		VlanId:      20,
+		Mtu:         1450,
+		NatOutgoing: true,
+		TotalIps:    253,
+		Synced:      true,
+		Relations:   &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-app"},
+		SecurityRules: []*arkv1.SecurityRule{
+			{Id: "rule-https", Direction: arkv1.RuleDirection_RULE_DIRECTION_INGRESS, Verdict: arkv1.RuleVerdict_RULE_VERDICT_ALLOW, Protocol: "tcp", PortRange: "443", Cidr: "0.0.0.0/0", Description: "Allow HTTPS ingress"},
+		},
+	}
+	subnetDB := &arkv1.Subnet{
+		Id:          "subnet-db",
+		TenantId:    DefaultTenant,
+		VpcId:       "prod-vpc",
+		Name:        "subnet-db",
+		CidrBlock:   "10.20.2.0/24",
+		GatewayIp:   "10.20.2.1",
+		VlanId:      30,
+		Mtu:         1450,
+		NatOutgoing: false,
+		TotalIps:    253,
+		Synced:      true,
+		Relations:   &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-db"},
+		SecurityRules: []*arkv1.SecurityRule{
+			{Id: "rule-pg", Direction: arkv1.RuleDirection_RULE_DIRECTION_INGRESS, Verdict: arkv1.RuleVerdict_RULE_VERDICT_ALLOW, Protocol: "tcp", PortRange: "5432", Cidr: "10.20.1.0/24", Description: "Allow app subnet PostgreSQL"},
+		},
+	}
+	s.subnets[subnetApp.Id] = subnetApp
+	s.subnets[subnetDB.Id] = subnetDB
+
+	vols := []*arkv1.Volume{
+		{Id: "vol-api-boot", TenantId: DefaultTenant, Name: "vol-api-boot", PoolName: "ceph-nvme-block", SizeGib: 40, AccessMode: arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO, Status: arkv1.VolumeStatus_VOLUME_STATUS_IN_USE, AttachedWorkloadId: "api-gateway-01", ImportProgressPct: 100, CreatedAt: now, Relations: &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{"vol-api-boot"}}},
+		{Id: "vol-worker-boot", TenantId: DefaultTenant, Name: "vol-worker-boot", PoolName: "ceph-nvme-block", SizeGib: 80, AccessMode: arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO, Status: arkv1.VolumeStatus_VOLUME_STATUS_IN_USE, AttachedWorkloadId: "worker-node-01", ImportProgressPct: 100, CreatedAt: now, Relations: &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{"vol-worker-boot"}}},
+		{Id: "vol-pg-data", TenantId: DefaultTenant, Name: "vol-pg-data", PoolName: "ceph-nvme-block", SizeGib: 200, AccessMode: arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO, Status: arkv1.VolumeStatus_VOLUME_STATUS_IN_USE, AttachedWorkloadId: "postgres-primary", ImportProgressPct: 100, CreatedAt: now, Relations: &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{"vol-pg-data"}}},
+		{Id: "vol-redis-data", TenantId: DefaultTenant, Name: "vol-redis-data", PoolName: "longhorn-rwx", SizeGib: 20, AccessMode: arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX, Status: arkv1.VolumeStatus_VOLUME_STATUS_IN_USE, AttachedWorkloadId: "redis-cache", ImportProgressPct: 100, CreatedAt: now, Relations: &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{"vol-redis-data"}}},
+		{Id: "vol-shared-media", TenantId: DefaultTenant, Name: "vol-shared-media", PoolName: "longhorn-rwx", SizeGib: 500, AccessMode: arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX, Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100, CreatedAt: now, Relations: &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{"vol-shared-media"}}},
+	}
+	for _, vol := range vols {
+		s.volumes[vol.Id] = vol
+	}
+
+	workloads := []*arkv1.Workload{
+		{
+			Id: "api-gateway-01", TenantId: DefaultTenant, Name: "api-gateway-01",
+			Kind: arkv1.WorkloadKind_WORKLOAD_KIND_VM, Status: arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING, StatusDetail: "Healthy", NodeName: "ark-node-01", CreatedAt: now,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu: 4, MemoryMib: 8192, ImageRef: "ghcr.io/ark-cloud-os/ubuntu-24.04:latest",
+				Nics:    []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.1.10", MacAddress: "52:54:00:10:20:01", FloatingIp: "203.0.113.10", VlanId: 20}},
+				Volumes: []*arkv1.VolumeAttachment{{VolumeId: "vol-api-boot", StoragePool: "ceph-nvme-block", SizeGib: 40, MountPath: "/dev/vda", Bootable: true}},
+			},
+			Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 22.4, MemoryUsedMib: 3840, DiskIops: 420, NetRxBps: 1840000, NetTxBps: 2910000},
+			Relations: &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-app", NodeId: "ark-node-01", VolumeIds: []string{"vol-api-boot"}},
+		},
+		{
+			Id: "worker-node-01", TenantId: DefaultTenant, Name: "worker-node-01",
+			Kind: arkv1.WorkloadKind_WORKLOAD_KIND_VM, Status: arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING, StatusDetail: "Healthy", NodeName: "ark-node-01", CreatedAt: now,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu: 8, MemoryMib: 16384, ImageRef: "ghcr.io/ark-cloud-os/ubuntu-24.04:latest",
+				Nics:    []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.1.11", MacAddress: "52:54:00:10:20:02", VlanId: 20}},
+				Volumes: []*arkv1.VolumeAttachment{{VolumeId: "vol-worker-boot", StoragePool: "ceph-nvme-block", SizeGib: 80, MountPath: "/dev/vda", Bootable: true}},
+			},
+			Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 48.1, MemoryUsedMib: 11200, DiskIops: 980, NetRxBps: 4210000, NetTxBps: 3100000},
+			Relations: &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-app", NodeId: "ark-node-01", VolumeIds: []string{"vol-worker-boot"}},
+		},
+		{
+			Id: "postgres-primary", TenantId: DefaultTenant, Name: "postgres-primary",
+			Kind: arkv1.WorkloadKind_WORKLOAD_KIND_VM, Status: arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING, StatusDetail: "Healthy", NodeName: "ark-node-01", CreatedAt: now,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu: 8, MemoryMib: 32768, ImageRef: "ghcr.io/ark-cloud-os/debian-12:latest",
+				Nics:    []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-db", IpAddress: "10.20.2.10", MacAddress: "52:54:00:10:20:03", VlanId: 30}},
+				Volumes: []*arkv1.VolumeAttachment{{VolumeId: "vol-pg-data", StoragePool: "ceph-nvme-block", SizeGib: 200, MountPath: "/var/lib/postgresql", Bootable: true}},
+			},
+			Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 31.0, MemoryUsedMib: 21504, DiskIops: 2400, NetRxBps: 6100000, NetTxBps: 5900000},
+			Relations: &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-db", NodeId: "ark-node-01", VolumeIds: []string{"vol-pg-data"}},
+		},
+		{
+			Id: "redis-cache", TenantId: DefaultTenant, Name: "redis-cache",
+			Kind: arkv1.WorkloadKind_WORKLOAD_KIND_POD, Status: arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING, StatusDetail: "Ready 1/1", NodeName: "ark-node-01", CreatedAt: now,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu: 2, MemoryMib: 4096, ImageRef: "redis:7.4-alpine",
+				Nics:    []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.1.20", MacAddress: "52:54:00:10:20:04", VlanId: 20}},
+				Volumes: []*arkv1.VolumeAttachment{{VolumeId: "vol-redis-data", StoragePool: "longhorn-rwx", SizeGib: 20, MountPath: "/data"}},
+			},
+			Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 9.2, MemoryUsedMib: 1420, DiskIops: 110, NetRxBps: 980000, NetTxBps: 970000},
+			Relations: &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-app", NodeId: "ark-node-01", VolumeIds: []string{"vol-redis-data"}},
+		},
+		{
+			Id: "ingress-envoy", TenantId: DefaultTenant, Name: "ingress-envoy",
+			Kind: arkv1.WorkloadKind_WORKLOAD_KIND_POD, Status: arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING, StatusDetail: "Ready 1/1", NodeName: "ark-node-01", CreatedAt: now,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu: 2, MemoryMib: 2048, ImageRef: "envoyproxy/envoy:v1.32-latest",
+				Nics: []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.1.21", MacAddress: "52:54:00:10:20:05", FloatingIp: "203.0.113.11", VlanId: 20}},
+			},
+			Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 14.8, MemoryUsedMib: 896, DiskIops: 24, NetRxBps: 8400000, NetTxBps: 8100000},
+			Relations: &arkv1.ResourceRelations{VpcId: "prod-vpc", SubnetId: "subnet-app", NodeId: "ark-node-01"},
+		},
+	}
+	for _, w := range workloads {
+		s.workloads[w.Id] = w
+	}
+
+	s.plugins["ext-dns-dhcp"] = &arkv1.PluginManifest{
+		Id:                   "ext-dns-dhcp",
+		DisplayName:          "External DNS & DHCP",
+		Version:              "1.4.0",
+		Description:          "Automated CoreDNS & KEA DHCP lease synchronization for Ark tenant subnets.",
+		ChartRef:             "oci://ghcr.io/ark-cloud-os/charts/ext-dns-dhcp:1.4.0",
+		Status:               arkv1.PluginStatus_PLUGIN_STATUS_ACTIVE,
+		RequiredCapabilities: []string{"network.subnet.read", "network.dhcp.manage"},
+		ConfigJson:           `{"domain":"prod.ark.internal","leaseSeconds":3600}`,
+		UiHooks: &arkv1.PluginUiHooks{
+			SidebarMenu: []*arkv1.SidebarMenuHook{
+				{Id: "dns-zones", Label: "DNS & DHCP", Icon: "globe", RoutePath: "/plugins/ext-dns-dhcp", Order: 40},
+			},
+			InspectorTabs: []*arkv1.InspectorTabHook{
+				{Id: "subnet-leases", TargetDomain: "subnet", Label: "DHCP Leases", SchemaRef: "ark.plugins.dns.leases.v1"},
+			},
+			SettingsSchemaJson: `{"type":"object","properties":{"domain":{"type":"string"},"leaseSeconds":{"type":"integer"}}}`,
+		},
+	}
+	s.plugins["faas-kata"] = &arkv1.PluginManifest{
+		Id:                   "faas-kata",
+		DisplayName:          "Kata Serverless FaaS",
+		Version:              "0.9.2",
+		Description:          "MicroVM-isolated serverless functions powered by Kata Containers.",
+		ChartRef:             "oci://ghcr.io/ark-cloud-os/charts/faas-kata:0.9.2",
+		Status:               arkv1.PluginStatus_PLUGIN_STATUS_AVAILABLE,
+		RequiredCapabilities: []string{"workload.pod.create", "runtime.kata"},
+		ConfigJson:           `{"idleTimeoutSec":60}`,
+	}
+
+	s.recomputeSubnetCountsLocked()
+	s.recomputeNodeCountsLocked()
+	s.mu.Unlock()
+
+	for _, w := range workloads {
+		for _, nic := range w.Spec.Nics {
+			_ = s.ReserveIP(nic.IpAddress, w.Id)
+			if nic.FloatingIp != "" {
+				_ = s.ReserveIP(nic.FloatingIp, w.Id)
+			}
+		}
+	}
+
+	if engine == nil {
+		return nil
+	}
+	headRev, err := engine.HeadRevision()
+	if err != nil {
+		return err
+	}
+	if headRev != "" {
+		acts, err := engine.ListActivities("", "", arkv1.ActionType_ACTION_TYPE_UNSPECIFIED, 100)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.activities = acts
+		s.mu.Unlock()
+		return nil
+	}
+	return s.seedInitialCommits(ctx, engine, vpc, []*arkv1.Subnet{subnetApp, subnetDB}, vols, workloads)
+}
+
+func (s *Store) seedInitialCommits(
+	ctx context.Context,
+	engine *gitengine.Engine,
+	vpc *arkv1.Vpc,
+	subnets []*arkv1.Subnet,
+	vols []*arkv1.Volume,
+	workloads []*arkv1.Workload,
+) error {
+	var ops1 []gitengine.BundleOp
+	var actions1 []*arkv1.ActionItem
+
+	vpcPath, _ := adapters.ManifestPath(DefaultTenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpc.Name)
+	vpcYAML, err := adapters.BuildVpcYAML(DefaultTenant, vpc.Name, map[string]any{
+		"id": vpc.Id, "cidr_block": vpc.CidrBlock, "router_name": vpc.RouterName, "vni": vpc.Vni, "mtu": vpc.Mtu,
+	})
+	if err != nil {
+		return err
+	}
+	ops1 = append(ops1, gitengine.BundleOp{Path: vpcPath, Content: vpcYAML})
+	actions1 = append(actions1, &arkv1.ActionItem{
+		ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_NETWORK,
+		BadgeLabel: "CREATE VPC",
+		TargetKind: "Vpc",
+		TargetName: vpc.Name,
+		Summary:    fmt.Sprintf("Provisioned VPC %s (%s)", vpc.Name, vpc.CidrBlock),
+		StateLabel: "Synced",
+	})
+
+	for _, sub := range subnets {
+		p, _ := adapters.ManifestPath(DefaultTenant, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name)
+		y, yErr := adapters.BuildSubnetYAML(DefaultTenant, sub.Name, map[string]any{
+			"id": sub.Id, "vpc_id": sub.VpcId, "cidr_block": sub.CidrBlock, "gateway_ip": sub.GatewayIp, "vlan_id": sub.VlanId, "mtu": sub.Mtu, "nat_outgoing": sub.NatOutgoing,
+		})
+		if yErr != nil {
+			return yErr
+		}
+		ops1 = append(ops1, gitengine.BundleOp{Path: p, Content: y})
+		actions1 = append(actions1, &arkv1.ActionItem{
+			ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_NETWORK,
+			BadgeLabel: "CREATE SUBNET",
+			TargetKind: "Subnet",
+			TargetName: sub.Name,
+			Summary:    fmt.Sprintf("Created subnet %s (%s, VLAN %d)", sub.Name, sub.CidrBlock, sub.VlanId),
+			StateLabel: "Synced",
+		})
+	}
+
+	for _, vol := range vols {
+		p, _ := adapters.ManifestPath(DefaultTenant, arkv1.ResourceKind_RESOURCE_KIND_VOLUME, vol.Name)
+		y, yErr := adapters.BuildVolumeYAML(DefaultTenant, vol.Name, map[string]any{
+			"id": vol.Id, "pool_name": vol.PoolName, "size_gib": vol.SizeGib, "access_mode": vol.AccessMode.String(),
+		})
+		if yErr != nil {
+			return yErr
+		}
+		ops1 = append(ops1, gitengine.BundleOp{Path: p, Content: y})
+		actions1 = append(actions1, &arkv1.ActionItem{
+			ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_VOLUME,
+			BadgeLabel: "CREATE VOLUME",
+			TargetKind: "Volume",
+			TargetName: vol.Name,
+			Summary:    fmt.Sprintf("Provisioned %d GiB volume %s on %s", vol.SizeGib, vol.Name, vol.PoolName),
+			StateLabel: "Bound",
+		})
+	}
+
+	nodePath, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, "ark-node-01")
+	nodeYAML, err := adapters.BuildNodeRolesYAML("system", "ark-node-01", map[string]any{
+		"id": "ark-node-01", "roles": []string{"CONTROLLER", "NETWORK_GW", "COMPUTE", "STORAGE"},
+	})
+	if err != nil {
+		return err
+	}
+	ops1 = append(ops1, gitengine.BundleOp{Path: nodePath, Content: nodeYAML})
+
+	pluginPath, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, "ext-dns-dhcp")
+	pluginYAML, err := adapters.BuildPluginYAML("system", "ext-dns-dhcp", map[string]any{
+		"id": "ext-dns-dhcp", "status": "ACTIVE",
+	})
+	if err != nil {
+		return err
+	}
+	ops1 = append(ops1, gitengine.BundleOp{Path: pluginPath, Content: pluginYAML})
+
+	ev1, rev1, err := engine.CommitBundle(ctx, "admin@ark", "127.0.0.1", DefaultTenant, "Bootstrap core VPC, subnets, and CSI storage", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", &arkv1.ValidationTiming{PreflightUs: 180, DryRunMs: 11, ReconcileMs: 25}, actions1, ops1)
+	if err != nil {
+		return err
+	}
+
+	var ops2 []gitengine.BundleOp
+	var actions2 []*arkv1.ActionItem
+	for _, w := range workloads {
+		if w.Name == "postgres-primary" || w.Name == "redis-cache" {
+			op, act, err := workloadSeedEntry(w)
+			if err != nil {
+				return err
+			}
+			ops2 = append(ops2, op)
+			actions2 = append(actions2, act)
+		}
+	}
+	ev2, rev2, err := engine.CommitBundle(ctx, "admin@ark", "127.0.0.1", DefaultTenant, "Deploy data tier (postgres-primary, redis-cache)", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", &arkv1.ValidationTiming{PreflightUs: 210, DryRunMs: 14, ReconcileMs: 42}, actions2, ops2)
+	if err != nil {
+		return err
+	}
+
+	var ops3 []gitengine.BundleOp
+	var actions3 []*arkv1.ActionItem
+	for _, w := range workloads {
+		if w.Name != "postgres-primary" && w.Name != "redis-cache" {
+			op, act, err := workloadSeedEntry(w)
+			if err != nil {
+				return err
+			}
+			ops3 = append(ops3, op)
+			actions3 = append(actions3, act)
+		}
+	}
+	ev3, rev3, err := engine.CommitBundle(ctx, "admin@ark", "127.0.0.1", DefaultTenant, "Deploy application workloads (api-gateway-01, worker-node-01, ingress-envoy)", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", &arkv1.ValidationTiming{PreflightUs: 240, DryRunMs: 15, ReconcileMs: 38}, actions3, ops3)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	for _, w := range s.workloads {
+		if w.Name == "postgres-primary" || w.Name == "redis-cache" {
+			w.Revision = rev2
+		} else {
+			w.Revision = rev3
+		}
+	}
+	_ = rev1
+	s.activities = []*arkv1.ActivityEvent{ev3, ev2, ev1}
+	s.mu.Unlock()
+	return nil
+}
+
+func workloadSeedEntry(w *arkv1.Workload) (gitengine.BundleOp, *arkv1.ActionItem, error) {
+	kind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if w.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		kind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	p, err := adapters.ManifestPath(w.TenantId, kind, w.Name)
+	if err != nil {
+		return gitengine.BundleOp{}, nil, err
+	}
+	specMap := WorkloadToSpecMap(w)
+	y, err := adapters.BuildManifest(kind, w.TenantId, w.Name, specMap)
+	if err != nil {
+		return gitengine.BundleOp{}, nil, err
+	}
+	return gitengine.BundleOp{Path: p, Content: y}, &arkv1.ActionItem{
+		ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_VM,
+		BadgeLabel: "CREATE " + strings.ToUpper(adapters.KindDisplayName(kind)),
+		TargetKind: adapters.KindDisplayName(kind),
+		TargetName: w.Name,
+		Summary:    fmt.Sprintf("Deployed %s %s (%d vCPU, %d MiB)", adapters.KindDisplayName(kind), w.Name, w.Spec.Vcpu, w.Spec.MemoryMib),
+		StateLabel: "Running",
+	}, nil
+}
+
+func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
+	nics := make([]any, 0, len(w.Spec.Nics))
+	for _, n := range w.Spec.Nics {
+		nics = append(nics, map[string]any{
+			"nic_name":    n.NicName,
+			"subnet_id":   n.SubnetId,
+			"ip_address":  n.IpAddress,
+			"mac_address": n.MacAddress,
+			"floating_ip": n.FloatingIp,
+			"vlan_id":     n.VlanId,
+		})
+	}
+	vols := make([]any, 0, len(w.Spec.Volumes))
+	for _, v := range w.Spec.Volumes {
+		vols = append(vols, map[string]any{
+			"volume_id":    v.VolumeId,
+			"storage_pool": v.StoragePool,
+			"size_gib":     v.SizeGib,
+			"mount_path":   v.MountPath,
+			"bootable":     v.Bootable,
+		})
+	}
+	vpcID := ""
+	subnetID := ""
+	if w.Relations != nil {
+		vpcID = w.Relations.VpcId
+		subnetID = w.Relations.SubnetId
+	}
+	return map[string]any{
+		"id":         w.Id,
+		"vcpu":       w.Spec.Vcpu,
+		"memory_mib": w.Spec.MemoryMib,
+		"image_ref":  w.Spec.ImageRef,
+		"node_name":  w.NodeName,
+		"vpc_id":     vpcID,
+		"subnet_id":  subnetID,
+		"nics":       nics,
+		"volumes":    vols,
+	}
+}
+
+func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) {
+	newWorkloads := make(map[string]*arkv1.Workload)
+	newVpcs := make(map[string]*arkv1.Vpc)
+	newSubnets := make(map[string]*arkv1.Subnet)
+	newVolumes := make(map[string]*arkv1.Volume)
+	newIPLocks := make(map[string]string)
+
+	s.mu.RLock()
+	oldWorkloads := s.workloads
+	oldVpcs := s.vpcs
+	oldSubnets := s.subnets
+	oldVolumes := s.volumes
+	s.mu.RUnlock()
+
+	for p, raw := range files {
+		if !strings.HasSuffix(p, "/manifest.yaml") {
+			continue
+		}
+		doc, err := adapters.ParseManifest(raw)
+		if err != nil {
+			continue
+		}
+		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
+		if id == "" {
+			id = doc.Metadata.Name
+		}
+		switch doc.Kind {
+		case "VirtualMachine", "Pod":
+			w := workloadFromDoc(doc, id, oldWorkloads[id], rev)
+			newWorkloads[w.Id] = w
+			if w.Spec != nil {
+				for _, nic := range w.Spec.Nics {
+					if nic.IpAddress != "" {
+						newIPLocks[nic.IpAddress] = w.Id
+					}
+					if nic.FloatingIp != "" {
+						newIPLocks[nic.FloatingIp] = w.Id
+					}
+				}
+			}
+		case "Vpc":
+			if prev, ok := oldVpcs[id]; ok {
+				newVpcs[id] = proto.Clone(prev).(*arkv1.Vpc)
+			} else {
+				newVpcs[id] = &arkv1.Vpc{
+					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					CidrBlock: asString(doc.Spec["cidr_block"]), RouterName: asString(doc.Spec["router_name"]),
+					Vni: uint32(asUint64(doc.Spec["vni"])), Mtu: uint32(asUint64(doc.Spec["mtu"])), Synced: true,
+				}
+			}
+		case "Subnet":
+			if prev, ok := oldSubnets[id]; ok {
+				clone := proto.Clone(prev).(*arkv1.Subnet)
+				if v, ok := doc.Spec["nat_outgoing"].(bool); ok {
+					clone.NatOutgoing = v
+				}
+				newSubnets[id] = clone
+			} else {
+				newSubnets[id] = &arkv1.Subnet{
+					Id: id, TenantId: doc.Metadata.Namespace, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
+					CidrBlock: asString(doc.Spec["cidr_block"]), GatewayIp: asString(doc.Spec["gateway_ip"]),
+					VlanId: uint32(asUint64(doc.Spec["vlan_id"])), Mtu: uint32(asUint64(doc.Spec["mtu"])),
+					NatOutgoing: asBool(doc.Spec["nat_outgoing"]), TotalIps: 253, Synced: true,
+				}
+			}
+		case "Volume":
+			if prev, ok := oldVolumes[id]; ok {
+				clone := proto.Clone(prev).(*arkv1.Volume)
+				if sz := asUint64(doc.Spec["size_gib"]); sz > 0 {
+					clone.SizeGib = sz
+				}
+				newVolumes[id] = clone
+			} else {
+				newVolumes[id] = &arkv1.Volume{
+					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					PoolName: asString(doc.Spec["pool_name"]), SizeGib: asUint64(doc.Spec["size_gib"]),
+					Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
+				}
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.workloads = newWorkloads
+	s.vpcs = newVpcs
+	s.subnets = newSubnets
+	s.volumes = newVolumes
+	s.recomputeSubnetCountsLocked()
+	s.recomputeNodeCountsLocked()
+	s.mu.Unlock()
+
+	s.ipMu.Lock()
+	s.ipLocks = newIPLocks
+	s.ipMu.Unlock()
+
+	for _, w := range newWorkloads {
+		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, w, "")
+	}
+	for id := range oldWorkloads {
+		if _, exists := newWorkloads[id]; !exists {
+			s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, id)
+		}
+	}
+	s.PublishTopology(DefaultTenant, "")
+}
+
+func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+	kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
+	if doc.Kind == "Pod" {
+		kind = arkv1.WorkloadKind_WORKLOAD_KIND_POD
+	}
+	var nics []*arkv1.NetworkAttachment
+	if rawNics, ok := doc.Spec["nics"].([]any); ok {
+		for _, item := range rawNics {
+			if m, ok := item.(map[string]any); ok {
+				nics = append(nics, &arkv1.NetworkAttachment{
+					NicName:    asString(m["nic_name"]),
+					SubnetId:   asString(m["subnet_id"]),
+					IpAddress:  asString(m["ip_address"]),
+					MacAddress: asString(m["mac_address"]),
+					FloatingIp: asString(m["floating_ip"]),
+					VlanId:     uint32(asUint64(m["vlan_id"])),
+				})
+			}
+		}
+	}
+	var vols []*arkv1.VolumeAttachment
+	if rawVols, ok := doc.Spec["volumes"].([]any); ok {
+		for _, item := range rawVols {
+			if m, ok := item.(map[string]any); ok {
+				vols = append(vols, &arkv1.VolumeAttachment{
+					VolumeId:    asString(m["volume_id"]),
+					StoragePool: asString(m["storage_pool"]),
+					SizeGib:     asUint64(m["size_gib"]),
+					MountPath:   asString(m["mount_path"]),
+					Bootable:    asBool(m["bootable"]),
+				})
+			}
+		}
+	}
+	createdAt := timestamppb.Now()
+	var telemetry *arkv1.WorkloadTelemetry
+	if prev != nil {
+		createdAt = prev.CreatedAt
+		telemetry = prev.Telemetry
+	}
+	nodeName := asString(doc.Spec["node_name"])
+	if nodeName == "" {
+		nodeName = "ark-node-01"
+	}
+	return &arkv1.Workload{
+		Id:           id,
+		TenantId:     doc.Metadata.Namespace,
+		Name:         doc.Metadata.Name,
+		Kind:         kind,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		StatusDetail: "Healthy",
+		NodeName:     nodeName,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      uint32(asUint64(doc.Spec["vcpu"])),
+			MemoryMib: asUint64(doc.Spec["memory_mib"]),
+			ImageRef:  asString(doc.Spec["image_ref"]),
+			Nics:      nics,
+			Volumes:   vols,
+		},
+		Telemetry: telemetry,
+		Revision:  rev,
+		CreatedAt: createdAt,
+		Relations: adapters.ExtractRelations(doc),
+	}
+}
+
+func (s *Store) recomputeSubnetCountsLocked() {
+	counts := make(map[string]uint32)
+	for _, w := range s.workloads {
+		if w.Spec == nil {
+			continue
+		}
+		for _, nic := range w.Spec.Nics {
+			counts[nic.SubnetId]++
+		}
+	}
+	for id, sub := range s.subnets {
+		sub.AllocatedIps = counts[id]
+	}
+}
+
+func (s *Store) recomputeNodeCountsLocked() {
+	vmCounts := make(map[string]uint32)
+	podCounts := make(map[string]uint32)
+	for _, w := range s.workloads {
+		if w.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED {
+			continue
+		}
+		if w.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+			podCounts[w.NodeName]++
+		} else {
+			vmCounts[w.NodeName]++
+		}
+	}
+	for name, node := range s.nodes {
+		node.RunningVms = vmCounts[name]
+		node.RunningPods = podCounts[name]
+	}
+}
+
+func asString(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func asUint64(v any) uint64 {
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case uint32:
+		return uint64(n)
+	case uint64:
+		return n
+	case float64:
+		if n > 0 {
+			return uint64(n)
+		}
+	}
+	return 0
+}
+
+func asBool(v any) bool {
+	b, _ := v.(bool)
+	return b
+}

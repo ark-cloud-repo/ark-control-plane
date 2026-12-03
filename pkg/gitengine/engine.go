@@ -1,0 +1,1069 @@
+package gitengine
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/pktline"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v5/plumbing/transport"
+	"github.com/go-git/go-git/v5/plumbing/transport/server"
+	"github.com/go-git/go-git/v5/storage/memory"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const actionEventsTrailer = "Ark-Action-Events:"
+
+var (
+	ErrActivityNotFound = errors.New("activity not found")
+	ErrRevisionNotFound = errors.New("revision not found")
+	ErrRootRollback     = errors.New("cannot rollback root revision")
+)
+
+type Lease interface {
+	Acquire(ctx context.Context) error
+	Release(ctx context.Context) error
+}
+
+type MutexLease struct {
+	mu sync.Mutex
+}
+
+func NewMutexLease() *MutexLease {
+	return &MutexLease{}
+}
+
+func (l *MutexLease) Acquire(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	l.mu.Lock()
+	return nil
+}
+
+func (l *MutexLease) Release(_ context.Context) error {
+	l.mu.Unlock()
+	return nil
+}
+
+type MirrorFunc func(ctx context.Context, revisionID string) error
+
+type BundleOp struct {
+	Path      string
+	Content   []byte
+	Delete    bool
+	DeleteDir string
+}
+
+type trailerPayload struct {
+	ActivityID    string                  `json:"activity_id"`
+	TenantID      string                  `json:"tenant_id"`
+	Title         string                  `json:"title"`
+	Actor         string                  `json:"actor"`
+	SourceIP      string                  `json:"source_ip"`
+	Status        arkv1.ActivityStatus    `json:"status"`
+	FailureReason string                  `json:"failure_reason,omitempty"`
+	Timing        *arkv1.ValidationTiming `json:"timing,omitempty"`
+	Actions       []*arkv1.ActionItem     `json:"actions"`
+}
+
+type Engine struct {
+	mu     sync.RWMutex
+	repo   *git.Repository
+	lease  Lease
+	mirror MirrorFunc
+}
+
+func OpenBare(dir string, lease Lease) (*Engine, error) {
+	if lease == nil {
+		lease = NewMutexLease()
+	}
+	repo, err := git.PlainOpen(dir)
+	if errors.Is(err, git.ErrRepositoryNotExists) {
+		repo, err = git.PlainInit(dir, true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureMainHead(repo); err != nil {
+		return nil, err
+	}
+	return &Engine{repo: repo, lease: lease}, nil
+}
+
+func NewMemory(lease Lease) (*Engine, error) {
+	if lease == nil {
+		lease = NewMutexLease()
+	}
+	repo, err := git.Init(memory.NewStorage(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureMainHead(repo); err != nil {
+		return nil, err
+	}
+	return &Engine{repo: repo, lease: lease}, nil
+}
+
+func ensureMainHead(repo *git.Repository) error {
+	ref := plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.NewBranchReferenceName("main"))
+	return repo.Storer.SetReference(ref)
+}
+
+func (e *Engine) SetMirrorFunc(fn MirrorFunc) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.mirror = fn
+}
+
+func (e *Engine) HeadRevision() (string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return head.Hash().String(), nil
+}
+
+func (e *Engine) CurrentTreeFiles() (map[string][]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return map[string][]byte{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	commit, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return nil, err
+	}
+	return readTreeFiles(commit)
+}
+
+func (e *Engine) CommitBundle(
+	ctx context.Context,
+	actor, sourceIP, tenantID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	actions []*arkv1.ActionItem,
+	ops []BundleOp,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	if err := e.lease.Acquire(ctx); err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = e.lease.Release(ctx) }()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	files := map[string][]byte{}
+	var parents []plumbing.Hash
+	head, err := e.repo.Head()
+	if err == nil {
+		headCommit, cErr := e.repo.CommitObject(head.Hash())
+		if cErr != nil {
+			return nil, nil, cErr
+		}
+		files, cErr = readTreeFiles(headCommit)
+		if cErr != nil {
+			return nil, nil, cErr
+		}
+		parents = []plumbing.Hash{head.Hash()}
+	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil, nil, err
+	}
+
+	for _, op := range ops {
+		if op.DeleteDir != "" {
+			prefix := strings.TrimSuffix(path.Clean(op.DeleteDir), "/") + "/"
+			for k := range files {
+				if strings.HasPrefix(k, prefix) || k == strings.TrimSuffix(prefix, "/") {
+					delete(files, k)
+				}
+			}
+			continue
+		}
+		cleanPath := strings.TrimPrefix(path.Clean(op.Path), "/")
+		if op.Delete {
+			delete(files, cleanPath)
+		} else {
+			buf := make([]byte, len(op.Content))
+			copy(buf, op.Content)
+			files[cleanPath] = buf
+		}
+	}
+
+	treeHash, err := writeTreeFiles(e.repo, files)
+	if err != nil {
+		return nil, nil, err
+	}
+	return e.commitTreeLocked(actor, sourceIP, tenantID, title, status, failureReason, timing, actions, treeHash, parents)
+}
+
+func (e *Engine) commitTreeLocked(
+	actor, sourceIP, tenantID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	actions []*arkv1.ActionItem,
+	treeHash plumbing.Hash,
+	parents []plumbing.Hash,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	if actor == "" {
+		actor = "admin@ark"
+	}
+	if sourceIP == "" {
+		sourceIP = "127.0.0.1"
+	}
+	now := time.Now().UTC()
+	activityID := newActivityID()
+	payload := trailerPayload{
+		ActivityID:    activityID,
+		TenantID:      tenantID,
+		Title:         title,
+		Actor:         actor,
+		SourceIP:      sourceIP,
+		Status:        status,
+		FailureReason: failureReason,
+		Timing:        timing,
+		Actions:       actions,
+	}
+	rawTrailer, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	msg := fmt.Sprintf("%s\n\n%s %s\n", title, actionEventsTrailer, string(rawTrailer))
+	sig := object.Signature{
+		Name:  actor,
+		Email: actorEmail(actor),
+		When:  now,
+	}
+	commit := &object.Commit{
+		Author:       sig,
+		Committer:    sig,
+		Message:      msg,
+		TreeHash:     treeHash,
+		ParentHashes: parents,
+	}
+	obj := e.repo.Storer.NewEncodedObject()
+	if err := commit.Encode(obj); err != nil {
+		return nil, nil, err
+	}
+	commitHash, err := e.repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		return nil, nil, err
+	}
+	mainRef := plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), commitHash)
+	if err := e.repo.Storer.SetReference(mainRef); err != nil {
+		return nil, nil, err
+	}
+	if err := ensureMainHead(e.repo); err != nil {
+		return nil, nil, err
+	}
+
+	ev := &arkv1.ActivityEvent{
+		Id:            activityID,
+		TenantId:      tenantID,
+		RevisionId:    commitHash.String(),
+		Title:         title,
+		Actor:         actor,
+		SourceIp:      sourceIP,
+		Status:        status,
+		FailureReason: failureReason,
+		Timing:        timing,
+		Actions:       actions,
+		OccurredAt:    timestamppb.New(now),
+	}
+	rev := &arkv1.RevisionRef{
+		Id:          commitHash.String(),
+		CommittedAt: timestamppb.New(now),
+	}
+	if e.mirror != nil {
+		fn := e.mirror
+		revID := commitHash.String()
+		go func() {
+			_ = fn(context.Background(), revID)
+		}()
+	}
+	return ev, rev, nil
+}
+
+func (e *Engine) ListActivities(tenant, query string, filter arkv1.ActionType, limit uint32) ([]*arkv1.ActivityEvent, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []*arkv1.ActivityEvent
+	err = iter.ForEach(func(c *object.Commit) error {
+		ev, ok := parseCommitActivity(c)
+		if !ok {
+			return nil
+		}
+		if tenant != "" && ev.TenantId != tenant {
+			return nil
+		}
+		if filter != arkv1.ActionType_ACTION_TYPE_UNSPECIFIED && !hasActionType(ev.Actions, filter) {
+			return nil
+		}
+		if q != "" && !matchesActivityQuery(ev, q) {
+			return nil
+		}
+		out = append(out, ev)
+		if limit > 0 && len(out) >= int(limit) {
+			return errors.New("limit reached")
+		}
+		return nil
+	})
+	if err != nil && err.Error() != "limit reached" {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (e *Engine) GetActivity(tenant, activityID string) (*arkv1.ActivityEvent, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	c, ev, err := e.findActivityCommitLocked(activityID)
+	if err != nil {
+		return nil, err
+	}
+	_ = c
+	if tenant != "" && ev.TenantId != tenant {
+		return nil, ErrActivityNotFound
+	}
+	return ev, nil
+}
+
+func (e *Engine) SimulateRollback(activityID string) (*arkv1.RollbackImpact, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	targetActivityCommit, _, err := e.findActivityCommitLocked(activityID)
+	if err != nil {
+		return nil, err
+	}
+	if len(targetActivityCommit.ParentHashes) == 0 {
+		return &arkv1.RollbackImpact{
+			SafeDryRunPassed: false,
+			BlockerReason:    "Cannot rollback initial seed revision",
+		}, nil
+	}
+	parentHash := targetActivityCommit.ParentHashes[0]
+	targetCommit, err := e.repo.CommitObject(parentHash)
+	if err != nil {
+		return nil, err
+	}
+	head, err := e.repo.Head()
+	if err != nil {
+		return nil, err
+	}
+	headCommit, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return nil, err
+	}
+	curFiles, err := readTreeFiles(headCommit)
+	if err != nil {
+		return nil, err
+	}
+	dstFiles, err := readTreeFiles(targetCommit)
+	if err != nil {
+		return nil, err
+	}
+
+	teardown, restore := describeTreeEffects(curFiles, dstFiles, parentHash.String())
+	return &arkv1.RollbackImpact{
+		TargetRevisionId: parentHash.String(),
+		TeardownEffects:  teardown,
+		RestoreEffects:   restore,
+		SafeDryRunPassed: true,
+	}, nil
+}
+
+func (e *Engine) RollbackToBefore(
+	ctx context.Context,
+	actor, sourceIP, activityID string,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, map[string][]byte, error) {
+	if err := e.lease.Acquire(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = e.lease.Release(ctx) }()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	targetActivityCommit, targetEv, err := e.findActivityCommitLocked(activityID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(targetActivityCommit.ParentHashes) == 0 {
+		return nil, nil, nil, ErrRootRollback
+	}
+	parentHash := targetActivityCommit.ParentHashes[0]
+	targetCommit, err := e.repo.CommitObject(parentHash)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	head, err := e.repo.Head()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	headCommit, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	curFiles, err := readTreeFiles(headCommit)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dstFiles, err := readTreeFiles(targetCommit)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	teardown, restore := describeTreeEffects(curFiles, dstFiles, parentHash.String())
+	var deltas []*arkv1.FieldDelta
+	for _, eff := range teardown {
+		deltas = append(deltas, &arkv1.FieldDelta{Field: "teardown", BeforeValue: "active", AfterValue: eff})
+	}
+	for _, eff := range restore {
+		deltas = append(deltas, &arkv1.FieldDelta{Field: "restore", BeforeValue: "modified", AfterValue: eff})
+	}
+
+	actions := []*arkv1.ActionItem{
+		{
+			ActionType: arkv1.ActionType_ACTION_TYPE_MANUAL_ROLLBACK,
+			BadgeLabel: "ROLLBACK",
+			TargetKind: "Revision",
+			TargetName: shortHash(parentHash.String()),
+			Summary:    fmt.Sprintf("Rolled back state before %s", targetEv.Title),
+			Deltas:     deltas,
+			StateLabel: "Rolled Back",
+		},
+	}
+	ev, rev, err := e.commitTreeLocked(
+		actor,
+		sourceIP,
+		targetEv.TenantId,
+		fmt.Sprintf("Rollback before %s", targetEv.Title),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_ROLLED_BACK,
+		"",
+		&arkv1.ValidationTiming{PreflightUs: 120, DryRunMs: 4, ReconcileMs: 2},
+		actions,
+		targetCommit.TreeHash,
+		[]plumbing.Hash{head.Hash()},
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return ev, rev, dstFiles, nil
+}
+
+func (e *Engine) RestoreToRevision(
+	ctx context.Context,
+	actor, sourceIP, tenantID, targetRevID, title string,
+	actionType arkv1.ActionType,
+	status arkv1.ActivityStatus,
+	actions []*arkv1.ActionItem,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, map[string][]byte, error) {
+	if err := e.lease.Acquire(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() { _ = e.lease.Release(ctx) }()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	targetCommit, err := e.resolveCommitLocked(targetRevID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	head, err := e.repo.Head()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dstFiles, err := readTreeFiles(targetCommit)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(actions) == 0 {
+		actions = []*arkv1.ActionItem{
+			{
+				ActionType: actionType,
+				BadgeLabel: "AUTO REVERT",
+				TargetKind: "Revision",
+				TargetName: shortHash(targetCommit.Hash.String()),
+				Summary:    title,
+				StateLabel: "Reverted",
+			},
+		}
+	}
+	ev, rev, err := e.commitTreeLocked(
+		actor,
+		sourceIP,
+		tenantID,
+		title,
+		status,
+		"",
+		&arkv1.ValidationTiming{PreflightUs: 80, DryRunMs: 2, ReconcileMs: 1},
+		actions,
+		targetCommit.TreeHash,
+		[]plumbing.Hash{head.Hash()},
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return ev, rev, dstFiles, nil
+}
+
+func (e *Engine) GetRevisionSnapshot(tenant, revID string) (string, []*arkv1.ResourceStateEntry, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	commit, err := e.resolveCommitLocked(revID)
+	if err != nil {
+		return "", nil, err
+	}
+	files, err := readTreeFiles(commit)
+	if err != nil {
+		return "", nil, err
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		if strings.HasSuffix(p, "/manifest.yaml") {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+
+	var entries []*arkv1.ResourceStateEntry
+	for _, p := range paths {
+		parts := strings.Split(p, "/")
+		if len(parts) != 5 || parts[0] != "tenants" {
+			continue
+		}
+		fileTenant := parts[1]
+		if tenant != "" && fileTenant != tenant {
+			continue
+		}
+		doc, parseErr := adapters.ParseManifest(files[p])
+		if parseErr != nil {
+			continue
+		}
+		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
+		if id == "" {
+			id = doc.Metadata.Name
+		}
+		entries = append(entries, &arkv1.ResourceStateEntry{
+			Kind:      doc.Kind,
+			Id:        id,
+			Name:      doc.Metadata.Name,
+			Relations: adapters.ExtractRelations(doc),
+			Summary:   adapters.SummarizeDocument(doc),
+		})
+	}
+	return commit.Hash.String(), entries, nil
+}
+
+func (e *Engine) HTTPHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		switch {
+		case p == "HEAD" && r.Method == http.MethodGet:
+			e.handleHead(w)
+		case p == "info/refs" && r.Method == http.MethodGet:
+			e.handleInfoRefs(w, r)
+		case p == "git-upload-pack" && r.Method == http.MethodPost:
+			e.handleUploadPack(w, r)
+		case strings.HasPrefix(p, "objects/") && r.Method == http.MethodGet:
+			e.handleObject(w, strings.TrimPrefix(p, "objects/"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	return mux
+}
+
+func (e *Engine) handleHead(w http.ResponseWriter) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	ref, err := e.repo.Storer.Reference(plumbing.HEAD)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if ref.Type() == plumbing.SymbolicReference {
+		_, _ = fmt.Fprintf(w, "ref: %s\n", ref.Target().String())
+		return
+	}
+	_, _ = fmt.Fprintf(w, "%s\n", ref.Hash().String())
+}
+
+func (e *Engine) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
+	service := r.URL.Query().Get("service")
+	if service == "git-upload-pack" {
+		e.mu.RLock()
+		srv := server.NewServer(server.MapLoader{"/state.git": e.repo.Storer})
+		sess, err := srv.NewUploadPackSession(&transport.Endpoint{Path: "/state.git"}, nil)
+		if err != nil {
+			e.mu.RUnlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		adv, err := sess.AdvertisedReferencesContext(r.Context())
+		_ = sess.Close()
+		e.mu.RUnlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		adv.Prefix = [][]byte{[]byte("# service=git-upload-pack"), pktline.Flush}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.Header().Set("Cache-Control", "no-cache")
+		_ = adv.Encode(w)
+		return
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	iter, err := e.repo.References()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	_ = iter.ForEach(func(ref *plumbing.Reference) error {
+		if ref.Type() == plumbing.HashReference {
+			fmt.Fprintf(&buf, "%s\t%s\n", ref.Hash().String(), ref.Name().String())
+		}
+		return nil
+	})
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req := packp.NewUploadPackRequest()
+	if err := req.UploadRequest.Decode(bytes.NewReader(body)); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.UploadHaves.Haves = parseHaves(body)
+
+	e.mu.RLock()
+	srv := server.NewServer(server.MapLoader{"/state.git": e.repo.Storer})
+	sess, err := srv.NewUploadPackSession(&transport.Endpoint{Path: "/state.git"}, nil)
+	if err != nil {
+		e.mu.RUnlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	resp, err := sess.UploadPack(r.Context(), req)
+	_ = sess.Close()
+	e.mu.RUnlock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+	w.Header().Set("Cache-Control", "no-cache")
+	_ = resp.Encode(w)
+}
+
+func (e *Engine) handleObject(w http.ResponseWriter, objPath string) {
+	parts := strings.Split(strings.TrimPrefix(objPath, "/"), "/")
+	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 38 {
+		http.NotFound(w, nil)
+		return
+	}
+	hash := plumbing.NewHash(parts[0] + parts[1])
+	e.mu.RLock()
+	obj, err := e.repo.Storer.EncodedObject(plumbing.AnyObject, hash)
+	e.mu.RUnlock()
+	if err != nil {
+		http.NotFound(w, nil)
+		return
+	}
+	rc, err := obj.Reader()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+	raw, err := io.ReadAll(rc)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var out bytes.Buffer
+	zw := zlib.NewWriter(&out)
+	_, _ = fmt.Fprintf(zw, "%s %d\x00", obj.Type().String(), obj.Size())
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	w.Header().Set("Content-Type", "application/x-git-loose-object")
+	_, _ = w.Write(out.Bytes())
+}
+
+func parseHaves(body []byte) []plumbing.Hash {
+	scanner := pktline.NewScanner(bytes.NewReader(body))
+	var haves []plumbing.Hash
+	for scanner.Scan() {
+		line := strings.TrimSpace(string(scanner.Bytes()))
+		if strings.HasPrefix(line, "have ") {
+			haves = append(haves, plumbing.NewHash(strings.TrimPrefix(line, "have ")))
+		}
+	}
+	return haves
+}
+
+func (e *Engine) findActivityCommitLocked(activityID string) (*object.Commit, *arkv1.ActivityEvent, error) {
+	head, err := e.repo.Head()
+	if err != nil {
+		return nil, nil, ErrActivityNotFound
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer iter.Close()
+	var foundCommit *object.Commit
+	var foundEvent *arkv1.ActivityEvent
+	_ = iter.ForEach(func(c *object.Commit) error {
+		ev, ok := parseCommitActivity(c)
+		if !ok {
+			return nil
+		}
+		if ev.Id == activityID {
+			foundCommit = c
+			foundEvent = ev
+			return errors.New("found")
+		}
+		return nil
+	})
+	if foundCommit == nil {
+		return nil, nil, ErrActivityNotFound
+	}
+	return foundCommit, foundEvent, nil
+}
+
+func (e *Engine) resolveCommitLocked(revID string) (*object.Commit, error) {
+	if revID == "" || strings.EqualFold(revID, "HEAD") {
+		head, err := e.repo.Head()
+		if err != nil {
+			return nil, ErrRevisionNotFound
+		}
+		return e.repo.CommitObject(head.Hash())
+	}
+	if len(revID) == 40 {
+		c, err := e.repo.CommitObject(plumbing.NewHash(revID))
+		if err == nil {
+			return c, nil
+		}
+	}
+	head, err := e.repo.Head()
+	if err != nil {
+		return nil, ErrRevisionNotFound
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var match *object.Commit
+	_ = iter.ForEach(func(c *object.Commit) error {
+		if strings.HasPrefix(c.Hash.String(), revID) {
+			match = c
+			return errors.New("found")
+		}
+		return nil
+	})
+	if match == nil {
+		return nil, ErrRevisionNotFound
+	}
+	return match, nil
+}
+
+func readTreeFiles(c *object.Commit) (map[string][]byte, error) {
+	tree, err := c.Tree()
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string][]byte)
+	err = tree.Files().ForEach(func(f *object.File) error {
+		rc, rErr := f.Reader()
+		if rErr != nil {
+			return rErr
+		}
+		defer rc.Close()
+		data, rErr := io.ReadAll(rc)
+		if rErr != nil {
+			return rErr
+		}
+		files[f.Name] = data
+		return nil
+	})
+	return files, err
+}
+
+type dirNode struct {
+	files map[string]plumbing.Hash
+	dirs  map[string]*dirNode
+}
+
+func newDirNode() *dirNode {
+	return &dirNode{
+		files: make(map[string]plumbing.Hash),
+		dirs:  make(map[string]*dirNode),
+	}
+}
+
+func writeTreeFiles(repo *git.Repository, files map[string][]byte) (plumbing.Hash, error) {
+	root := newDirNode()
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		blobHash, err := storeBlob(repo, files[p])
+		if err != nil {
+			return plumbing.ZeroHash, err
+		}
+		parts := strings.Split(strings.TrimPrefix(path.Clean(p), "/"), "/")
+		cur := root
+		for _, seg := range parts[:len(parts)-1] {
+			next, ok := cur.dirs[seg]
+			if !ok {
+				next = newDirNode()
+				cur.dirs[seg] = next
+			}
+			cur = next
+		}
+		cur.files[parts[len(parts)-1]] = blobHash
+	}
+	return storeDirNode(repo, root)
+}
+
+func storeBlob(repo *git.Repository, content []byte) (plumbing.Hash, error) {
+	obj := repo.Storer.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	obj.SetSize(int64(len(content)))
+	w, err := obj.Writer()
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	if _, err := w.Write(content); err != nil {
+		_ = w.Close()
+		return plumbing.ZeroHash, err
+	}
+	if err := w.Close(); err != nil {
+		return plumbing.ZeroHash, err
+	}
+	return repo.Storer.SetEncodedObject(obj)
+}
+
+func storeDirNode(repo *git.Repository, node *dirNode) (plumbing.Hash, error) {
+	entries := make([]object.TreeEntry, 0, len(node.files)+len(node.dirs))
+	for name, h := range node.files {
+		entries = append(entries, object.TreeEntry{
+			Name: name,
+			Mode: filemode.Regular,
+			Hash: h,
+		})
+	}
+	for name, child := range node.dirs {
+		childHash, err := storeDirNode(repo, child)
+		if err != nil {
+			return plumbing.ZeroHash, err
+		}
+		entries = append(entries, object.TreeEntry{
+			Name: name,
+			Mode: filemode.Dir,
+			Hash: childHash,
+		})
+	}
+	// Git canonical tree sorting compares directory names with a trailing slash.
+	sort.Slice(entries, func(i, j int) bool {
+		ni := entries[i].Name
+		if entries[i].Mode == filemode.Dir {
+			ni += "/"
+		}
+		nj := entries[j].Name
+		if entries[j].Mode == filemode.Dir {
+			nj += "/"
+		}
+		return ni < nj
+	})
+	tree := &object.Tree{Entries: entries}
+	obj := repo.Storer.NewEncodedObject()
+	if err := tree.Encode(obj); err != nil {
+		return plumbing.ZeroHash, err
+	}
+	return repo.Storer.SetEncodedObject(obj)
+}
+
+func parseCommitActivity(c *object.Commit) (*arkv1.ActivityEvent, bool) {
+	for _, line := range strings.Split(c.Message, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, actionEventsTrailer) {
+			raw := strings.TrimSpace(strings.TrimPrefix(trimmed, actionEventsTrailer))
+			var payload trailerPayload
+			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+				return nil, false
+			}
+			return &arkv1.ActivityEvent{
+				Id:            payload.ActivityID,
+				TenantId:      payload.TenantID,
+				RevisionId:    c.Hash.String(),
+				Title:         payload.Title,
+				Actor:         payload.Actor,
+				SourceIp:      payload.SourceIP,
+				Status:        payload.Status,
+				FailureReason: payload.FailureReason,
+				Timing:        payload.Timing,
+				Actions:       payload.Actions,
+				OccurredAt:    timestamppb.New(c.Author.When),
+			}, true
+		}
+	}
+	return nil, false
+}
+
+func hasActionType(actions []*arkv1.ActionItem, target arkv1.ActionType) bool {
+	for _, a := range actions {
+		if a.ActionType == target {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesActivityQuery(ev *arkv1.ActivityEvent, q string) bool {
+	if strings.Contains(strings.ToLower(ev.Title), q) ||
+		strings.Contains(strings.ToLower(ev.Actor), q) ||
+		strings.Contains(strings.ToLower(ev.Id), q) {
+		return true
+	}
+	for _, a := range ev.Actions {
+		if strings.Contains(strings.ToLower(a.TargetName), q) ||
+			strings.Contains(strings.ToLower(a.TargetKind), q) ||
+			strings.Contains(strings.ToLower(a.Summary), q) ||
+			strings.Contains(strings.ToLower(a.BadgeLabel), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func describeTreeEffects(curFiles, dstFiles map[string][]byte, targetRev string) ([]string, []string) {
+	var teardown []string
+	var restore []string
+	allPaths := make(map[string]struct{}, len(curFiles)+len(dstFiles))
+	for p := range curFiles {
+		allPaths[p] = struct{}{}
+	}
+	for p := range dstFiles {
+		allPaths[p] = struct{}{}
+	}
+	sorted := make([]string, 0, len(allPaths))
+	for p := range allPaths {
+		sorted = append(sorted, p)
+	}
+	sort.Strings(sorted)
+	for _, p := range sorted {
+		curBytes, inCur := curFiles[p]
+		dstBytes, inDst := dstFiles[p]
+		label := resourceLabelFromPath(p, curBytes, dstBytes)
+		switch {
+		case inCur && !inDst:
+			teardown = append(teardown, fmt.Sprintf("Teardown %s", label))
+		case !inCur && inDst:
+			restore = append(restore, fmt.Sprintf("Restore %s from revision %s", label, shortHash(targetRev)))
+		case inCur && inDst && !bytes.Equal(curBytes, dstBytes):
+			restore = append(restore, fmt.Sprintf("Restore %s to state at revision %s", label, shortHash(targetRev)))
+		}
+	}
+	return teardown, restore
+}
+
+func resourceLabelFromPath(filePath string, curBytes, dstBytes []byte) string {
+	raw := curBytes
+	if len(raw) == 0 {
+		raw = dstBytes
+	}
+	if doc, err := adapters.ParseManifest(raw); err == nil {
+		return fmt.Sprintf("%s %s", doc.Kind, doc.Metadata.Name)
+	}
+	parts := strings.Split(filePath, "/")
+	if len(parts) >= 4 {
+		return fmt.Sprintf("%s %s", adapters.KindDisplayName(adapters.KindFromDir(parts[2])), parts[3])
+	}
+	return filePath
+}
+
+func shortHash(h string) string {
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
+}
+
+func actorEmail(actor string) string {
+	if strings.Contains(actor, "@") {
+		return actor
+	}
+	return actor + "@ark.local"
+}
+
+func newActivityID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "act-" + hex.EncodeToString(b[:])
+}

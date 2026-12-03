@@ -1,0 +1,1394 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type services struct {
+	store     *cache.Store
+	engine    *gitengine.Engine
+	validator *validator.Validator
+	upgrade   *upgrade.Manager
+	proxy     *consoleproxy.Proxy
+}
+
+func (s *services) ListWorkloads(_ context.Context, req *connect.Request[arkv1.ListWorkloadsRequest]) (*connect.Response[arkv1.ListWorkloadsResponse], error) {
+	items := s.store.ListWorkloads(req.Msg.TenantId, req.Msg.KindFilter, req.Msg.Query)
+	return connect.NewResponse(&arkv1.ListWorkloadsResponse{Workloads: items}), nil
+}
+
+func (s *services) GetWorkload(_ context.Context, req *connect.Request[arkv1.GetWorkloadRequest]) (*connect.Response[arkv1.GetWorkloadResponse], error) {
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
+	}
+	return connect.NewResponse(&arkv1.GetWorkloadResponse{Workload: w}), nil
+}
+
+func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv1.CreateWorkloadRequest]) (*connect.Response[arkv1.CreateWorkloadResponse], error) {
+	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if req.Msg.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	specMap := workloadSpecToMap(req.Msg.Name, req.Msg.TargetNode, req.Msg.Spec)
+	specStruct, err := structpb.NewStruct(specMap)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-create-workload",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        resKind,
+		TenantId:    tenant,
+		TargetName:  req.Msg.Name,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Create %s %s", adapters.KindDisplayName(resKind), req.Msg.Name), []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	w, _ := s.store.GetWorkload(tenant, req.Msg.Name)
+	return connect.NewResponse(&arkv1.CreateWorkloadResponse{
+		Workload: w,
+		Receipt:  resp.Receipt,
+	}), nil
+}
+
+func (s *services) UpdateWorkload(ctx context.Context, req *connect.Request[arkv1.UpdateWorkloadRequest]) (*connect.Response[arkv1.UpdateWorkloadResponse], error) {
+	existing, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
+	}
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if existing.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	specMap := workloadSpecToMap(existing.Name, existing.NodeName, req.Msg.Spec)
+	specStruct, err := structpb.NewStruct(specMap)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-update-workload",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		Kind:        resKind,
+		TenantId:    existing.TenantId,
+		TargetName:  existing.Name,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Update %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	w, _ := s.store.GetWorkload(existing.TenantId, existing.Name)
+	return connect.NewResponse(&arkv1.UpdateWorkloadResponse{
+		Workload: w,
+		Receipt:  resp.Receipt,
+	}), nil
+}
+
+func (s *services) DeleteWorkload(ctx context.Context, req *connect.Request[arkv1.DeleteWorkloadRequest]) (*connect.Response[arkv1.DeleteWorkloadResponse], error) {
+	existing, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
+	}
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if existing.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-delete-workload",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        resKind,
+		TenantId:    existing.TenantId,
+		TargetName:  existing.Name,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Delete %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.DeleteWorkloadResponse{Receipt: resp.Receipt}), nil
+}
+
+func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request[arkv1.PowerActionWorkloadRequest]) (*connect.Response[arkv1.PowerActionWorkloadResponse], error) {
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
+	}
+	switch req.Msg.Action {
+	case arkv1.PowerAction_POWER_ACTION_START, arkv1.PowerAction_POWER_ACTION_RESUME, arkv1.PowerAction_POWER_ACTION_RESTART:
+		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+		w.StatusDetail = "Healthy"
+	case arkv1.PowerAction_POWER_ACTION_STOP, arkv1.PowerAction_POWER_ACTION_FORCE_STOP:
+		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		w.StatusDetail = "Stopped"
+	case arkv1.PowerAction_POWER_ACTION_PAUSE:
+		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		w.StatusDetail = "Paused"
+	default:
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported power action"))
+	}
+	s.store.UpsertWorkload(w)
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), w.TenantId,
+		fmt.Sprintf("%s %s", req.Msg.Action.String(), w.Name),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 40, DryRunMs: 1, ReconcileMs: 2},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+			BadgeLabel: "POWER",
+			TargetKind: "VirtualMachine",
+			TargetName: w.Name,
+			Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
+			StateLabel: w.Status.String(),
+		}},
+		nil,
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.PowerActionWorkloadResponse{
+		Workload: w,
+		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) LiveMigrateWorkload(ctx context.Context, req *connect.Request[arkv1.LiveMigrateWorkloadRequest]) (*connect.Response[arkv1.LiveMigrateWorkloadResponse], error) {
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
+	}
+	if _, nodeExists := s.store.GetNode(req.Msg.TargetNode); !nodeExists {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("target node %s not found", req.Msg.TargetNode))
+	}
+	prevNode := w.NodeName
+	w.NodeName = req.Msg.TargetNode
+	if w.Relations == nil {
+		w.Relations = &arkv1.ResourceRelations{}
+	}
+	w.Relations.NodeId = req.Msg.TargetNode
+	s.store.UpsertWorkload(w)
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), w.TenantId,
+		fmt.Sprintf("Live-migrate %s to %s", w.Name, req.Msg.TargetNode),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 60, DryRunMs: 2, ReconcileMs: 15},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+			BadgeLabel: "MIGRATE",
+			TargetKind: "VirtualMachine",
+			TargetName: w.Name,
+			Summary:    fmt.Sprintf("Live-migrated %s from %s to %s", w.Name, prevNode, req.Msg.TargetNode),
+			Deltas:     []*arkv1.FieldDelta{{Field: "node_name", BeforeValue: prevNode, AfterValue: req.Msg.TargetNode}},
+			StateLabel: "Running",
+		}},
+		nil,
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.LiveMigrateWorkloadResponse{
+		Workload: w,
+		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) OpenConsoleTicket(_ context.Context, req *connect.Request[arkv1.OpenConsoleTicketRequest]) (*connect.Response[arkv1.OpenConsoleTicketResponse], error) {
+	if s.proxy == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("console proxy unavailable"))
+	}
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.WorkloadId)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
+	}
+	ticket, exp, err := s.proxy.IssueTicket(w.TenantId, w.Id, req.Msg.Kind, req.Msg.ContainerName)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	return connect.NewResponse(&arkv1.OpenConsoleTicketResponse{
+		Ticket:    ticket,
+		WsPath:    "/ws/console?ticket=" + ticket,
+		ExpiresAt: timestamppb.New(exp),
+	}), nil
+}
+
+func (s *services) WatchWorkloads(ctx context.Context, req *connect.Request[arkv1.WatchWorkloadsRequest], stream *connect.ServerStream[arkv1.WatchWorkloadsResponse]) error {
+	ch := s.store.SubscribeWorkloads(ctx)
+	for _, w := range s.store.ListWorkloads(req.Msg.TenantId, arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED, "") {
+		if err := stream.Send(&arkv1.WatchWorkloadsResponse{
+			EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
+			Workload:  w,
+		}); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if req.Msg.TenantId != "" && msg.Workload != nil && msg.Workload.TenantId != req.Msg.TenantId {
+				continue
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ListVpcs(_ context.Context, req *connect.Request[arkv1.ListVpcsRequest]) (*connect.Response[arkv1.ListVpcsResponse], error) {
+	return connect.NewResponse(&arkv1.ListVpcsResponse{Vpcs: s.store.ListVpcs(req.Msg.TenantId)}), nil
+}
+
+func (s *services) CreateVpc(ctx context.Context, req *connect.Request[arkv1.CreateVpcRequest]) (*connect.Response[arkv1.CreateVpcResponse], error) {
+	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	mtu := req.Msg.Mtu
+	if mtu == 0 {
+		mtu = 1450
+	}
+	specStruct, err := structpb.NewStruct(map[string]any{
+		"id":          req.Msg.Name,
+		"cidr_block":  req.Msg.CidrBlock,
+		"router_name": req.Msg.Name + "-router",
+		"vni":         1002,
+		"mtu":         mtu,
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-create-vpc",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VPC,
+		TenantId:    tenant,
+		TargetName:  req.Msg.Name,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Create VPC "+req.Msg.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	vpc, _ := s.store.GetVpc(tenant, req.Msg.Name)
+	return connect.NewResponse(&arkv1.CreateVpcResponse{Vpc: vpc, Receipt: resp.Receipt}), nil
+}
+
+func (s *services) DeleteVpc(ctx context.Context, req *connect.Request[arkv1.DeleteVpcRequest]) (*connect.Response[arkv1.DeleteVpcResponse], error) {
+	vpc, ok := s.store.GetVpc(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("vpc %s not found", req.Msg.Id))
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-delete-vpc",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VPC,
+		TenantId:    vpc.TenantId,
+		TargetName:  vpc.Name,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Delete VPC "+vpc.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.DeleteVpcResponse{Receipt: resp.Receipt}), nil
+}
+
+func (s *services) ListSubnets(_ context.Context, req *connect.Request[arkv1.ListSubnetsRequest]) (*connect.Response[arkv1.ListSubnetsResponse], error) {
+	return connect.NewResponse(&arkv1.ListSubnetsResponse{Subnets: s.store.ListSubnets(req.Msg.TenantId, req.Msg.VpcId)}), nil
+}
+
+func (s *services) CreateSubnet(ctx context.Context, req *connect.Request[arkv1.CreateSubnetRequest]) (*connect.Response[arkv1.CreateSubnetResponse], error) {
+	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	mtu := req.Msg.Mtu
+	if mtu == 0 {
+		mtu = 1450
+	}
+	specStruct, err := structpb.NewStruct(map[string]any{
+		"id":           req.Msg.Name,
+		"vpc_id":       req.Msg.VpcId,
+		"cidr_block":   req.Msg.CidrBlock,
+		"gateway_ip":   req.Msg.GatewayIp,
+		"vlan_id":      req.Msg.VlanId,
+		"mtu":          mtu,
+		"nat_outgoing": req.Msg.NatOutgoing,
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-create-subnet",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+		TenantId:    tenant,
+		TargetName:  req.Msg.Name,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Create Subnet "+req.Msg.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	sub, _ := s.store.GetSubnet(tenant, req.Msg.Name)
+	if len(req.Msg.SecurityRules) > 0 && sub != nil {
+		sub.SecurityRules = req.Msg.SecurityRules
+		s.store.UpsertSubnet(sub)
+	}
+	return connect.NewResponse(&arkv1.CreateSubnetResponse{Subnet: sub, Receipt: resp.Receipt}), nil
+}
+
+func (s *services) UpdateSubnet(ctx context.Context, req *connect.Request[arkv1.UpdateSubnetRequest]) (*connect.Response[arkv1.UpdateSubnetResponse], error) {
+	sub, ok := s.store.GetSubnet(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("subnet %s not found", req.Msg.Id))
+	}
+	sub.NatOutgoing = req.Msg.NatOutgoing
+	if req.Msg.SecurityRules != nil {
+		sub.SecurityRules = req.Msg.SecurityRules
+	}
+	s.store.UpsertSubnet(sub)
+
+	p, _ := adapters.ManifestPath(sub.TenantId, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name)
+	y, _ := adapters.BuildSubnetYAML(sub.TenantId, sub.Name, map[string]any{
+		"id": sub.Id, "vpc_id": sub.VpcId, "cidr_block": sub.CidrBlock, "gateway_ip": sub.GatewayIp, "vlan_id": sub.VlanId, "mtu": sub.Mtu, "nat_outgoing": sub.NatOutgoing,
+	})
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), sub.TenantId,
+		"Update subnet "+sub.Name,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 80, DryRunMs: 4, ReconcileMs: 2},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_SECURITY_GROUP,
+			BadgeLabel: "UPDATE SUBNET",
+			TargetKind: "Subnet",
+			TargetName: sub.Name,
+			Summary:    fmt.Sprintf("Updated NAT/security rules for %s", sub.Name),
+			StateLabel: "Synced",
+		}},
+		[]gitengine.BundleOp{{Path: p, Content: y}},
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.UpdateSubnetResponse{
+		Subnet:  sub,
+		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) DeleteSubnet(ctx context.Context, req *connect.Request[arkv1.DeleteSubnetRequest]) (*connect.Response[arkv1.DeleteSubnetResponse], error) {
+	sub, ok := s.store.GetSubnet(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("subnet %s not found", req.Msg.Id))
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-delete-subnet",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+		TenantId:    sub.TenantId,
+		TargetName:  sub.Name,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Delete Subnet "+sub.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.DeleteSubnetResponse{Receipt: resp.Receipt}), nil
+}
+
+func (s *services) AttachFloatingIp(ctx context.Context, req *connect.Request[arkv1.AttachFloatingIpRequest]) (*connect.Response[arkv1.AttachFloatingIpResponse], error) {
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.WorkloadId)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
+	}
+	specStruct, err := structpb.NewStruct(map[string]any{
+		"workload_id": w.Id,
+		"nic_name":    req.Msg.NicName,
+		"floating_ip": req.Msg.FloatingIp,
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-attach-fip",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP,
+		TenantId:    w.TenantId,
+		TargetName:  req.Msg.FloatingIp,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Attach floating IP %s to %s", req.Msg.FloatingIp, w.Name), []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.AttachFloatingIpResponse{
+		FloatingIp: req.Msg.FloatingIp,
+		Receipt:    resp.Receipt,
+	}), nil
+}
+
+func (s *services) ReleaseFloatingIp(ctx context.Context, req *connect.Request[arkv1.ReleaseFloatingIpRequest]) (*connect.Response[arkv1.ReleaseFloatingIpResponse], error) {
+	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.WorkloadId)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
+	}
+	specStruct, _ := structpb.NewStruct(map[string]any{
+		"workload_id": w.Id,
+		"nic_name":    req.Msg.NicName,
+		"floating_ip": req.Msg.FloatingIp,
+	})
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-release-fip",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP,
+		TenantId:    w.TenantId,
+		TargetName:  req.Msg.FloatingIp,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Release floating IP %s from %s", req.Msg.FloatingIp, w.Name), []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.ReleaseFloatingIpResponse{Receipt: resp.Receipt}), nil
+}
+
+func (s *services) GetTopology(_ context.Context, req *connect.Request[arkv1.GetTopologyRequest]) (*connect.Response[arkv1.GetTopologyResponse], error) {
+	return connect.NewResponse(&arkv1.GetTopologyResponse{Topology: s.store.BuildTopology(req.Msg.TenantId, req.Msg.VpcId)}), nil
+}
+
+func (s *services) WatchTopology(ctx context.Context, req *connect.Request[arkv1.WatchTopologyRequest], stream *connect.ServerStream[arkv1.WatchTopologyResponse]) error {
+	ch := s.store.SubscribeTopology(ctx)
+	if err := stream.Send(&arkv1.WatchTopologyResponse{
+		Topology: s.store.BuildTopology(req.Msg.TenantId, req.Msg.VpcId),
+	}); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ListStoragePools(_ context.Context, _ *connect.Request[arkv1.ListStoragePoolsRequest]) (*connect.Response[arkv1.ListStoragePoolsResponse], error) {
+	return connect.NewResponse(&arkv1.ListStoragePoolsResponse{Pools: s.store.ListStoragePools()}), nil
+}
+
+func (s *services) ListVolumes(_ context.Context, req *connect.Request[arkv1.ListVolumesRequest]) (*connect.Response[arkv1.ListVolumesResponse], error) {
+	return connect.NewResponse(&arkv1.ListVolumesResponse{Volumes: s.store.ListVolumes(req.Msg.TenantId)}), nil
+}
+
+func (s *services) CreateVolume(ctx context.Context, req *connect.Request[arkv1.CreateVolumeRequest]) (*connect.Response[arkv1.CreateVolumeResponse], error) {
+	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	poolName := req.Msg.PoolName
+	if poolName == "" {
+		poolName = "ceph-nvme-block"
+	}
+	specStruct, err := structpb.NewStruct(map[string]any{
+		"id":               req.Msg.Name,
+		"pool_name":        poolName,
+		"size_gib":         req.Msg.SizeGib,
+		"access_mode":      req.Msg.AccessMode.String(),
+		"source_image_url": req.Msg.SourceImageUrl,
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-create-volume",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VOLUME,
+		TenantId:    tenant,
+		TargetName:  req.Msg.Name,
+		Spec:        specStruct,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Create Volume "+req.Msg.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	vol, _ := s.store.GetVolume(tenant, req.Msg.Name)
+	return connect.NewResponse(&arkv1.CreateVolumeResponse{Volume: vol, Receipt: resp.Receipt}), nil
+}
+
+func (s *services) ResizeVolume(ctx context.Context, req *connect.Request[arkv1.ResizeVolumeRequest]) (*connect.Response[arkv1.ResizeVolumeResponse], error) {
+	vol, ok := s.store.GetVolume(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("volume %s not found", req.Msg.Id))
+	}
+	if req.Msg.NewSizeGib <= vol.SizeGib {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("new_size_gib must exceed current size %d GiB", vol.SizeGib))
+	}
+	prevSize := vol.SizeGib
+	vol.SizeGib = req.Msg.NewSizeGib
+	s.store.UpsertVolume(vol)
+	p, _ := adapters.ManifestPath(vol.TenantId, arkv1.ResourceKind_RESOURCE_KIND_VOLUME, vol.Name)
+	y, _ := adapters.BuildVolumeYAML(vol.TenantId, vol.Name, map[string]any{
+		"id": vol.Id, "pool_name": vol.PoolName, "size_gib": vol.SizeGib, "access_mode": vol.AccessMode.String(),
+	})
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), vol.TenantId,
+		fmt.Sprintf("Resize volume %s (%d -> %d GiB)", vol.Name, prevSize, vol.SizeGib),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 70, DryRunMs: 4, ReconcileMs: 6},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_VOLUME,
+			BadgeLabel: "RESIZE VOLUME",
+			TargetKind: "Volume",
+			TargetName: vol.Name,
+			Summary:    fmt.Sprintf("Resized %s from %d to %d GiB", vol.Name, prevSize, vol.SizeGib),
+			Deltas:     []*arkv1.FieldDelta{{Field: "size_gib", BeforeValue: fmt.Sprintf("%d", prevSize), AfterValue: fmt.Sprintf("%d", vol.SizeGib)}},
+			StateLabel: vol.Status.String(),
+		}},
+		[]gitengine.BundleOp{{Path: p, Content: y}},
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.ResizeVolumeResponse{
+		Volume:  vol,
+		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) DeleteVolume(ctx context.Context, req *connect.Request[arkv1.DeleteVolumeRequest]) (*connect.Response[arkv1.DeleteVolumeResponse], error) {
+	vol, ok := s.store.GetVolume(req.Msg.TenantId, req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("volume %s not found", req.Msg.Id))
+	}
+	op := &arkv1.TransactionOperation{
+		OperationId: "op-delete-volume",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VOLUME,
+		TenantId:    vol.TenantId,
+		TargetName:  vol.Name,
+	}
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, "Delete Volume "+vol.Name, []*arkv1.TransactionOperation{op})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.DeleteVolumeResponse{Receipt: resp.Receipt}), nil
+}
+
+func (s *services) CreateSnapshot(ctx context.Context, req *connect.Request[arkv1.CreateSnapshotRequest]) (*connect.Response[arkv1.CreateSnapshotResponse], error) {
+	vol, ok := s.store.GetVolume(req.Msg.TenantId, req.Msg.VolumeId)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("volume %s not found", req.Msg.VolumeId))
+	}
+	snap := &arkv1.VolumeSnapshot{
+		Id:             req.Msg.Name,
+		TenantId:       vol.TenantId,
+		VolumeId:       vol.Id,
+		Name:           req.Msg.Name,
+		RestoreSizeGib: vol.SizeGib,
+		Ready:          true,
+		CreatedAt:      timestamppb.Now(),
+	}
+	s.store.UpsertSnapshot(snap)
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), vol.TenantId,
+		fmt.Sprintf("Snapshot %s of %s", snap.Name, vol.Name),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 50, DryRunMs: 2, ReconcileMs: 3},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_CREATE_VOLUME,
+			BadgeLabel: "SNAPSHOT",
+			TargetKind: "VolumeSnapshot",
+			TargetName: snap.Name,
+			Summary:    fmt.Sprintf("Created %d GiB snapshot %s for %s", vol.SizeGib, snap.Name, vol.Name),
+			StateLabel: "Ready",
+		}},
+		nil,
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.CreateSnapshotResponse{
+		Snapshot: snap,
+		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) WatchStorage(ctx context.Context, req *connect.Request[arkv1.WatchStorageRequest], stream *connect.ServerStream[arkv1.WatchStorageResponse]) error {
+	ch := s.store.SubscribeStorage(ctx)
+	for _, v := range s.store.ListVolumes(req.Msg.TenantId) {
+		if err := stream.Send(&arkv1.WatchStorageResponse{
+			EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
+			Volume:    v,
+		}); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if req.Msg.TenantId != "" && msg.Volume != nil && msg.Volume.TenantId != req.Msg.TenantId {
+				continue
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ListNodes(_ context.Context, _ *connect.Request[arkv1.ListNodesRequest]) (*connect.Response[arkv1.ListNodesResponse], error) {
+	return connect.NewResponse(&arkv1.ListNodesResponse{
+		Nodes:             s.store.ListNodes(),
+		SingleNodeCluster: s.store.SingleNodeCluster(),
+	}), nil
+}
+
+func (s *services) GetNode(_ context.Context, req *connect.Request[arkv1.GetNodeRequest]) (*connect.Response[arkv1.GetNodeResponse], error) {
+	node, ok := s.store.GetNode(req.Msg.Name)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("node %s not found", req.Msg.Name))
+	}
+	return connect.NewResponse(&arkv1.GetNodeResponse{Node: node}), nil
+}
+
+func (s *services) UpdateNodeRoles(ctx context.Context, req *connect.Request[arkv1.UpdateNodeRolesRequest]) (*connect.Response[arkv1.UpdateNodeRolesResponse], error) {
+	node, ok := s.store.GetNode(req.Msg.Name)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("node %s not found", req.Msg.Name))
+	}
+	node.Roles = req.Msg.Roles
+	s.store.UpsertNode(node)
+	roleStrs := make([]string, 0, len(req.Msg.Roles))
+	for _, r := range req.Msg.Roles {
+		roleStrs = append(roleStrs, r.String())
+	}
+	p, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, node.Name)
+	y, _ := adapters.BuildNodeRolesYAML("system", node.Name, map[string]any{"id": node.Name, "roles": roleStrs})
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), "system",
+		"Update roles for node "+node.Name,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 50, DryRunMs: 3, ReconcileMs: 2},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPGRADE_NODE,
+			BadgeLabel: "NODE ROLES",
+			TargetKind: "NodeRoles",
+			TargetName: node.Name,
+			Summary:    fmt.Sprintf("Updated roles on %s", node.Name),
+			StateLabel: "Synced",
+		}},
+		[]gitengine.BundleOp{{Path: p, Content: y}},
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.UpdateNodeRolesResponse{
+		Node:    node,
+		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) PlanNodeUpgrade(_ context.Context, req *connect.Request[arkv1.PlanNodeUpgradeRequest]) (*connect.Response[arkv1.PlanNodeUpgradeResponse], error) {
+	if s.upgrade == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("upgrade manager unavailable"))
+	}
+	plan, err := s.upgrade.PlanUpgrade(req.Msg.Name, req.Msg.TargetTalosVersion)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&arkv1.PlanNodeUpgradeResponse{Plan: plan}), nil
+}
+
+func (s *services) StartNodeUpgrade(ctx context.Context, req *connect.Request[arkv1.StartNodeUpgradeRequest]) (*connect.Response[arkv1.StartNodeUpgradeResponse], error) {
+	if s.upgrade == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("upgrade manager unavailable"))
+	}
+	resp, err := s.upgrade.StartUpgrade(ctx, req.Msg)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (s *services) WatchNodeUpgrade(ctx context.Context, _ *connect.Request[arkv1.WatchNodeUpgradeRequest], stream *connect.ServerStream[arkv1.WatchNodeUpgradeResponse]) error {
+	ch := s.store.SubscribeNodeUpgrade(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ListActivities(_ context.Context, req *connect.Request[arkv1.ListActivitiesRequest]) (*connect.Response[arkv1.ListActivitiesResponse], error) {
+	events, err := s.engine.ListActivities(req.Msg.TenantId, req.Msg.Query, req.Msg.ActionFilter, req.Msg.Limit)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewResponse(&arkv1.ListActivitiesResponse{Events: events}), nil
+}
+
+func (s *services) GetActivity(_ context.Context, req *connect.Request[arkv1.GetActivityRequest]) (*connect.Response[arkv1.GetActivityResponse], error) {
+	ev, err := s.engine.GetActivity(req.Msg.TenantId, req.Msg.Id)
+	if errors.Is(err, gitengine.ErrActivityNotFound) {
+		return nil, connect.NewError(connect.CodeNotFound, err)
+	}
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewResponse(&arkv1.GetActivityResponse{Event: ev}), nil
+}
+
+func (s *services) SimulateRollback(_ context.Context, req *connect.Request[arkv1.SimulateRollbackRequest]) (*connect.Response[arkv1.SimulateRollbackResponse], error) {
+	impact, err := s.engine.SimulateRollback(req.Msg.ActivityId)
+	if errors.Is(err, gitengine.ErrActivityNotFound) {
+		return nil, connect.NewError(connect.CodeNotFound, err)
+	}
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewResponse(&arkv1.SimulateRollbackResponse{Impact: impact}), nil
+}
+
+func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[arkv1.ExecuteRollbackRequest]) (*connect.Response[arkv1.ExecuteRollbackResponse], error) {
+	id := auth.FromContext(ctx)
+	ev, rev, files, err := s.engine.RollbackToBefore(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId)
+	if errors.Is(err, gitengine.ErrActivityNotFound) {
+		return nil, connect.NewError(connect.CodeNotFound, err)
+	}
+	if errors.Is(err, gitengine.ErrRootRollback) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.SyncFromGitTree(files, rev)
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.ExecuteRollbackResponse{
+		RollbackEvent: ev,
+		Revision:      rev,
+	}), nil
+}
+
+func (s *services) GetRevisionSnapshot(_ context.Context, req *connect.Request[arkv1.GetRevisionSnapshotRequest]) (*connect.Response[arkv1.GetRevisionSnapshotResponse], error) {
+	revID, entries, err := s.engine.GetRevisionSnapshot(req.Msg.TenantId, req.Msg.RevisionId)
+	if errors.Is(err, gitengine.ErrRevisionNotFound) {
+		return nil, connect.NewError(connect.CodeNotFound, err)
+	}
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewResponse(&arkv1.GetRevisionSnapshotResponse{
+		RevisionId: revID,
+		Resources:  entries,
+	}), nil
+}
+
+func (s *services) WatchActivities(ctx context.Context, req *connect.Request[arkv1.WatchActivitiesRequest], stream *connect.ServerStream[arkv1.WatchActivitiesResponse]) error {
+	ch := s.store.SubscribeActivities(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if req.Msg.TenantId != "" && msg.Event != nil && msg.Event.TenantId != req.Msg.TenantId {
+				continue
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ListPlugins(_ context.Context, _ *connect.Request[arkv1.ListPluginsRequest]) (*connect.Response[arkv1.ListPluginsResponse], error) {
+	return connect.NewResponse(&arkv1.ListPluginsResponse{Plugins: s.store.ListPlugins()}), nil
+}
+
+func (s *services) GetPlugin(_ context.Context, req *connect.Request[arkv1.GetPluginRequest]) (*connect.Response[arkv1.GetPluginResponse], error) {
+	p, ok := s.store.GetPlugin(req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
+	}
+	return connect.NewResponse(&arkv1.GetPluginResponse{Plugin: p}), nil
+}
+
+func (s *services) EnablePlugin(ctx context.Context, req *connect.Request[arkv1.EnablePluginRequest]) (*connect.Response[arkv1.EnablePluginResponse], error) {
+	p, ok := s.store.GetPlugin(req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
+	}
+	p.Status = arkv1.PluginStatus_PLUGIN_STATUS_ACTIVE
+	if req.Msg.ConfigJson != "" {
+		p.ConfigJson = req.Msg.ConfigJson
+	}
+	s.store.UpsertPlugin(p)
+	pathStr, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, p.Id)
+	y, _ := adapters.BuildPluginYAML("system", p.Id, map[string]any{"id": p.Id, "status": "ACTIVE", "config_json": p.ConfigJson})
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), "system",
+		"Enable plugin "+p.Id,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 45, DryRunMs: 2, ReconcileMs: 5},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+			BadgeLabel: "ENABLE PLUGIN",
+			TargetKind: "Plugin",
+			TargetName: p.Id,
+			Summary:    "Enabled plugin " + p.DisplayName,
+			StateLabel: "Active",
+		}},
+		[]gitengine.BundleOp{{Path: pathStr, Content: y}},
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.EnablePluginResponse{
+		Plugin:  p,
+		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) DisablePlugin(ctx context.Context, req *connect.Request[arkv1.DisablePluginRequest]) (*connect.Response[arkv1.DisablePluginResponse], error) {
+	p, ok := s.store.GetPlugin(req.Msg.Id)
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
+	}
+	p.Status = arkv1.PluginStatus_PLUGIN_STATUS_DISABLED
+	s.store.UpsertPlugin(p)
+	pathStr, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, p.Id)
+	y, _ := adapters.BuildPluginYAML("system", p.Id, map[string]any{"id": p.Id, "status": "DISABLED"})
+	id := auth.FromContext(ctx)
+	ev, rev, err := s.engine.CommitBundle(
+		ctx, id.Actor, sourceIPFromContext(ctx), "system",
+		"Disable plugin "+p.Id,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		&arkv1.ValidationTiming{PreflightUs: 45, DryRunMs: 2, ReconcileMs: 4},
+		[]*arkv1.ActionItem{{
+			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+			BadgeLabel: "DISABLE PLUGIN",
+			TargetKind: "Plugin",
+			TargetName: p.Id,
+			Summary:    "Disabled plugin " + p.DisplayName,
+			StateLabel: "Disabled",
+		}},
+		[]gitengine.BundleOp{{Path: pathStr, Content: y}},
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	s.store.RecordActivity(ev)
+	return connect.NewResponse(&arkv1.DisablePluginResponse{
+		Plugin:  p,
+		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
+	}), nil
+}
+
+func (s *services) WatchPlugins(ctx context.Context, _ *connect.Request[arkv1.WatchPluginsRequest], stream *connect.ServerStream[arkv1.WatchPluginsResponse]) error {
+	ch := s.store.SubscribePlugins(ctx)
+	for _, p := range s.store.ListPlugins() {
+		if err := stream.Send(&arkv1.WatchPluginsResponse{
+			EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
+			Plugin:    p,
+		}); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request[arkv1.ValidateTransactionRequest]) (*connect.Response[arkv1.ValidateTransactionResponse], error) {
+	valid, timing, results := s.validator.ValidateOperations(ctx, req.Msg.Operations)
+	return connect.NewResponse(&arkv1.ValidateTransactionResponse{
+		Valid:   valid,
+		Timing:  timing,
+		Results: results,
+	}), nil
+}
+
+func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[arkv1.CommitTransactionRequest]) (*connect.Response[arkv1.CommitTransactionResponse], error) {
+	resp, err := s.applyTransaction(ctx, req.Msg.Mode, req.Msg.Comment, req.Msg.Operations)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (s *services) applyTransaction(
+	ctx context.Context,
+	_ arkv1.TransactionMode,
+	comment string,
+	ops []*arkv1.TransactionOperation,
+) (*arkv1.CommitTransactionResponse, error) {
+	if len(ops) == 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("at least one operation is required"))
+	}
+	valid, timing, results := s.validator.ValidateOperations(ctx, ops)
+	if !valid {
+		for _, r := range results {
+			if !r.Passed {
+				code := connect.CodeInvalidArgument
+				if r.ErrorCode == "IP_CONFLICT" || r.ErrorCode == "DUPLICATE_NAME" || r.ErrorCode == "VLAN_COLLISION" {
+					code = connect.CodeAlreadyExists
+				}
+				return nil, connect.NewError(code, fmt.Errorf("%s: %s", r.ErrorCode, r.ErrorMessage))
+			}
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("transaction validation failed"))
+	}
+
+	var bundleOps []gitengine.BundleOp
+	var actions []*arkv1.ActionItem
+	var primaryTenant string
+
+	for _, op := range ops {
+		tenant := adapters.NormalizeTenant(op.TenantId)
+		if primaryTenant == "" {
+			primaryTenant = tenant
+		}
+		specMap := map[string]any{}
+		if op.Spec != nil {
+			specMap = op.Spec.AsMap()
+		}
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			dir, err := adapters.ResourceDirectory(tenant, op.Kind, op.TargetName)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, err)
+			}
+			bundleOps = append(bundleOps, gitengine.BundleOp{DeleteDir: dir})
+		} else {
+			p, err := adapters.ManifestPath(tenant, op.Kind, op.TargetName)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, err)
+			}
+			y, err := adapters.BuildManifest(op.Kind, tenant, op.TargetName, specMap)
+			if err != nil {
+				return nil, connect.NewError(connect.CodeInvalidArgument, err)
+			}
+			bundleOps = append(bundleOps, gitengine.BundleOp{Path: p, Content: y})
+		}
+		actions = append(actions, buildActionItem(op, specMap))
+	}
+
+	title := strings.TrimSpace(comment)
+	if title == "" {
+		title = fmt.Sprintf("Commit %d operation(s)", len(ops))
+	}
+	id := auth.FromContext(ctx)
+	reconcileStart := time.Now()
+	ev, rev, err := s.engine.CommitBundle(
+		ctx,
+		id.Actor,
+		sourceIPFromContext(ctx),
+		primaryTenant,
+		title,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		timing,
+		actions,
+		bundleOps,
+	)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	timing.ReconcileMs = uint32(time.Since(reconcileStart).Milliseconds())
+	if timing.ReconcileMs == 0 {
+		timing.ReconcileMs = 1
+	}
+
+	for _, op := range ops {
+		s.applyOpToStore(op, rev)
+	}
+	s.store.RecordActivity(ev)
+
+	return &arkv1.CommitTransactionResponse{
+		Receipt: &arkv1.MutationReceipt{
+			Revision:   rev,
+			Timing:     timing,
+			ActivityId: ev.Id,
+		},
+		Activity: ev,
+	}, nil
+}
+
+func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.RevisionRef) {
+	tenant := adapters.NormalizeTenant(op.TenantId)
+	spec := map[string]any{}
+	if op.Spec != nil {
+		spec = op.Spec.AsMap()
+	}
+
+	switch op.Kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if existing, ok := s.store.GetWorkload(tenant, op.TargetName); ok {
+				s.store.DeleteWorkload(existing.Id)
+			}
+			return
+		}
+		kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
+		if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
+			kind = arkv1.WorkloadKind_WORKLOAD_KIND_POD
+		}
+		w := buildWorkloadFromSpec(tenant, op.TargetName, kind, spec, rev)
+		if existing, ok := s.store.GetWorkload(tenant, op.TargetName); ok {
+			w.Id = existing.Id
+			w.CreatedAt = existing.CreatedAt
+			s.store.ReleaseIPsByOwner(existing.Id)
+		}
+		if w.Spec != nil {
+			for _, nic := range w.Spec.Nics {
+				_ = s.store.ReserveIP(nic.IpAddress, w.Id)
+				if nic.FloatingIp != "" {
+					_ = s.store.ReserveIP(nic.FloatingIp, w.Id)
+				}
+			}
+		}
+		s.store.UpsertWorkload(w)
+
+	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if existing, ok := s.store.GetVpc(tenant, op.TargetName); ok {
+				s.store.DeleteVpc(existing.Id)
+			}
+			return
+		}
+		s.store.UpsertVpc(&arkv1.Vpc{
+			Id:         op.TargetName,
+			TenantId:   tenant,
+			Name:       op.TargetName,
+			CidrBlock:  strFromMap(spec, "cidr_block"),
+			RouterName: strFromMap(spec, "router_name"),
+			Vni:        uint32(intFromMap(spec, "vni")),
+			Mtu:        uint32(intFromMap(spec, "mtu")),
+			Synced:     true,
+		})
+
+	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if existing, ok := s.store.GetSubnet(tenant, op.TargetName); ok {
+				s.store.DeleteSubnet(existing.Id)
+			}
+			return
+		}
+		nat, _ := spec["nat_outgoing"].(bool)
+		vpcID := strFromMap(spec, "vpc_id")
+		s.store.UpsertSubnet(&arkv1.Subnet{
+			Id:          op.TargetName,
+			TenantId:    tenant,
+			VpcId:       vpcID,
+			Name:        op.TargetName,
+			CidrBlock:   strFromMap(spec, "cidr_block"),
+			GatewayIp:   strFromMap(spec, "gateway_ip"),
+			VlanId:      uint32(intFromMap(spec, "vlan_id")),
+			Mtu:         uint32(intFromMap(spec, "mtu")),
+			NatOutgoing: nat,
+			TotalIps:    253,
+			Synced:      true,
+			Relations:   &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: op.TargetName},
+		})
+
+	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+		wid := strFromMap(spec, "workload_id")
+		nicName := strFromMap(spec, "nic_name")
+		fip := strFromMap(spec, "floating_ip")
+		if fip == "" {
+			fip = op.TargetName
+		}
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			s.store.ReleaseIP(fip, wid)
+			if w, ok := s.store.GetWorkload(tenant, wid); ok && w.Spec != nil {
+				for _, nic := range w.Spec.Nics {
+					if nicName == "" || nic.NicName == nicName {
+						nic.FloatingIp = ""
+					}
+				}
+				s.store.UpsertWorkload(w)
+			}
+			return
+		}
+		_ = s.store.ReserveIP(fip, wid)
+		if w, ok := s.store.GetWorkload(tenant, wid); ok && w.Spec != nil {
+			for _, nic := range w.Spec.Nics {
+				if nicName == "" || nic.NicName == nicName {
+					nic.FloatingIp = fip
+				}
+			}
+			s.store.UpsertWorkload(w)
+		}
+
+	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if existing, ok := s.store.GetVolume(tenant, op.TargetName); ok {
+				s.store.DeleteVolume(existing.Id)
+			}
+			return
+		}
+		s.store.UpsertVolume(&arkv1.Volume{
+			Id:                op.TargetName,
+			TenantId:          tenant,
+			Name:              op.TargetName,
+			PoolName:          strFromMap(spec, "pool_name"),
+			SizeGib:           uint64(intFromMap(spec, "size_gib")),
+			AccessMode:        arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO,
+			Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
+			ImportProgressPct: 100,
+			CreatedAt:         timestamppb.Now(),
+			Relations:         &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{op.TargetName}},
+		})
+	}
+}
+
+func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec map[string]any, rev *arkv1.RevisionRef) *arkv1.Workload {
+	nodeName := strFromMap(spec, "node_name")
+	if nodeName == "" {
+		nodeName = "ark-node-01"
+	}
+	var nics []*arkv1.NetworkAttachment
+	var subnetID string
+	if rawNics, ok := spec["nics"].([]any); ok {
+		for _, item := range rawNics {
+			if m, ok := item.(map[string]any); ok {
+				sid := strFromMap(m, "subnet_id")
+				if subnetID == "" {
+					subnetID = sid
+				}
+				nics = append(nics, &arkv1.NetworkAttachment{
+					NicName:    strFromMap(m, "nic_name"),
+					SubnetId:   sid,
+					IpAddress:  strFromMap(m, "ip_address"),
+					MacAddress: strFromMap(m, "mac_address"),
+					FloatingIp: strFromMap(m, "floating_ip"),
+					VlanId:     uint32(intFromMap(m, "vlan_id")),
+				})
+			}
+		}
+	}
+	var vols []*arkv1.VolumeAttachment
+	var volIDs []string
+	if rawVols, ok := spec["volumes"].([]any); ok {
+		for _, item := range rawVols {
+			if m, ok := item.(map[string]any); ok {
+				vid := strFromMap(m, "volume_id")
+				if vid != "" {
+					volIDs = append(volIDs, vid)
+				}
+				bootable, _ := m["bootable"].(bool)
+				vols = append(vols, &arkv1.VolumeAttachment{
+					VolumeId:    vid,
+					StoragePool: strFromMap(m, "storage_pool"),
+					SizeGib:     uint64(intFromMap(m, "size_gib")),
+					MountPath:   strFromMap(m, "mount_path"),
+					Bootable:    bootable,
+				})
+			}
+		}
+	}
+	vpcID := strFromMap(spec, "vpc_id")
+	if vpcID == "" {
+		vpcID = "prod-vpc"
+	}
+	if subnetID == "" {
+		subnetID = strFromMap(spec, "subnet_id")
+	}
+	return &arkv1.Workload{
+		Id:           name,
+		TenantId:     tenant,
+		Name:         name,
+		Kind:         kind,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		StatusDetail: "Healthy",
+		NodeName:     nodeName,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:       uint32(intFromMap(spec, "vcpu")),
+			MemoryMib:  uint64(intFromMap(spec, "memory_mib")),
+			ImageRef:   strFromMap(spec, "image_ref"),
+			GpuProfile: strFromMap(spec, "gpu_profile"),
+			Nics:       nics,
+			Volumes:    vols,
+		},
+		Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 5.0, MemoryUsedMib: 512},
+		Revision:  rev,
+		CreatedAt: timestamppb.Now(),
+		Relations: &arkv1.ResourceRelations{
+			VpcId:     vpcID,
+			SubnetId:  subnetID,
+			NodeId:    nodeName,
+			VolumeIds: volIDs,
+		},
+	}
+}
+
+func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[string]any {
+	if targetNode == "" {
+		targetNode = "ark-node-01"
+	}
+	if spec == nil {
+		return map[string]any{"id": name, "node_name": targetNode}
+	}
+	nics := make([]any, 0, len(spec.Nics))
+	for _, n := range spec.Nics {
+		nics = append(nics, map[string]any{
+			"nic_name":    n.NicName,
+			"subnet_id":   n.SubnetId,
+			"ip_address":  n.IpAddress,
+			"mac_address": n.MacAddress,
+			"floating_ip": n.FloatingIp,
+			"vlan_id":     n.VlanId,
+		})
+	}
+	vols := make([]any, 0, len(spec.Volumes))
+	for _, v := range spec.Volumes {
+		vols = append(vols, map[string]any{
+			"volume_id":    v.VolumeId,
+			"storage_pool": v.StoragePool,
+			"size_gib":     v.SizeGib,
+			"mount_path":   v.MountPath,
+			"bootable":     v.Bootable,
+		})
+	}
+	return map[string]any{
+		"id":          name,
+		"vcpu":        spec.Vcpu,
+		"memory_mib":  spec.MemoryMib,
+		"image_ref":   spec.ImageRef,
+		"gpu_profile": spec.GpuProfile,
+		"node_name":   targetNode,
+		"nics":        nics,
+		"volumes":     vols,
+	}
+}
+
+func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1.ActionItem {
+	actType := arkv1.ActionType_ACTION_TYPE_CREATE_VM
+	badge := "CREATE"
+	switch op.Action {
+	case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
+		actType = arkv1.ActionType_ACTION_TYPE_UPDATE_VM
+		badge = "UPDATE"
+	case arkv1.OperationAction_OPERATION_ACTION_DELETE:
+		actType = arkv1.ActionType_ACTION_TYPE_DELETE_VM
+		badge = "DELETE"
+	}
+	switch op.Kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VPC, arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			actType = arkv1.ActionType_ACTION_TYPE_DELETE_NETWORK
+		} else if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+			actType = arkv1.ActionType_ACTION_TYPE_UPDATE_NETWORK
+		} else {
+			actType = arkv1.ActionType_ACTION_TYPE_CREATE_NETWORK
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			actType = arkv1.ActionType_ACTION_TYPE_RELEASE_FLOATING_IP
+			badge = "RELEASE FIP"
+		} else {
+			actType = arkv1.ActionType_ACTION_TYPE_ATTACH_FLOATING_IP
+			badge = "ATTACH FIP"
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
+		actType = arkv1.ActionType_ACTION_TYPE_CREATE_VOLUME
+	}
+	kindName := adapters.KindDisplayName(op.Kind)
+	return &arkv1.ActionItem{
+		ActionType: actType,
+		BadgeLabel: badge + " " + strings.ToUpper(kindName),
+		TargetKind: kindName,
+		TargetName: op.TargetName,
+		Summary:    fmt.Sprintf("%s %s %s (%v)", badge, kindName, op.TargetName, strFromMap(spec, "cidr_block")),
+		StateLabel: "Applied",
+	}
+}
+
+func strFromMap(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func intFromMap(m map[string]any, key string) int64 {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	case uint32:
+		return int64(n)
+	case uint64:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
+	}
+}
