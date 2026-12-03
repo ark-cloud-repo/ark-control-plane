@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -283,5 +285,136 @@ func TestServerHealthAndCORS(t *testing.T) {
 	}
 	if corsResp.Header.Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
 		t.Fatalf("missing Access-Control-Allow-Origin header: %v", corsResp.Header)
+	}
+}
+
+type capturingDialer struct {
+	mu     sync.Mutex
+	claims *consoleproxy.TicketClaims
+}
+
+func (d *capturingDialer) Dial(_ context.Context, claims *consoleproxy.TicketClaims) (io.ReadWriteCloser, error) {
+	d.mu.Lock()
+	d.claims = claims
+	d.mu.Unlock()
+	return nil, errors.New("dial stopped")
+}
+
+func TestServerOptionsAuthGitHookAndConsoleIdentity(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	upg := upgrade.NewManager(store, eng, nil)
+	dialer := &capturingDialer{}
+	proxy := consoleproxy.NewProxyWithOrigins([]byte("test-secret-key-for-ark-console"), store, dialer, []string{"https://console.ark.local"})
+
+	var hookMu sync.Mutex
+	var hookRev string
+	var hookTenant string
+	var hookPaths []string
+
+	srv := NewServerWithOptions(store, eng, val, upg, proxy, ServerOptions{
+		AllowedOrigins: []string{"https://console.ark.local"},
+		GitAuthToken:   "secret-git-token",
+		PostCommitHook: func(_ context.Context, revisionID, tenantID string, paths []string) {
+			hookMu.Lock()
+			hookRev = revisionID
+			hookTenant = tenantID
+			hookPaths = append([]string(nil), paths...)
+			hookMu.Unlock()
+		},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	unauthResp, err := http.Get(ts.URL + "/internal/git/state.git/HEAD")
+	if err != nil {
+		t.Fatalf("GET git HEAD unauth: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated git request, got %d", unauthResp.StatusCode)
+	}
+
+	authReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/internal/git/state.git/HEAD", nil)
+	authReq.Header.Set("Authorization", "Bearer secret-git-token")
+	authResp, err := ts.Client().Do(authReq)
+	if err != nil {
+		t.Fatalf("GET git HEAD auth: %v", err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated git request, got %d", authResp.StatusCode)
+	}
+
+	corsReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/ark.v1.WorkloadService/ListWorkloads", nil)
+	corsReq.Header.Set("Origin", "https://console.ark.local")
+	corsResp, err := ts.Client().Do(corsReq)
+	if err != nil {
+		t.Fatalf("OPTIONS custom origin: %v", err)
+	}
+	_ = corsResp.Body.Close()
+	if corsResp.Header.Get("Access-Control-Allow-Origin") != "https://console.ark.local" {
+		t.Fatalf("expected custom origin header, got %q", corsResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	spec, _ := structpb.NewStruct(map[string]any{
+		"vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.91"}},
+	})
+	commitResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-hook",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "hook-vm-01",
+			Spec:        spec,
+		}},
+	}))
+	if err != nil {
+		t.Fatalf("CommitTransaction: %v", err)
+	}
+
+	hookMu.Lock()
+	gotRev, gotTenant, gotPaths := hookRev, hookTenant, hookPaths
+	hookMu.Unlock()
+	if gotRev != commitResp.Msg.Receipt.Revision.Id || gotTenant != "prod-core" || len(gotPaths) != 1 {
+		t.Fatalf("unexpected post-commit hook args: rev=%q tenant=%q paths=%v", gotRev, gotTenant, gotPaths)
+	}
+
+	wlClient := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
+	ticketReq := connect.NewRequest(&arkv1.OpenConsoleTicketRequest{
+		TenantId:   "prod-core",
+		WorkloadId: "api-gateway-01",
+		Kind:       arkv1.ConsoleKind_CONSOLE_KIND_SERIAL,
+	})
+	ticketReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	ticketResp, err := wlClient.OpenConsoleTicket(ctx, ticketReq)
+	if err != nil {
+		t.Fatalf("OpenConsoleTicket: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + ticketResp.Msg.WsPath
+	wsHeader := http.Header{"Origin": []string{"https://console.ark.local"}}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeader)
+	if err != nil {
+		t.Fatalf("WebSocket dial with custom origin: %v", err)
+	}
+	_ = conn.Close()
+
+	dialer.mu.Lock()
+	claims := dialer.claims
+	dialer.mu.Unlock()
+	if claims == nil || claims.Actor != "alice@ark.io" || len(claims.Groups) == 0 || claims.Groups[0] != "ark:operator" {
+		t.Fatalf("expected ticket claims with actor alice@ark.io, got %+v", claims)
 	}
 }

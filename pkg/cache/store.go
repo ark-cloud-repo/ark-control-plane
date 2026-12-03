@@ -80,6 +80,12 @@ func (s *Store) SingleNodeCluster() bool {
 	return s.singleNodeCluster
 }
 
+func (s *Store) SetSingleNodeCluster(single bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.singleNodeCluster = single
+}
+
 func (s *Store) ReserveIP(ip, owner string) error {
 	if strings.TrimSpace(ip) == "" {
 		return nil
@@ -394,7 +400,18 @@ func (s *Store) UpsertNode(n *arkv1.Node) {
 	clone := proto.Clone(n).(*arkv1.Node)
 	s.mu.Lock()
 	s.nodes[clone.Name] = clone
+	s.recomputeNodeCountsLocked()
 	s.mu.Unlock()
+}
+
+func (s *Store) DeleteNode(name string) bool {
+	s.mu.Lock()
+	_, ok := s.nodes[name]
+	if ok {
+		delete(s.nodes, name)
+	}
+	s.mu.Unlock()
+	return ok
 }
 
 func (s *Store) ListPlugins() []*arkv1.PluginManifest {

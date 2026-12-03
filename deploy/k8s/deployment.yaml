@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ark-control-plane
+  namespace: ark-system
+  labels:
+    app: ark-control-plane
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ark-control-plane
+  template:
+    metadata:
+      labels:
+        app: ark-control-plane
+    spec:
+      serviceAccountName: ark-control-plane
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: apiserver
+          image: ghcr.io/ark-cloud-os/ark-control-plane:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --mode=kubernetes
+            - --addr=:8080
+            - --data-dir=/var/lib/ark
+            - --namespace=ark-system
+            - --lease-name=ark-gitengine-lock
+            - --plugins-dir=/etc/ark/plugins
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state-git
+              mountPath: /var/lib/ark
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: state-git
+          persistentVolumeClaim:
+            claimName: ark-state-git
+        - name: tmp
+          emptyDir: {}

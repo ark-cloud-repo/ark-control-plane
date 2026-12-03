@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,8 @@ type TicketClaims struct {
 	WorkloadID    string            `json:"workload_id"`
 	Kind          arkv1.ConsoleKind `json:"kind"`
 	ContainerName string            `json:"container_name,omitempty"`
+	Actor         string            `json:"actor,omitempty"`
+	Groups        []string          `json:"groups,omitempty"`
 	ExpiresAtUnix int64             `json:"exp"`
 }
 
@@ -41,43 +44,97 @@ type K8sStreamDialer interface {
 }
 
 type Proxy struct {
-	mu       sync.Mutex
-	secret   []byte
-	used     map[string]int64
-	store    *cache.Store
-	dialer   K8sStreamDialer
-	bufPool  sync.Pool
-	upgrader websocket.Upgrader
+	mu             sync.Mutex
+	secret         []byte
+	used           map[string]int64
+	store          *cache.Store
+	dialer         K8sStreamDialer
+	allowedOrigins map[string]bool
+	bufPool        sync.Pool
+	upgrader       websocket.Upgrader
 }
 
 func NewProxy(secret []byte, store *cache.Store, dialer K8sStreamDialer) *Proxy {
+	return NewProxyWithOrigins(secret, store, dialer, nil)
+}
+
+func NewProxyWithOrigins(secret []byte, store *cache.Store, dialer K8sStreamDialer, origins []string) *Proxy {
 	if len(secret) == 0 {
 		secret = make([]byte, 32)
 		_, _ = rand.Read(secret)
 	}
-	return &Proxy{
-		secret: secret,
-		used:   make(map[string]int64),
-		store:  store,
-		dialer: dialer,
+	allowed := map[string]bool{
+		"http://localhost:5173": true,
+		"http://127.0.0.1:5173": true,
+	}
+	if len(origins) > 0 {
+		allowed = make(map[string]bool, len(origins))
+		for _, o := range origins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				allowed[trimmed] = true
+			}
+		}
+	}
+	p := &Proxy{
+		secret:         secret,
+		used:           make(map[string]int64),
+		store:          store,
+		dialer:         dialer,
+		allowedOrigins: allowed,
 		bufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, bufferSize)
 				return &b
 			},
 		},
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  bufferSize,
-			WriteBufferSize: bufferSize,
-			CheckOrigin: func(r *http.Request) bool {
-				origin := r.Header.Get("Origin")
-				return origin == "" || origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173"
-			},
-		},
 	}
+	p.upgrader = websocket.Upgrader{
+		ReadBufferSize:  bufferSize,
+		WriteBufferSize: bufferSize,
+		CheckOrigin:     p.checkOrigin,
+	}
+	return p
+}
+
+func (p *Proxy) SetAllowedOrigins(origins []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	allowed := make(map[string]bool, len(origins))
+	for _, o := range origins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowed[trimmed] = true
+		}
+	}
+	p.allowedOrigins = allowed
+}
+
+func (p *Proxy) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	p.mu.Lock()
+	allowed := p.allowedOrigins
+	p.mu.Unlock()
+	if allowed["*"] || allowed[origin] {
+		return true
+	}
+	if u, err := url.Parse(origin); err == nil && u.Host != "" && u.Host == r.Host {
+		return true
+	}
+	return false
 }
 
 func (p *Proxy) IssueTicket(tenantID, workloadID string, kind arkv1.ConsoleKind, containerName string) (string, time.Time, error) {
+	return p.IssueTicketWithIdentity(tenantID, workloadID, kind, containerName, "", nil)
+}
+
+func (p *Proxy) IssueTicketWithIdentity(
+	tenantID, workloadID string,
+	kind arkv1.ConsoleKind,
+	containerName, actor string,
+	groups []string,
+) (string, time.Time, error) {
 	if strings.TrimSpace(workloadID) == "" {
 		return "", time.Time{}, errors.New("workload_id is required")
 	}
@@ -92,6 +149,8 @@ func (p *Proxy) IssueTicket(tenantID, workloadID string, kind arkv1.ConsoleKind,
 		WorkloadID:    workloadID,
 		Kind:          kind,
 		ContainerName: containerName,
+		Actor:         actor,
+		Groups:        append([]string(nil), groups...),
 		ExpiresAtUnix: exp.UnixNano(),
 	}
 	raw, err := json.Marshal(claims)

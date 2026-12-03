@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ark-control-plane
+  namespace: ark-system
+  labels:
+    app: ark-control-plane
+spec:
+  type: ClusterIP
+  selector:
+    app: ark-control-plane
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

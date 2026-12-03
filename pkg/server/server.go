@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -30,12 +31,21 @@ func sourceIPFromContext(ctx context.Context) string {
 	return "127.0.0.1"
 }
 
+type PostCommitHook func(ctx context.Context, revisionID, tenantID string, paths []string)
+
+type ServerOptions struct {
+	AllowedOrigins []string
+	GitAuthToken   string
+	PostCommitHook PostCommitHook
+}
+
 type Server struct {
 	store     *cache.Store
 	engine    *gitengine.Engine
 	validator *validator.Validator
 	upgrade   *upgrade.Manager
 	proxy     *consoleproxy.Proxy
+	opts      ServerOptions
 	handler   http.Handler
 }
 
@@ -46,12 +56,24 @@ func NewServer(
 	upg *upgrade.Manager,
 	proxy *consoleproxy.Proxy,
 ) *Server {
+	return NewServerWithOptions(store, engine, val, upg, proxy, ServerOptions{})
+}
+
+func NewServerWithOptions(
+	store *cache.Store,
+	engine *gitengine.Engine,
+	val *validator.Validator,
+	upg *upgrade.Manager,
+	proxy *consoleproxy.Proxy,
+	opts ServerOptions,
+) *Server {
 	s := &Server{
 		store:     store,
 		engine:    engine,
 		validator: val,
 		upgrade:   upg,
 		proxy:     proxy,
+		opts:      opts,
 	}
 	s.handler = s.buildHandler()
 	return s
@@ -74,16 +96,20 @@ func (s *Server) buildHandler() http.Handler {
 	}
 	if s.engine != nil {
 		gitHandler := http.StripPrefix("/internal/git/state.git", s.engine.HTTPHandler())
+		if s.opts.GitAuthToken != "" {
+			gitHandler = bearerAuthMiddleware(s.opts.GitAuthToken, gitHandler)
+		}
 		mux.Handle("/internal/git/state.git/", gitHandler)
 		mux.Handle("/internal/git/state.git", gitHandler)
 	}
 
 	svc := &services{
-		store:     s.store,
-		engine:    s.engine,
-		validator: s.validator,
-		upgrade:   s.upgrade,
-		proxy:     s.proxy,
+		store:          s.store,
+		engine:         s.engine,
+		validator:      s.validator,
+		upgrade:        s.upgrade,
+		proxy:          s.proxy,
+		postCommitHook: s.opts.PostCommitHook,
 	}
 
 	p1, h1 := arkv1connect.NewWorkloadServiceHandler(svc)
@@ -101,8 +127,20 @@ func (s *Server) buildHandler() http.Handler {
 	p7, h7 := arkv1connect.NewTransactionServiceHandler(svc)
 	mux.Handle(p7, h7)
 
-	wrapped := corsMiddleware(auth.Middleware(sourceIPMiddleware(mux)))
+	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.Middleware(sourceIPMiddleware(mux)))
 	return h2c.NewHandler(wrapped, &http2.Server{})
+}
+
+func bearerAuthMiddleware(token string, next http.Handler) http.Handler {
+	expected := "Bearer " + token
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("Authorization")
+		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func sourceIPMiddleware(next http.Handler) http.Handler {
@@ -112,14 +150,24 @@ func sourceIPMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func corsMiddleware(origins []string, next http.Handler) http.Handler {
 	allowedOrigins := map[string]bool{
 		"http://localhost:5173": true,
 		"http://127.0.0.1:5173": true,
 	}
+	if len(origins) > 0 {
+		allowedOrigins = make(map[string]bool, len(origins))
+		for _, o := range origins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				allowedOrigins[trimmed] = true
+			}
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if allowedOrigins[origin] {
+		if allowedOrigins["*"] {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin != "" && allowedOrigins[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}

@@ -21,11 +21,18 @@ import (
 )
 
 type services struct {
-	store     *cache.Store
-	engine    *gitengine.Engine
-	validator *validator.Validator
-	upgrade   *upgrade.Manager
-	proxy     *consoleproxy.Proxy
+	store          *cache.Store
+	engine         *gitengine.Engine
+	validator      *validator.Validator
+	upgrade        *upgrade.Manager
+	proxy          *consoleproxy.Proxy
+	postCommitHook PostCommitHook
+}
+
+func (s *services) notifyPostCommit(ctx context.Context, revID, tenantID string, paths []string) {
+	if s.postCommitHook != nil && revID != "" {
+		s.postCommitHook(ctx, revID, tenantID, paths)
+	}
 }
 
 func (s *services) ListWorkloads(_ context.Context, req *connect.Request[arkv1.ListWorkloadsRequest]) (*connect.Response[arkv1.ListWorkloadsResponse], error) {
@@ -166,6 +173,7 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, w.TenantId, nil)
 	return connect.NewResponse(&arkv1.PowerActionWorkloadResponse{
 		Workload: w,
 		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -208,13 +216,14 @@ func (s *services) LiveMigrateWorkload(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, w.TenantId, nil)
 	return connect.NewResponse(&arkv1.LiveMigrateWorkloadResponse{
 		Workload: w,
 		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
 	}), nil
 }
 
-func (s *services) OpenConsoleTicket(_ context.Context, req *connect.Request[arkv1.OpenConsoleTicketRequest]) (*connect.Response[arkv1.OpenConsoleTicketResponse], error) {
+func (s *services) OpenConsoleTicket(ctx context.Context, req *connect.Request[arkv1.OpenConsoleTicketRequest]) (*connect.Response[arkv1.OpenConsoleTicketResponse], error) {
 	if s.proxy == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("console proxy unavailable"))
 	}
@@ -222,7 +231,8 @@ func (s *services) OpenConsoleTicket(_ context.Context, req *connect.Request[ark
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
 	}
-	ticket, exp, err := s.proxy.IssueTicket(w.TenantId, w.Id, req.Msg.Kind, req.Msg.ContainerName)
+	id := auth.FromContext(ctx)
+	ticket, exp, err := s.proxy.IssueTicketWithIdentity(w.TenantId, w.Id, req.Msg.Kind, req.Msg.ContainerName, id.Actor, id.Groups)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -393,6 +403,7 @@ func (s *services) UpdateSubnet(ctx context.Context, req *connect.Request[arkv1.
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, sub.TenantId, []string{p})
 	return connect.NewResponse(&arkv1.UpdateSubnetResponse{
 		Subnet:  sub,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -576,6 +587,7 @@ func (s *services) ResizeVolume(ctx context.Context, req *connect.Request[arkv1.
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, vol.TenantId, []string{p})
 	return connect.NewResponse(&arkv1.ResizeVolumeResponse{
 		Volume:  vol,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -636,6 +648,7 @@ func (s *services) CreateSnapshot(ctx context.Context, req *connect.Request[arkv
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, vol.TenantId, nil)
 	return connect.NewResponse(&arkv1.CreateSnapshotResponse{
 		Snapshot: snap,
 		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -718,6 +731,7 @@ func (s *services) UpdateNodeRoles(ctx context.Context, req *connect.Request[ark
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, "system", []string{p})
 	return connect.NewResponse(&arkv1.UpdateNodeRolesResponse{
 		Node:    node,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -807,6 +821,11 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	}
 	s.store.SyncFromGitTree(files, rev)
 	s.store.RecordActivity(ev)
+	rbPaths := make([]string, 0, len(files))
+	for p := range files {
+		rbPaths = append(rbPaths, p)
+	}
+	s.notifyPostCommit(ctx, rev.Id, ev.TenantId, rbPaths)
 	return connect.NewResponse(&arkv1.ExecuteRollbackResponse{
 		RollbackEvent: ev,
 		Revision:      rev,
@@ -891,6 +910,7 @@ func (s *services) EnablePlugin(ctx context.Context, req *connect.Request[arkv1.
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, "system", []string{pathStr})
 	return connect.NewResponse(&arkv1.EnablePluginResponse{
 		Plugin:  p,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -926,6 +946,7 @@ func (s *services) DisablePlugin(ctx context.Context, req *connect.Request[arkv1
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.store.RecordActivity(ev)
+	s.notifyPostCommit(ctx, rev.Id, "system", []string{pathStr})
 	return connect.NewResponse(&arkv1.DisablePluginResponse{
 		Plugin:  p,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -1060,6 +1081,15 @@ func (s *services) applyTransaction(
 		s.applyOpToStore(op, rev)
 	}
 	s.store.RecordActivity(ev)
+	committedPaths := make([]string, 0, len(bundleOps))
+	for _, bop := range bundleOps {
+		if bop.Path != "" {
+			committedPaths = append(committedPaths, bop.Path)
+		} else if bop.DeleteDir != "" {
+			committedPaths = append(committedPaths, bop.DeleteDir)
+		}
+	}
+	s.notifyPostCommit(ctx, rev.Id, primaryTenant, committedPaths)
 
 	return &arkv1.CommitTransactionResponse{
 		Receipt: &arkv1.MutationReceipt{
