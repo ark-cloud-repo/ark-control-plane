@@ -436,10 +436,13 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 			},
 			Kubelet: talosKubelet{
 				ExtraMounts: []talosExtraMount{
+					{Destination: "/etc/openvswitch", Type: "bind", Source: "/var/lib/openvswitch/etc", Options: []string{"bind", "rshared", "rw"}},
 					{Destination: "/var/run/openvswitch", Type: "bind", Source: "/var/run/openvswitch", Options: []string{"bind", "rshared", "rw"}},
+					{Destination: "/var/log/openvswitch", Type: "bind", Source: "/var/log/openvswitch", Options: []string{"bind", "rshared", "rw"}},
 					{Destination: "/var/run/ovn", Type: "bind", Source: "/var/run/ovn", Options: []string{"bind", "rshared", "rw"}},
-					{Destination: "/etc/origin/openvswitch", Type: "bind", Source: "/etc/origin/openvswitch", Options: []string{"bind", "rshared", "rw"}},
-					{Destination: "/etc/origin/ovn", Type: "bind", Source: "/etc/origin/ovn", Options: []string{"bind", "rshared", "rw"}},
+					{Destination: "/etc/origin/openvswitch", Type: "bind", Source: "/var/lib/openvswitch/etc", Options: []string{"bind", "rshared", "rw"}},
+					{Destination: "/etc/origin/ovn", Type: "bind", Source: "/var/lib/openvswitch/ovn", Options: []string{"bind", "rshared", "rw"}},
+					{Destination: "/etc/cni/net.d", Type: "bind", Source: "/etc/cni/net.d", Options: []string{"bind", "rshared", "rw"}},
 				},
 			},
 		},
