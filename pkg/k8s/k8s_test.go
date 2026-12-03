@@ -516,6 +516,22 @@ func TestFluxNotifierAndGitMirror(t *testing.T) {
 	if dstHead.Hash().String() != rev.Id {
 		t.Fatalf("expected mirrored main %s, got %s", rev.Id, dstHead.Hash().String())
 	}
+
+	if _, err := NewFluxNotifierWithCA("https://flux.local/hook", secret, []byte("invalid-pem")); err == nil {
+		t.Fatalf("expected error for invalid CA PEM")
+	}
+	tlsTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsTS.Close()
+
+	caNotifier, err := NewFluxNotifierWithCA(tlsTS.URL, secret, nil)
+	if err != nil {
+		t.Fatalf("NewFluxNotifierWithCA empty CA: %v", err)
+	}
+	if caNotifier == nil {
+		t.Fatalf("expected non-nil notifier")
+	}
 }
 
 func waitUntil(t *testing.T, fn func() bool) {

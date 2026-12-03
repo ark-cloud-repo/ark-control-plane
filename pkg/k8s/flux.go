@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,6 +39,27 @@ func NewFluxNotifier(webhookURL, secret string) *FluxNotifier {
 		secret:     []byte(secret),
 		client:     &http.Client{Timeout: 10 * time.Second},
 	}
+}
+
+func NewFluxNotifierWithCA(webhookURL, secret string, caPEM []byte) (*FluxNotifier, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	if len(bytes.TrimSpace(caPEM)) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("invalid flux webhook CA PEM")
+		}
+		client.Transport = &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+			},
+		}
+	}
+	return &FluxNotifier{
+		webhookURL: strings.TrimSpace(webhookURL),
+		secret:     []byte(secret),
+		client:     client,
+	}, nil
 }
 
 func (n *FluxNotifier) Notify(ctx context.Context, revision, tenantID string, paths []string) error {

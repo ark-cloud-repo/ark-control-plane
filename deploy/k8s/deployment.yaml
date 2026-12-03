@@ -31,34 +31,62 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --mode=kubernetes
-            - --addr=:8080
+            - --addr=:8443
             - --data-dir=/var/lib/ark
             - --namespace=ark-system
             - --lease-name=ark-gitengine-lock
             - --plugins-dir=/etc/ark/plugins
+            - --seed-demo=false
+            - --tls-enabled=true
+            - --require-auth=true
+          env:
+            - name: GOMEMLIMIT
+              value: 48MiB
+            - name: GOGC
+              value: "50"
+            - name: ARK_ADMIN_PASSWORD_HASH
+              valueFrom:
+                secretKeyRef:
+                  name: ark-admin-credentials
+                  key: password-hash
+                  optional: true
+            - name: ARK_GIT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ark-git-internal-token
+                  key: token
+                  optional: true
+            - name: ARK_FLUX_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ark-webhook-token
+                  key: secret
+                  optional: true
           ports:
-            - name: http
-              containerPort: 8080
+            - name: https
+              containerPort: 8443
               protocol: TCP
           readinessProbe:
             httpGet:
+              scheme: HTTPS
               path: /healthz
-              port: http
+              port: https
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
+              scheme: HTTPS
               path: /healthz
-              port: http
+              port: https
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
+              cpu: 10m
+              memory: 24Mi
             limits:
-              cpu: "1"
-              memory: 512Mi
+              cpu: 500m
+              memory: 64Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

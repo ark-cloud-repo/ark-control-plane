@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,12 +19,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/server"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -27,6 +36,12 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
+
+type persistedSecrets struct {
+	GitAuthToken      string `json:"git_auth_token,omitempty"`
+	ConsoleSecretB64  string `json:"console_secret_b64,omitempty"`
+	AdminPasswordHash string `json:"admin_password_hash,omitempty"`
+}
 
 func main() {
 	mode := flag.String("mode", "standalone", "runtime mode: standalone or kubernetes")
@@ -42,21 +57,77 @@ func main() {
 	mirrorRemoteURL := flag.String("mirror-remote-url", "", "remote git URL for mirroring state.git")
 	pluginsDir := flag.String("plugins-dir", "", "directory containing */plugin.yaml manifests")
 	gitAuthToken := flag.String("git-auth-token", "", "bearer token for /internal/git/state.git")
+
+	seedDemo := flag.Bool("seed-demo", true, "seed demo resources (default: true in standalone, false in kubernetes)")
+	tlsEnabled := flag.Bool("tls-enabled", false, "enable TLS (default: false in standalone, true in kubernetes)")
+	tlsCert := flag.String("tls-cert", "", "path to TLS certificate PEM file")
+	tlsKey := flag.String("tls-key", "", "path to TLS private key PEM file")
+	tlsSANS := flag.String("tls-sans", "", "comma-separated extra TLS SANs")
+	requireAuth := flag.Bool("require-auth", false, "require JWT authentication (default: false in standalone, true in kubernetes)")
+	adminUser := flag.String("admin-user", "admin", "administrator username")
+	adminPasswordHash := flag.String("admin-password-hash", "", "PBKDF2-SHA256 password hash for administrator")
+	jwtSecret := flag.String("jwt-secret", "", "HMAC-SHA256 JWT signing secret")
+	clusterEndpoint := flag.String("cluster-endpoint", "", "Kubernetes/Talos API endpoint for node join")
+	publicJoinURL := flag.String("public-join-url", "", "public URL of ark-control-plane for node join")
+	clusterSecretsFile := flag.String("cluster-secrets-file", "", "path to persisted cluster secrets file")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
 		log.Fatalf("unsupported --mode %q: must be standalone or kubernetes", *mode)
 	}
 
+	explicit := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+	if !explicit["seed-demo"] {
+		*seedDemo = (*mode == "standalone")
+	}
+	if !explicit["tls-enabled"] {
+		*tlsEnabled = (*mode == "kubernetes")
+	}
+	if !explicit["require-auth"] {
+		*requireAuth = (*mode == "kubernetes")
+	}
+
+	applyEnvFallback(gitAuthToken, "ARK_GIT_AUTH_TOKEN")
+	applyEnvFallback(fluxWebhookSecret, "ARK_FLUX_WEBHOOK_SECRET")
+	applyEnvFallback(tlsSANS, "ARK_TLS_SANS")
+	applyEnvFallback(adminPasswordHash, "ARK_ADMIN_PASSWORD_HASH")
+	applyEnvFallback(jwtSecret, "ARK_JWT_SECRET")
+	applyEnvFallback(clusterEndpoint, "ARK_CLUSTER_ENDPOINT")
+	applyEnvFallback(publicJoinURL, "ARK_PUBLIC_JOIN_URL")
+
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}
+
+	secretsPath := strings.TrimSpace(*clusterSecretsFile)
+	if secretsPath == "" {
+		secretsPath = filepath.Join(*dataDir, "cluster-secrets.json")
+	}
+	secrets, secretsChanged, err := loadOrInitSecrets(secretsPath, *mode, *requireAuth, *gitAuthToken, *adminPasswordHash, *dataDir)
+	if err != nil {
+		log.Fatalf("initialize cluster secrets: %v", err)
+	}
+	if secretsChanged {
+		if err := saveSecrets(secretsPath, secrets); err != nil {
+			log.Fatalf("persist cluster secrets: %v", err)
+		}
+	}
+	if *gitAuthToken == "" && secrets.GitAuthToken != "" {
+		*gitAuthToken = secrets.GitAuthToken
+	}
+	if *adminPasswordHash == "" && secrets.AdminPasswordHash != "" {
+		*adminPasswordHash = secrets.AdminPasswordHash
+	}
+	consoleSecret, _ := base64.RawStdEncoding.DecodeString(secrets.ConsoleSecretB64)
 
 	rootCtx, rootCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer rootCancel()
 
 	var (
-		lease     gitengine.Lease = gitengine.NewMutexLease()
+		lease     gitengine.Lease     = gitengine.NewMutexLease()
 		dryRunner validator.DryRunner = validator.StandaloneDryRunner{}
 		dialer    consoleproxy.K8sStreamDialer
 		k8sCfg    *rest.Config
@@ -64,7 +135,6 @@ func main() {
 	)
 
 	if *mode == "kubernetes" {
-		var err error
 		k8sCfg, err = k8s.LoadConfig(*kubeconfig)
 		if err != nil {
 			log.Fatalf("load kubernetes config: %v", err)
@@ -94,7 +164,7 @@ func main() {
 	}
 
 	store := cache.NewStore(*singleNode)
-	if *mode == "standalone" {
+	if *seedDemo {
 		seedCtx, cancel := context.WithTimeout(rootCtx, 15*time.Second)
 		if err := store.Seed(seedCtx, engine); err != nil {
 			cancel()
@@ -109,6 +179,9 @@ func main() {
 				}
 			}
 		}
+	}
+
+	if *mode == "kubernetes" {
 		syncer := k8s.NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
 		if err := syncer.Start(syncCtx); err != nil {
@@ -128,14 +201,45 @@ func main() {
 		}
 	}
 
+	var tlsCfg *tls.Config
+	var caFingerprint string
+	if *tlsEnabled {
+		sans := splitCSV(*tlsSANS)
+		if u, parseErr := url.Parse(*publicJoinURL); parseErr == nil && u.Hostname() != "" {
+			sans = append(sans, u.Hostname())
+		}
+		bundle, tlsErr := tlsutil.EnsureOrLoadTLS(filepath.Join(*dataDir, "tls"), *tlsCert, *tlsKey, sans)
+		if tlsErr != nil {
+			log.Fatalf("initialize tls: %v", tlsErr)
+		}
+		tlsCfg = tlsutil.ServerTLSConfig(bundle.Certificate)
+		caFingerprint = bundle.CAFingerprint
+		log.Printf("tls enabled (ca_fingerprint=%s)", caFingerprint)
+	}
+
+	var tokenMgr *auth.TokenManager
+	if *requireAuth || *jwtSecret != "" || *adminPasswordHash != "" || *mode == "kubernetes" {
+		tokenMgr, err = auth.EnsureTokenManager(*dataDir, *jwtSecret)
+		if err != nil {
+			log.Fatalf("initialize jwt token manager: %v", err)
+		}
+	}
+
+	joinMgr := clusterjoin.NewManager(*clusterEndpoint, *publicJoinURL, caFingerprint)
+
 	origins := splitCSV(*corsOrigins)
 	val := validator.NewValidator(store, dryRunner)
 	upg := upgrade.NewManager(store, engine, nil)
-	proxy := consoleproxy.NewProxyWithOrigins(nil, store, dialer, origins)
+	proxy := consoleproxy.NewProxyWithOrigins(consoleSecret, store, dialer, origins)
 
 	opts := server.ServerOptions{
-		AllowedOrigins: origins,
-		GitAuthToken:   *gitAuthToken,
+		AllowedOrigins:    origins,
+		GitAuthToken:      *gitAuthToken,
+		JoinManager:       joinMgr,
+		TokenManager:      tokenMgr,
+		AdminUser:         *adminUser,
+		AdminPasswordHash: *adminPasswordHash,
+		RequireAuth:       *requireAuth,
 	}
 	if *fluxWebhookURL != "" {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
@@ -152,14 +256,23 @@ func main() {
 
 	srv := server.NewServerWithOptions(store, engine, val, upg, proxy, opts)
 	httpServer := &http.Server{
-		Addr:    *addr,
-		Handler: srv.Handler(),
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("ark-control-plane listening on %s (mode=%s, single-node=%v, state=%s)", *addr, *mode, store.SingleNodeCluster(), gitDir)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("listen: %v", err)
+		log.Printf("ark-control-plane listening on %s (mode=%s, tls=%v, auth=%v, seed-demo=%v, single-node=%v, state=%s)",
+			*addr, *mode, *tlsEnabled, *requireAuth, *seedDemo, store.SingleNodeCluster(), gitDir)
+		var listenErr error
+		if *tlsEnabled {
+			listenErr = httpServer.ListenAndServeTLS("", "")
+		} else {
+			listenErr = httpServer.ListenAndServe()
+		}
+		if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
+			log.Fatalf("listen: %v", listenErr)
 		}
 	}()
 
@@ -167,6 +280,77 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = httpServer.Shutdown(shutCtx)
+}
+
+func applyEnvFallback(target *string, envKey string) {
+	if strings.TrimSpace(*target) == "" {
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			*target = val
+		}
+	}
+}
+
+func loadOrInitSecrets(path, mode string, requireAuth bool, explicitGitToken, explicitAdminHash, dataDir string) (persistedSecrets, bool, error) {
+	var s persistedSecrets
+	changed := false
+	if raw, err := os.ReadFile(path); err == nil {
+		if jsonErr := json.Unmarshal(raw, &s); jsonErr != nil {
+			return s, false, fmt.Errorf("parse secrets file %s: %w", path, jsonErr)
+		}
+	}
+	if s.ConsoleSecretB64 == "" {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return s, false, err
+		}
+		s.ConsoleSecretB64 = base64.RawStdEncoding.EncodeToString(buf)
+		changed = true
+	}
+	if mode == "kubernetes" && explicitGitToken == "" && s.GitAuthToken == "" {
+		tok, err := randomURLToken(32)
+		if err != nil {
+			return s, false, err
+		}
+		s.GitAuthToken = tok
+		changed = true
+	}
+	if requireAuth && explicitAdminHash == "" && s.AdminPasswordHash == "" {
+		pw, err := randomURLToken(24)
+		if err != nil {
+			return s, false, err
+		}
+		hash, err := auth.HashPasswordPBKDF2(pw)
+		if err != nil {
+			return s, false, err
+		}
+		s.AdminPasswordHash = hash
+		changed = true
+		pwPath := filepath.Join(dataDir, "initial-admin-password")
+		if err := os.WriteFile(pwPath, []byte(pw+"\n"), 0o600); err != nil {
+			return s, false, fmt.Errorf("write initial admin password: %w", err)
+		}
+		log.Printf("generated initial admin password file at %s", pwPath)
+	}
+	return s, changed, nil
+}
+
+func saveSecrets(path string, s persistedSecrets) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0o600)
+}
+
+func randomURLToken(n int) (string, error) {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func splitCSV(raw string) []string {

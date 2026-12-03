@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -416,5 +420,159 @@ func TestServerOptionsAuthGitHookAndConsoleIdentity(t *testing.T) {
 	dialer.mu.Unlock()
 	if claims == nil || claims.Actor != "alice@ark.io" || len(claims.Groups) == 0 || claims.Groups[0] != "ark:operator" {
 		t.Fatalf("expected ticket claims with actor alice@ark.io, got %+v", claims)
+	}
+}
+
+func TestServerProductionAuthAndClusterJoin(t *testing.T) {
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	upg := upgrade.NewManager(store, eng, nil)
+	proxy := consoleproxy.NewProxy([]byte("test-secret-key-for-ark-console"), store, nil)
+
+	tm, err := auth.EnsureTokenManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("EnsureTokenManager: %v", err)
+	}
+	pwHash, err := auth.HashPasswordPBKDF2("hunter2-production-pw")
+	if err != nil {
+		t.Fatalf("HashPasswordPBKDF2: %v", err)
+	}
+	jm := clusterjoin.NewManager("https://10.0.0.10:6443", "https://10.0.0.10:8443", "sha256:0123456789abcdef")
+
+	srv := NewServerWithOptions(store, eng, val, upg, proxy, ServerOptions{
+		GitAuthToken:      "git-secret-tok",
+		JoinManager:       jm,
+		TokenManager:      tm,
+		AdminUser:         "admin",
+		AdminPasswordHash: pwHash,
+		RequireAuth:       true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	nodeClient := arkv1connect.NewNodeServiceClient(ts.Client(), ts.URL)
+	if _, err := nodeClient.ListNodes(context.Background(), connect.NewRequest(&arkv1.ListNodesRequest{})); err == nil {
+		t.Fatalf("expected unauthenticated RPC to fail")
+	}
+
+	wsResp, err := http.Get(ts.URL + "/ws/console?ticket=bad")
+	if err != nil {
+		t.Fatalf("GET /ws/console: %v", err)
+	}
+	_ = wsResp.Body.Close()
+	if wsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /ws/console, got %d", wsResp.StatusCode)
+	}
+
+	meResp, err := http.Get(ts.URL + "/api/v1/auth/me")
+	if err != nil {
+		t.Fatalf("GET /api/v1/auth/me: %v", err)
+	}
+	_ = meResp.Body.Close()
+	if meResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/v1/auth/me, got %d", meResp.StatusCode)
+	}
+
+	badLogin, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+	if err != nil {
+		t.Fatalf("POST bad login: %v", err)
+	}
+	_ = badLogin.Body.Close()
+	if badLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong password, got %d", badLogin.StatusCode)
+	}
+
+	loginResp, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"hunter2-production-pw"}`))
+	if err != nil {
+		t.Fatalf("POST login: %v", err)
+	}
+	defer loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid login, got %d", loginResp.StatusCode)
+	}
+	var loginData struct {
+		Token            string   `json:"token"`
+		Actor            string   `json:"actor"`
+		Groups           []string `json:"groups"`
+		ExpiresAtRFC3339 string   `json:"expires_at_rfc3339"`
+	}
+	if err := json.NewDecoder(loginResp.Body).Decode(&loginData); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if loginData.Token == "" || loginData.Actor != "admin" || loginData.ExpiresAtRFC3339 == "" {
+		t.Fatalf("unexpected login response: %+v", loginData)
+	}
+
+	meAuthReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/me", nil)
+	meAuthReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	meAuthResp, err := ts.Client().Do(meAuthReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/auth/me authenticated: %v", err)
+	}
+	_ = meAuthResp.Body.Close()
+	if meAuthResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated /api/v1/auth/me, got %d", meAuthResp.StatusCode)
+	}
+
+	joinTokReq := connect.NewRequest(&arkv1.CreateJoinTokenRequest{
+		Role:         arkv1.NodeJoinRole_NODE_JOIN_ROLE_ALL_IN_ONE,
+		NodeNameHint: "ark-baremetal-01",
+	})
+	joinTokReq.Header().Set("Authorization", "Bearer "+loginData.Token)
+	joinTokResp, err := nodeClient.CreateJoinToken(context.Background(), joinTokReq)
+	if err != nil {
+		t.Fatalf("CreateJoinToken: %v", err)
+	}
+	if joinTokResp.Msg.Token == "" || joinTokResp.Msg.CaFingerprint != "sha256:0123456789abcdef" {
+		t.Fatalf("unexpected CreateJoinToken response: %+v", joinTokResp.Msg)
+	}
+
+	badJoinBody, _ := json.Marshal(map[string]any{
+		"token":    joinTokResp.Msg.Token,
+		"hostname": "bad\nhost",
+	})
+	badJoinResp, err := http.Post(ts.URL+"/api/v1/cluster/join", "application/json", bytes.NewReader(badJoinBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/cluster/join bad host: %v", err)
+	}
+	_ = badJoinResp.Body.Close()
+	if badJoinResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad join request, got %d", badJoinResp.StatusCode)
+	}
+
+	joinBody, _ := json.Marshal(map[string]any{
+		"token":    joinTokResp.Msg.Token,
+		"hostname": "ark-baremetal-01",
+		"ip_cidr":  "10.0.0.11/24",
+		"gateway":  "10.0.0.1",
+		"dns":      []string{"1.1.1.1"},
+	})
+	joinResp, err := http.Post(ts.URL+"/api/v1/cluster/join", "application/json", bytes.NewReader(joinBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/cluster/join: %v", err)
+	}
+	defer joinResp.Body.Close()
+	if joinResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on join exchange, got %d", joinResp.StatusCode)
+	}
+	var joinData clusterjoin.JoinExchangeResponse
+	if err := json.NewDecoder(joinResp.Body).Decode(&joinData); err != nil {
+		t.Fatalf("decode join response: %v", err)
+	}
+	if !strings.Contains(joinData.MachineConfigYAML, "allowSchedulingOnControlPlanes: true") {
+		t.Fatalf("expected controlplane all-in-one yaml, got:\n%s", joinData.MachineConfigYAML)
+	}
+
+	replayResp, err := http.Post(ts.URL+"/api/v1/cluster/join", "application/json", bytes.NewReader(joinBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/cluster/join replay: %v", err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed join token, got %d", replayResp.StatusCode)
 	}
 }

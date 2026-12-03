@@ -10,7 +10,7 @@ spec:
   selector:
     app: ark-control-plane
   ports:
-    - name: http
-      port: 8080
-      targetPort: http
+    - name: https
+      port: 8443
+      targetPort: https
       protocol: TCP

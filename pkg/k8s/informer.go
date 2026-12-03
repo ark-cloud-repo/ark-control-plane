@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -33,7 +32,7 @@ type ClusterSyncer struct {
 }
 
 func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace string) *ClusterSyncer {
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 30*time.Second, namespace, nil)
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
 	s := &ClusterSyncer{
 		factory: factory,
 		store:   store,

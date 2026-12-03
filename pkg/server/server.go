@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -34,9 +37,14 @@ func sourceIPFromContext(ctx context.Context) string {
 type PostCommitHook func(ctx context.Context, revisionID, tenantID string, paths []string)
 
 type ServerOptions struct {
-	AllowedOrigins []string
-	GitAuthToken   string
-	PostCommitHook PostCommitHook
+	AllowedOrigins    []string
+	GitAuthToken      string
+	PostCommitHook    PostCommitHook
+	JoinManager       *clusterjoin.Manager
+	TokenManager      *auth.TokenManager
+	AdminUser         string
+	AdminPasswordHash string
+	RequireAuth       bool
 }
 
 type Server struct {
@@ -87,9 +95,11 @@ func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("/api/v1/auth/me", s.handleMe)
+	mux.HandleFunc("/api/v1/cluster/join", s.handleClusterJoin)
 
 	if s.proxy != nil {
 		mux.HandleFunc("/ws/console", s.proxy.HandleWebSocket)
@@ -109,6 +119,7 @@ func (s *Server) buildHandler() http.Handler {
 		validator:      s.validator,
 		upgrade:        s.upgrade,
 		proxy:          s.proxy,
+		joinManager:    s.opts.JoinManager,
 		postCommitHook: s.opts.PostCommitHook,
 	}
 
@@ -127,8 +138,104 @@ func (s *Server) buildHandler() http.Handler {
 	p7, h7 := arkv1connect.NewTransactionServiceHandler(svc)
 	mux.Handle(p7, h7)
 
-	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.Middleware(sourceIPMiddleware(mux)))
+	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
+	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))
 	return h2c.NewHandler(wrapped, &http2.Server{})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if s.opts.TokenManager == nil || s.opts.AdminPasswordHash == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "authentication not configured"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid login payload"})
+		return
+	}
+	expectedUser := strings.TrimSpace(s.opts.AdminUser)
+	if expectedUser == "" {
+		expectedUser = "admin"
+	}
+	userMatch := subtle.ConstantTimeCompare([]byte(req.Username), []byte(expectedUser)) == 1
+	passMatch := auth.VerifyPasswordPBKDF2(s.opts.AdminPasswordHash, req.Password)
+	if !userMatch || !passMatch {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
+	}
+	groups := append([]string(nil), auth.DefaultGroups...)
+	tok, exp, err := s.opts.TokenManager.Sign(expectedUser, groups, auth.DefaultTokenTTL)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue token"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":              tok,
+		"actor":              expectedUser,
+		"groups":             groups,
+		"expires_at_rfc3339": exp.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	id := auth.FromContext(r.Context())
+	if !id.Authenticated && s.opts.RequireAuth {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"actor":         id.Actor,
+		"groups":        id.Groups,
+		"authenticated": id.Authenticated,
+	})
+}
+
+func (s *Server) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if s.opts.JoinManager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "cluster join unavailable"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req clusterjoin.JoinExchangeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid join payload"})
+		return
+	}
+	resp, err := s.opts.JoinManager.ExchangeToken(req)
+	if err != nil {
+		switch {
+		case errors.Is(err, clusterjoin.ErrInvalidToken), errors.Is(err, clusterjoin.ErrTokenExpired):
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		case errors.Is(err, clusterjoin.ErrInvalidRequest):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "join exchange failed"})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func bearerAuthMiddleware(token string, next http.Handler) http.Handler {

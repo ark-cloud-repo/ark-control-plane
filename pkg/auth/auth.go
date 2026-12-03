@@ -157,9 +157,95 @@ func SourceIP(r *http.Request) string {
 }
 
 func Middleware(next http.Handler) http.Handler {
+	return MiddlewareWithVerifier(nil, next)
+}
+
+func ExtractIdentityWithVerifier(r *http.Request, tm *TokenManager) Identity {
+	if tm == nil {
+		return ExtractIdentity(r)
+	}
+	unauth := Identity{
+		Actor:         DefaultActor,
+		Groups:        append([]string(nil), DefaultGroups...),
+		Authenticated: false,
+	}
+	if r == nil {
+		return unauth
+	}
+	token := ""
+	header := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(header) >= 8 && strings.EqualFold(header[:7], "Bearer ") {
+		token = strings.TrimSpace(header[7:])
+	} else if r.URL != nil && r.URL.Path == "/ws/console" {
+		token = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if token == "" {
+		return unauth
+	}
+	claims, err := tm.Verify(token)
+	if err != nil {
+		return unauth
+	}
+	actor := claims.Email
+	if actor == "" {
+		actor = claims.Sub
+	}
+	groups := claims.Groups
+	if len(groups) == 0 {
+		groups = []string{"ark:operator"}
+	}
+	return Identity{
+		Actor:         actor,
+		Groups:        groups,
+		Authenticated: true,
+	}
+}
+
+func MiddlewareWithVerifier(tm *TokenManager, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := ExtractIdentity(r)
+		id := ExtractIdentityWithVerifier(r, tm)
 		ctx := WithIdentity(r.Context(), id)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func RequireAuthMiddleware(required bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if !required {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodOptions {
+				next.ServeHTTP(w, r)
+				return
+			}
+			p := r.URL.Path
+			if isPublicOrSeparateAuthPath(p) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if !FromContext(r.Context()).Authenticated {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "authentication required"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func isPublicOrSeparateAuthPath(p string) bool {
+	switch {
+	case p == "/healthz":
+		return true
+	case p == "/api/v1/auth/login":
+		return true
+	case p == "/api/v1/cluster/join":
+		return true
+	case p == "/internal/git/state.git", strings.HasPrefix(p, "/internal/git/state.git/"):
+		return true
+	default:
+		return false
+	}
 }

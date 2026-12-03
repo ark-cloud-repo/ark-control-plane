@@ -11,6 +11,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -26,6 +27,7 @@ type services struct {
 	validator      *validator.Validator
 	upgrade        *upgrade.Manager
 	proxy          *consoleproxy.Proxy
+	joinManager    *clusterjoin.Manager
 	postCommitHook PostCommitHook
 }
 
@@ -775,6 +777,21 @@ func (s *services) WatchNodeUpgrade(ctx context.Context, _ *connect.Request[arkv
 			}
 		}
 	}
+}
+
+func (s *services) CreateJoinToken(_ context.Context, req *connect.Request[arkv1.CreateJoinTokenRequest]) (*connect.Response[arkv1.CreateJoinTokenResponse], error) {
+	if s.joinManager == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("cluster join manager unavailable"))
+	}
+	ttl := time.Duration(req.Msg.TtlSeconds) * time.Second
+	resp, err := s.joinManager.CreateToken(req.Msg.Role, req.Msg.NodeNameHint, ttl)
+	if err != nil {
+		if errors.Is(err, clusterjoin.ErrInvalidRequest) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	return connect.NewResponse(resp), nil
 }
 
 func (s *services) ListActivities(_ context.Context, req *connect.Request[arkv1.ListActivitiesRequest]) (*connect.Response[arkv1.ListActivitiesResponse], error) {
