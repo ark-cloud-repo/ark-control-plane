@@ -217,12 +217,13 @@ func TestK8sLeaseAcquireReleaseAndExpiredTakeover(t *testing.T) {
 func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 	scheme := runtime.NewScheme()
 	gvrToListKind := map[schema.GroupVersionResource]string{
-		gvrVM:     "VirtualMachineList",
-		gvrPod:    "PodList",
-		gvrVpc:    "VpcList",
-		gvrSubnet: "SubnetList",
-		gvrPVC:    "PersistentVolumeClaimList",
-		gvrNode:   "NodeList",
+		gvrVM:           "VirtualMachineList",
+		gvrPod:          "PodList",
+		gvrVpc:          "VpcList",
+		gvrSubnet:       "SubnetList",
+		gvrPVC:          "PersistentVolumeClaimList",
+		gvrNode:         "NodeList",
+		gvrStorageClass: "StorageClassList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
@@ -349,6 +350,57 @@ func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 	if _, ok := store.GetWorkload("prod-core", "virt-launcher-vm-sync"); ok {
 		t.Fatalf("expected virt-launcher pod to be filtered out")
 	}
+
+	scFixtures := []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion":  "storage.k8s.io/v1",
+			"kind":        "StorageClass",
+			"metadata":    map[string]any{"name": "local-path", "annotations": map[string]any{"storageclass.kubernetes.io/is-default-class": "true"}},
+			"provisioner": "rancher.io/local-path",
+		}},
+		{Object: map[string]any{
+			"apiVersion":  "storage.k8s.io/v1",
+			"kind":        "StorageClass",
+			"metadata":    map[string]any{"name": "nfs-nas"},
+			"provisioner": "nfs.csi.k8s.io",
+		}},
+		{Object: map[string]any{
+			"apiVersion":  "storage.k8s.io/v1",
+			"kind":        "StorageClass",
+			"metadata":    map[string]any{"name": "iscsi-san"},
+			"provisioner": "org.democratic-csi.iscsi",
+		}},
+		{Object: map[string]any{
+			"apiVersion":  "storage.k8s.io/v1",
+			"kind":        "StorageClass",
+			"metadata":    map[string]any{"name": "ceph-rbd"},
+			"provisioner": "rook-ceph.rbd.csi.ceph.com",
+		}},
+	}
+	for _, sc := range scFixtures {
+		if _, err := dynClient.Resource(gvrStorageClass).Create(ctx, sc, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create storageclass: %v", err)
+		}
+	}
+
+	waitUntil(t, func() bool {
+		lp, okLP := store.GetStoragePool("local-path")
+		nfs, okNFS := store.GetStoragePool("nfs-nas")
+		san, okSAN := store.GetStoragePool("iscsi-san")
+		ceph, okCeph := store.GetStoragePool("ceph-rbd")
+		return okLP && lp.DefaultPool && !lp.SupportsRwx && lp.CsiDriver == "rancher.io/local-path" &&
+			okNFS && nfs.SupportsRwx && nfs.CsiDriver == "nfs.csi.k8s.io" &&
+			okSAN && !san.SupportsRwx && san.CsiDriver == "org.democratic-csi.iscsi" &&
+			okCeph && !ceph.SupportsRwx && ceph.CsiDriver == "rook-ceph.rbd.csi.ceph.com"
+	})
+
+	if err := dynClient.Resource(gvrStorageClass).Delete(ctx, "nfs-nas", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete nfs-nas storageclass: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, ok := store.GetStoragePool("nfs-nas")
+		return !ok
+	})
 }
 
 func TestSubresourceDialer(t *testing.T) {

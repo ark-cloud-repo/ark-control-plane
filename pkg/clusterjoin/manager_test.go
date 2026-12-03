@@ -82,13 +82,13 @@ func TestTokenTTLPruningAndRoleProfiles(t *testing.T) {
 			role:           arkv1.NodeJoinRole_NODE_JOIN_ROLE_ALL_IN_ONE,
 			wantType:       "controlplane",
 			wantAllowSched: ptrBool(true),
-			wantLabelKeys:  []string{"ark.cloud/role-controller", "ark.cloud/role-network-gw", "ark.cloud/role-compute", "ark.cloud/role-storage"},
+			wantLabelKeys:  []string{"ark.cloud/role-controller", "ark.cloud/role-network-gw", "ark.cloud/role-compute", "ark.cloud/role-storage", "kube-ovn/role"},
 		},
 		{
 			role:            arkv1.NodeJoinRole_NODE_JOIN_ROLE_MASTER_ONLY,
 			wantType:        "controlplane",
 			wantAllowSched:  ptrBool(false),
-			wantLabelKeys:   []string{"ark.cloud/role-controller", "ark.cloud/role-network-gw"},
+			wantLabelKeys:   []string{"ark.cloud/role-controller", "ark.cloud/role-network-gw", "kube-ovn/role"},
 			disk:            "/dev/nvme0n1",
 			expectDiskField: "/dev/nvme0n1",
 		},
@@ -125,8 +125,8 @@ func TestTokenTTLPruningAndRoleProfiles(t *testing.T) {
 		if parsed.Cluster.Network.CNI.Name != "none" {
 			t.Fatalf("expected cni none, got %q", parsed.Cluster.Network.CNI.Name)
 		}
-		if len(parsed.Machine.Kubelet.ExtraMounts) != 7 {
-			t.Fatalf("expected 7 kube-ovn extraMounts, got %d", len(parsed.Machine.Kubelet.ExtraMounts))
+		if len(parsed.Machine.Kubelet.ExtraMounts) != 8 {
+			t.Fatalf("expected 8 kube-ovn extraMounts, got %d", len(parsed.Machine.Kubelet.ExtraMounts))
 		}
 		for _, m := range parsed.Machine.Kubelet.ExtraMounts {
 			if m.Source != "/etc/cni/net.d" && (len(m.Source) < 5 || m.Source[:5] != "/var/") {

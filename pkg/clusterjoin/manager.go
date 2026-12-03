@@ -121,6 +121,17 @@ func NewManager(clusterEndpoint, publicJoinURL, caFingerprint string) *Manager {
 	}
 }
 
+func (m *Manager) SetEndpoints(clusterEndpoint, publicJoinURL string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ep := strings.TrimRight(strings.TrimSpace(clusterEndpoint), "/"); ep != "" {
+		m.clusterEndpoint = ep
+	}
+	if pub := strings.TrimRight(strings.TrimSpace(publicJoinURL), "/"); pub != "" {
+		m.publicJoinURL = pub
+	}
+}
+
 func (m *Manager) CreateToken(role arkv1.NodeJoinRole, hint string, ttl time.Duration) (*arkv1.CreateJoinTokenResponse, error) {
 	if role == arkv1.NodeJoinRole_NODE_JOIN_ROLE_UNSPECIFIED {
 		role = arkv1.NodeJoinRole_NODE_JOIN_ROLE_WORKER_ONLY
@@ -153,12 +164,14 @@ func (m *Manager) CreateToken(role arkv1.NodeJoinRole, hint string, ttl time.Dur
 		hint:      strings.TrimSpace(hint),
 		expiresAt: expiresAt,
 	}
+	pubURL := m.publicJoinURL
+	ep := m.clusterEndpoint
 	m.mu.Unlock()
 
 	return &arkv1.CreateJoinTokenResponse{
 		Token:            token,
-		JoinUrl:          m.publicJoinURL + "/api/v1/cluster/join?token=" + token,
-		ClusterEndpoint:  m.clusterEndpoint,
+		JoinUrl:          pubURL + "/api/v1/cluster/join?token=" + token,
+		ClusterEndpoint:  ep,
 		Role:             role,
 		ExpiresAtRfc3339: expiresAt.Format(time.RFC3339),
 		CaFingerprint:    m.caFingerprint,
@@ -201,9 +214,10 @@ func (m *Manager) ExchangeToken(req JoinExchangeRequest) (*JoinExchangeResponse,
 		}
 	}
 	delete(m.tokens, digest)
+	ep := m.clusterEndpoint
 	m.mu.Unlock()
 
-	cfgYAML, err := buildTalosMachineConfig(entry.role, req, m.clusterEndpoint)
+	cfgYAML, err := buildTalosMachineConfig(entry.role, req, ep)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +225,7 @@ func (m *Manager) ExchangeToken(req JoinExchangeRequest) (*JoinExchangeResponse,
 	return &JoinExchangeResponse{
 		MachineConfigYAML: cfgYAML,
 		Role:              roleLabel(entry.role),
-		ClusterEndpoint:   m.clusterEndpoint,
+		ClusterEndpoint:   ep,
 		CAFingerprint:     m.caFingerprint,
 	}, nil
 }
@@ -373,11 +387,12 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 		v := true
 		allowScheduling = &v
 		labels = map[string]string{
-			"ark.cloud/role-controller":    "true",
-			"ark.cloud/role-network-gw":    "true",
-			"ark.cloud/role-compute":       "true",
-			"ark.cloud/role-storage":       "true",
+			"ark.cloud/role-controller":     "true",
+			"ark.cloud/role-network-gw":     "true",
+			"ark.cloud/role-compute":        "true",
+			"ark.cloud/role-storage":        "true",
 			"node-role.kubernetes.io/worker": "",
+			"kube-ovn/role":                 "master",
 		}
 	case arkv1.NodeJoinRole_NODE_JOIN_ROLE_MASTER_ONLY:
 		machineType = "controlplane"
@@ -386,6 +401,7 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 		labels = map[string]string{
 			"ark.cloud/role-controller": "true",
 			"ark.cloud/role-network-gw": "true",
+			"kube-ovn/role":             "master",
 		}
 	default:
 		machineType = "worker"
@@ -442,6 +458,7 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 					{Destination: "/var/run/ovn", Type: "bind", Source: "/var/run/ovn", Options: []string{"bind", "rshared", "rw"}},
 					{Destination: "/etc/origin/openvswitch", Type: "bind", Source: "/var/lib/openvswitch/etc", Options: []string{"bind", "rshared", "rw"}},
 					{Destination: "/etc/origin/ovn", Type: "bind", Source: "/var/lib/openvswitch/ovn", Options: []string{"bind", "rshared", "rw"}},
+					{Destination: "/opt/ovs-config", Type: "bind", Source: "/var/lib/ovs-config", Options: []string{"bind", "rshared", "rw"}},
 					{Destination: "/etc/cni/net.d", Type: "bind", Source: "/etc/cni/net.d", Options: []string{"bind", "rshared", "rw"}},
 				},
 			},

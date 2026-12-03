@@ -107,7 +107,7 @@ func (s *Server) buildHandler() http.Handler {
 	if s.engine != nil {
 		gitHandler := http.StripPrefix("/internal/git/state.git", s.engine.HTTPHandler())
 		if s.opts.GitAuthToken != "" {
-			gitHandler = bearerAuthMiddleware(s.opts.GitAuthToken, gitHandler)
+			gitHandler = gitAuthMiddleware(s.opts.GitAuthToken, gitHandler)
 		}
 		mux.Handle("/internal/git/state.git/", gitHandler)
 		mux.Handle("/internal/git/state.git", gitHandler)
@@ -238,15 +238,20 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func bearerAuthMiddleware(token string, next http.Handler) http.Handler {
-	expected := "Bearer " + token
+func gitAuthMiddleware(token string, next http.Handler) http.Handler {
+	expectedBearer := "Bearer " + token
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("Authorization")
-		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if len(got) == len(expectedBearer) && subtle.ConstantTimeCompare([]byte(got), []byte(expectedBearer)) == 1 {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		if _, pass, ok := r.BasicAuth(); ok && len(pass) == len(token) && subtle.ConstantTimeCompare([]byte(pass), []byte(token)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="ark-state-git"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
 }
 

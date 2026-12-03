@@ -90,8 +90,11 @@ func main() {
 		*requireAuth = (*mode == "kubernetes")
 	}
 
+	applyEnvFallback(adminUser, "ARK_ADMIN_USERNAME")
 	applyEnvFallback(gitAuthToken, "ARK_GIT_AUTH_TOKEN")
+	applyEnvFallback(gitAuthToken, "ARK_GIT_TOKEN")
 	applyEnvFallback(fluxWebhookSecret, "ARK_FLUX_WEBHOOK_SECRET")
+	applyEnvFallback(fluxWebhookSecret, "ARK_WEBHOOK_TOKEN")
 	applyEnvFallback(tlsSANS, "ARK_TLS_SANS")
 	applyEnvFallback(adminPasswordHash, "ARK_ADMIN_PASSWORD_HASH")
 	applyEnvFallback(jwtSecret, "ARK_JWT_SECRET")
@@ -127,11 +130,12 @@ func main() {
 	defer rootCancel()
 
 	var (
-		lease     gitengine.Lease     = gitengine.NewMutexLease()
-		dryRunner validator.DryRunner = validator.StandaloneDryRunner{}
-		dialer    consoleproxy.K8sStreamDialer
-		k8sCfg    *rest.Config
-		dynClient dynamic.Interface
+		lease      gitengine.Lease     = gitengine.NewMutexLease()
+		dryRunner  validator.DryRunner = validator.StandaloneDryRunner{}
+		dialer     consoleproxy.K8sStreamDialer
+		k8sCfg     *rest.Config
+		kubeClient kubernetes.Interface
+		dynClient  dynamic.Interface
 	)
 
 	if *mode == "kubernetes" {
@@ -139,7 +143,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("load kubernetes config: %v", err)
 		}
-		kubeClient, err := kubernetes.NewForConfig(k8sCfg)
+		kubeClient, err = kubernetes.NewForConfig(k8sCfg)
 		if err != nil {
 			log.Fatalf("create kubernetes client: %v", err)
 		}
@@ -178,17 +182,43 @@ func main() {
 					store.RecordActivity(acts[i])
 				}
 			}
+		} else {
+			initCtx, cancel := context.WithTimeout(rootCtx, 15*time.Second)
+			_, _, initErr := engine.CommitBundle(
+				initCtx,
+				"system@ark",
+				"127.0.0.1",
+				"ark-system",
+				"Initialize blank cluster repository",
+				arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+				"",
+				nil,
+				nil,
+				[]gitengine.BundleOp{
+					{Path: "tenants/.gitkeep", Content: []byte("")},
+					{
+						Path:    "core/system-release.yaml",
+						Content: []byte("apiVersion: ark.cloudos.io/v1\nkind: SystemRelease\nmetadata:\n  name: ark-cluster-release\n  namespace: ark-system\nspec:\n  version: v0.2.1\n"),
+					},
+				},
+			)
+			cancel()
+			if initErr != nil {
+				log.Fatalf("initialize blank state.git: %v", initErr)
+			}
 		}
 	}
 
+	nodeIP := ""
 	if *mode == "kubernetes" {
-		syncer := k8s.NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+		syncer := k8s.NewClusterSyncerWithDiscovery(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
 		if err := syncer.Start(syncCtx); err != nil {
 			syncCancel()
 			log.Fatalf("start cluster syncer: %v", err)
 		}
 		syncCancel()
+		nodeIP = firstControllerIP(store.ListNodes())
 	}
 
 	if *pluginsDir != "" {
@@ -205,6 +235,9 @@ func main() {
 	var caFingerprint string
 	if *tlsEnabled {
 		sans := splitCSV(*tlsSANS)
+		if nodeIP != "" {
+			sans = append(sans, nodeIP)
+		}
 		if u, parseErr := url.Parse(*publicJoinURL); parseErr == nil && u.Hostname() != "" {
 			sans = append(sans, u.Hostname())
 		}
@@ -225,7 +258,17 @@ func main() {
 		}
 	}
 
-	joinMgr := clusterjoin.NewManager(*clusterEndpoint, *publicJoinURL, caFingerprint)
+	resolvedEP := strings.TrimSpace(*clusterEndpoint)
+	resolvedJoinURL := strings.TrimSpace(*publicJoinURL)
+	if nodeIP != "" {
+		if resolvedEP == "" {
+			resolvedEP = fmt.Sprintf("https://%s:6443", nodeIP)
+		}
+		if resolvedJoinURL == "" {
+			resolvedJoinURL = fmt.Sprintf("https://%s:30443", nodeIP)
+		}
+	}
+	joinMgr := clusterjoin.NewManager(resolvedEP, resolvedJoinURL, caFingerprint)
 
 	origins := splitCSV(*corsOrigins)
 	val := validator.NewValidator(store, dryRunner)
@@ -365,4 +408,23 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func firstControllerIP(nodes []*arkv1.Node) string {
+	for _, n := range nodes {
+		if n.InternalIp == "" {
+			continue
+		}
+		for _, r := range n.Roles {
+			if r == arkv1.NodeRole_NODE_ROLE_CONTROLLER {
+				return n.InternalIp
+			}
+		}
+	}
+	for _, n := range nodes {
+		if n.InternalIp != "" {
+			return n.InternalIp
+		}
+	}
+	return ""
 }

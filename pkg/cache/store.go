@@ -322,6 +322,21 @@ func (s *Store) GetStoragePool(name string) (*arkv1.StoragePool, bool) {
 	return proto.Clone(p).(*arkv1.StoragePool), true
 }
 
+func (s *Store) UpsertStoragePool(p *arkv1.StoragePool) {
+	if p == nil || strings.TrimSpace(p.Name) == "" {
+		return
+	}
+	s.mu.Lock()
+	s.pools[p.Name] = proto.Clone(p).(*arkv1.StoragePool)
+	s.mu.Unlock()
+}
+
+func (s *Store) DeleteStoragePool(name string) {
+	s.mu.Lock()
+	delete(s.pools, name)
+	s.mu.Unlock()
+}
+
 func (s *Store) ListVolumes(tenant string) []*arkv1.Volume {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

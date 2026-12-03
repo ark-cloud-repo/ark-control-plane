@@ -576,3 +576,59 @@ func TestServerProductionAuthAndClusterJoin(t *testing.T) {
 		t.Fatalf("expected 401 on replayed join token, got %d", replayResp.StatusCode)
 	}
 }
+
+func TestGitHTTPBasicAndBearerAuth(t *testing.T) {
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	srv := NewServerWithOptions(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		GitAuthToken: "git-secret-tok",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	gitURL := ts.URL + "/internal/git/state.git/info/refs?service=git-upload-pack"
+	unauthResp, err := ts.Client().Get(gitURL)
+	if err != nil {
+		t.Fatalf("GET unauth git: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated git request, got %d", unauthResp.StatusCode)
+	}
+
+	wrongReq, _ := http.NewRequest(http.MethodGet, gitURL, nil)
+	wrongReq.SetBasicAuth("ark", "wrong-secret")
+	wrongResp, err := ts.Client().Do(wrongReq)
+	if err != nil {
+		t.Fatalf("GET wrong basic auth: %v", err)
+	}
+	_ = wrongResp.Body.Close()
+	if wrongResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong basic auth, got %d", wrongResp.StatusCode)
+	}
+
+	basicReq, _ := http.NewRequest(http.MethodGet, gitURL, nil)
+	basicReq.SetBasicAuth("ark", "git-secret-tok")
+	basicResp, err := ts.Client().Do(basicReq)
+	if err != nil {
+		t.Fatalf("GET basic auth git: %v", err)
+	}
+	_ = basicResp.Body.Close()
+	if basicResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for HTTP Basic Auth git request, got %d", basicResp.StatusCode)
+	}
+
+	bearerReq, _ := http.NewRequest(http.MethodGet, gitURL, nil)
+	bearerReq.Header.Set("Authorization", "Bearer git-secret-tok")
+	bearerResp, err := ts.Client().Do(bearerReq)
+	if err != nil {
+		t.Fatalf("GET bearer auth git: %v", err)
+	}
+	_ = bearerResp.Body.Close()
+	if bearerResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Bearer auth git request, got %d", bearerResp.StatusCode)
+	}
+}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -11,48 +13,102 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	k8scache "k8s.io/client-go/tools/cache"
 )
 
 var (
-	gvrVM     = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
-	gvrPod    = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
-	gvrVpc    = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "vpcs"}
-	gvrSubnet = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "subnets"}
-	gvrPVC    = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
-	gvrNode   = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
+	gvrVM           = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
+	gvrPod          = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+	gvrVpc          = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "vpcs"}
+	gvrSubnet       = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "subnets"}
+	gvrPVC          = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
+	gvrNode         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
+	gvrStorageClass = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
 )
 
 type ClusterSyncer struct {
-	factory dynamicinformer.DynamicSharedInformerFactory
-	store   *cache.Store
-	synced  []k8scache.InformerSynced
+	client       dynamic.Interface
+	disc         discovery.DiscoveryInterface
+	namespace    string
+	factory      dynamicinformer.DynamicSharedInformerFactory
+	store        *cache.Store
+	synced       []k8scache.InformerSynced
+	mu           sync.Mutex
+	extraFactory dynamicinformer.DynamicSharedInformerFactory
+	pendingCRDs  []string
 }
 
 func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace string) *ClusterSyncer {
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
 	s := &ClusterSyncer{
-		factory: factory,
-		store:   store,
+		client:    client,
+		namespace: namespace,
+		factory:   factory,
+		store:     store,
 	}
 
-	s.register(gvrVM, s.onVMUpsert, s.onWorkloadDelete)
-	s.register(gvrPod, s.onPodUpsert, s.onWorkloadDelete)
-	s.register(gvrVpc, s.onVpcUpsert, s.onVpcDelete)
-	s.register(gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
-	s.register(gvrPVC, s.onPVCUpsert, s.onPVCDelete)
-	s.register(gvrNode, s.onNodeUpsert, s.onNodeDelete)
+	s.registerCore(factory)
+	s.register(factory, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+	s.register(factory, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
+	s.register(factory, gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
 	return s
 }
 
+func NewClusterSyncerWithDiscovery(
+	client dynamic.Interface,
+	disc discovery.DiscoveryInterface,
+	store *cache.Store,
+	namespace string,
+) *ClusterSyncer {
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
+	s := &ClusterSyncer{
+		client:    client,
+		disc:      disc,
+		namespace: namespace,
+		factory:   factory,
+		store:     store,
+	}
+
+	s.registerCore(factory)
+	if hasGroupVersion(disc, "kubevirt.io/v1") {
+		s.register(factory, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "kubevirt.io/v1")
+	}
+	if hasGroupVersion(disc, "kubeovn.io/v1") {
+		s.register(factory, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
+		s.register(factory, gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "kubeovn.io/v1")
+	}
+	return s
+}
+
+func (s *ClusterSyncer) registerCore(factory dynamicinformer.DynamicSharedInformerFactory) {
+	s.register(factory, gvrPod, s.onPodUpsert, s.onWorkloadDelete)
+	s.register(factory, gvrPVC, s.onPVCUpsert, s.onPVCDelete)
+	s.register(factory, gvrNode, s.onNodeUpsert, s.onNodeDelete)
+	s.register(factory, gvrStorageClass, s.onStorageClassUpsert, s.onStorageClassDelete)
+}
+
+func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
+	if disc == nil {
+		return false
+	}
+	list, err := disc.ServerResourcesForGroupVersion(gv)
+	return err == nil && list != nil && len(list.APIResources) > 0
+}
+
 func (s *ClusterSyncer) register(
+	factory dynamicinformer.DynamicSharedInformerFactory,
 	gvr schema.GroupVersionResource,
 	upsert func(*unstructured.Unstructured),
 	del func(*unstructured.Unstructured),
 ) {
-	inf := s.factory.ForResource(gvr).Informer()
+	inf := factory.ForResource(gvr).Informer()
 	_, _ = inf.AddEventHandler(k8scache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if u := toUnstructured(obj); u != nil {
@@ -70,7 +126,9 @@ func (s *ClusterSyncer) register(
 			}
 		},
 	})
+	s.mu.Lock()
 	s.synced = append(s.synced, inf.HasSynced)
+	s.mu.Unlock()
 }
 
 func (s *ClusterSyncer) Start(ctx context.Context) error {
@@ -81,7 +139,43 @@ func (s *ClusterSyncer) Start(ctx context.Context) error {
 		}
 		return fmt.Errorf("failed to sync cluster informers")
 	}
+	if len(s.pendingCRDs) > 0 && s.disc != nil {
+		go s.watchPendingCRDs(ctx)
+	}
 	return nil
+}
+
+func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	pending := append([]string(nil), s.pendingCRDs...)
+	for len(pending) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			var remaining []string
+			for _, gv := range pending {
+				if !hasGroupVersion(s.disc, gv) {
+					remaining = append(remaining, gv)
+					continue
+				}
+				f := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.namespace, nil)
+				switch gv {
+				case "kubevirt.io/v1":
+					s.register(f, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+				case "kubeovn.io/v1":
+					s.register(f, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
+					s.register(f, gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
+				}
+				s.mu.Lock()
+				s.extraFactory = f
+				s.mu.Unlock()
+				f.Start(ctx.Done())
+			}
+			pending = remaining
+		}
+	}
 }
 
 func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
@@ -370,6 +464,36 @@ func (s *ClusterSyncer) onNodeDelete(u *unstructured.Unstructured) {
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
 }
 
+func (s *ClusterSyncer) onStorageClassUpsert(u *unstructured.Unstructured) {
+	provisioner, _, _ := unstructured.NestedString(u.Object, "provisioner")
+	if provisioner == "" {
+		provisioner = u.GetName()
+	}
+	anns := u.GetAnnotations()
+	isDefault := anns != nil && (anns["storageclass.kubernetes.io/is-default-class"] == "true" ||
+		anns["storageclass.beta.kubernetes.io/is-default-class"] == "true")
+	supportsRWX := anns != nil && anns["ark.cloudos.io/supports-rwx"] == "true"
+	if !supportsRWX {
+		lower := strings.ToLower(provisioner)
+		for _, tok := range []string{"nfs", "cephfs", "longhorn", "smb", "efs", "file.csi", "gluster", "trident", "fsx"} {
+			if strings.Contains(lower, tok) {
+				supportsRWX = true
+				break
+			}
+		}
+	}
+	s.store.UpsertStoragePool(&arkv1.StoragePool{
+		Name:        u.GetName(),
+		CsiDriver:   provisioner,
+		SupportsRwx: supportsRWX,
+		DefaultPool: isDefault,
+	})
+}
+
+func (s *ClusterSyncer) onStorageClassDelete(u *unstructured.Unstructured) {
+	s.store.DeleteStoragePool(u.GetName())
+}
+
 func toUnstructured(obj any) *unstructured.Unstructured {
 	if u, ok := obj.(*unstructured.Unstructured); ok {
 		return u
@@ -487,16 +611,24 @@ func extractNodeRoles(labels map[string]string) []arkv1.NodeRole {
 		return []arkv1.NodeRole{arkv1.NodeRole_NODE_ROLE_COMPUTE}
 	}
 	var roles []arkv1.NodeRole
-	if _, ok := labels["node-role.kubernetes.io/control-plane"]; ok {
+	hasAny := func(keys ...string) bool {
+		for _, k := range keys {
+			if _, ok := labels[k]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if hasAny("node-role.kubernetes.io/control-plane", "node-role.cloudos.io/controller", "ark.cloud/role-controller") {
 		roles = append(roles, arkv1.NodeRole_NODE_ROLE_CONTROLLER)
 	}
-	if _, ok := labels["ark.cloud/role-network-gw"]; ok {
+	if hasAny("ark.cloud/role-network-gw", "node-role.cloudos.io/network-gw") {
 		roles = append(roles, arkv1.NodeRole_NODE_ROLE_NETWORK_GW)
 	}
-	if _, ok := labels["ark.cloud/role-storage"]; ok {
+	if hasAny("ark.cloud/role-storage", "node-role.cloudos.io/storage") {
 		roles = append(roles, arkv1.NodeRole_NODE_ROLE_STORAGE)
 	}
-	if _, ok := labels["node-role.kubernetes.io/worker"]; ok || len(roles) == 0 {
+	if hasAny("node-role.kubernetes.io/worker", "node-role.cloudos.io/compute", "ark.cloud/role-compute") || len(roles) == 0 {
 		roles = append(roles, arkv1.NodeRole_NODE_ROLE_COMPUTE)
 	}
 	return roles
