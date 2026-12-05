@@ -51,13 +51,14 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 	}
 
 	emit("", nil, map[string]any{
-		"rev":       0,
-		"cpPhase":   "Idle",
-		"gitLease":  "Free",
-		"ipLock":    map[string]string{"ip1": "Free", "ip2": "Free"},
-		"liveState": map[string]string{"r1": "Absent", "r2": "Absent"},
-		"liveIP":    map[string]string{"r1": "None", "r2": "None"},
-		"liveSpec":  map[string]int{"r1": 0, "r2": 0},
+		"rev":         0,
+		"commitCount": 0,
+		"cpPhase":     "Idle",
+		"gitLease":    "Free",
+		"ipLock":      map[string]string{"ip1": "Free", "ip2": "Free"},
+		"liveState":   map[string]string{"r1": "Absent", "r2": "Absent"},
+		"liveIP":      map[string]string{"r1": "None", "r2": "None"},
+		"liveSpec":    map[string]int{"r1": 0, "r2": 0},
 	})
 
 	r1Path, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "r1")
@@ -70,11 +71,12 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 		t.Fatalf("CommitBundle r1: %v", err)
 	}
 	emit("LiveCreate", []any{"r1", "ip1", 1}, map[string]any{
-		"rev":       1,
-		"liveState": map[string]string{"r1": "Running", "r2": "Absent"},
-		"liveIP":    map[string]string{"r1": "ip1", "r2": "None"},
-		"liveSpec":  map[string]int{"r1": 1, "r2": 0},
-		"ipLock":    map[string]string{"ip1": "r1", "ip2": "Free"},
+		"rev":         1,
+		"commitCount": 1,
+		"liveState":   map[string]string{"r1": "Running", "r2": "Absent"},
+		"liveIP":      map[string]string{"r1": "ip1", "r2": "None"},
+		"liveSpec":    map[string]int{"r1": 1, "r2": 0},
+		"ipLock":      map[string]string{"ip1": "r1", "ip2": "Free"},
 	})
 
 	r2Path, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "r2")
@@ -86,11 +88,12 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 		t.Fatalf("CommitBundle r2: %v", err)
 	}
 	emit("LiveCreate", []any{"r2", "ip2", 1}, map[string]any{
-		"rev":       2,
-		"liveState": map[string]string{"r1": "Running", "r2": "Running"},
-		"liveIP":    map[string]string{"r1": "ip1", "r2": "ip2"},
-		"liveSpec":  map[string]int{"r1": 1, "r2": 1},
-		"ipLock":    map[string]string{"ip1": "r1", "ip2": "r2"},
+		"rev":         2,
+		"commitCount": 2,
+		"liveState":   map[string]string{"r1": "Running", "r2": "Running"},
+		"liveIP":      map[string]string{"r1": "ip1", "r2": "ip2"},
+		"liveSpec":    map[string]int{"r1": 1, "r2": 1},
+		"ipLock":      map[string]string{"ip1": "r1", "ip2": "r2"},
 	})
 
 	r1SpecV2, _ := adapters.BuildVirtualMachineYAML("prod-core", "r1", map[string]any{
@@ -102,8 +105,9 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 		t.Fatalf("CommitBundle r1 v2: %v", err)
 	}
 	emit("LiveUpdateSpec", []any{"r1", 2}, map[string]any{
-		"rev":      3,
-		"liveSpec": map[string]int{"r1": 2, "r2": 1},
+		"rev":         3,
+		"commitCount": 3,
+		"liveSpec":    map[string]int{"r1": 2, "r2": 1},
 	})
 
 	meta, err := eng.GetRevisionSnapshotDetailed("prod-core", rev1.Id)
@@ -116,7 +120,7 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 	emit("ScrubRevisionSnapshot", []any{1, "r1"}, map[string]any{
 		"cpPhase":       "Scrubbed",
 		"cpSnapRev":     1,
-		"cpBaseHead":    3,
+		"cpBaseHead":    -1,
 		"cpTarget":      "r1",
 		"cpDesiredIP":   "ip1",
 		"cpDesiredSpec": 1,
@@ -135,8 +139,8 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 		t.Fatalf("expected ErrStaleHeadRevision, got %v", err)
 	}
 
-	emit("BeginCherryPickCommit", nil, map[string]any{
-		"cpPhase":  "Committing",
+	emit("AcquireCherryPickLockAndLease", nil, map[string]any{
+		"cpPhase":  "LeaseHeld",
 		"gitLease": "CherryPicker",
 		"ipLock":   map[string]string{"ip1": "r1", "ip2": "r2"},
 	})
@@ -144,13 +148,17 @@ func TestCherryPickRestoreConformAndUnrelatedVMUntouched(t *testing.T) {
 	if _, _, err := eng.CommitSingleResourceForward(ctx, "admin@ark", "127.0.0.1", "prod-core", rev3.Id, arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "r1", snapRaw, "Cherry-pick r1", nil, nil); err != nil {
 		t.Fatalf("CommitSingleResourceForward: %v", err)
 	}
-	emit("FinishCherryPickForwardCommit", nil, map[string]any{
+	emit("CommitCherryPickUnderLease", nil, map[string]any{
 		"rev":         4,
+		"commitCount": 4,
 		"cpCommitRev": 4,
-		"cpPhase":     "Reconciling",
+		"cpPhase":     "CommittedUnwatched",
 		"gitLease":    "Free",
 		"liveState":   map[string]string{"r1": "Running", "r2": "Running"},
 		"liveSpec":    map[string]int{"r1": 1, "r2": 1},
+	})
+	emit("RegisterCherryPickWatchdog", nil, map[string]any{
+		"cpPhase": "Reconciling",
 	})
 
 	treeFiles, err := eng.CurrentTreeFiles()

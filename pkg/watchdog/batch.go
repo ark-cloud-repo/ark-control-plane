@@ -43,8 +43,12 @@ type batchTxState struct {
 	Mode              string
 	Phase             string
 	AutoCommit        bool
+	GhostDraftID      string
+	GhostBoundTenant  string
 	GhostDryRunPassed bool
 	GhostConfirmed    bool
+	ExpectedHead      int
+	CommitRev         int
 	Targets           map[string]bool
 	OpKind            map[string]string
 	ReqIP             map[string]string
@@ -64,9 +68,11 @@ type BatchWatchdog struct {
 	txs          map[string]*batchTxState
 	ipLock       map[string]string
 	clusterState map[string]string
+	liveIP       map[string]string
 	committed    map[string]int
 	gitLease     string
 	treeRev      int
+	commitCount  int
 	maxRevs      int
 	traceStarted bool
 }
@@ -87,23 +93,27 @@ func NewBatchWatchdog(store *cache.Store, engine *gitengine.Engine, val *validat
 			"r1": "Absent",
 			"r2": "Absent",
 		},
+		liveIP:    map[string]string{"r1": "None", "r2": "None"},
 		committed: map[string]int{"r1": 0, "r2": 0},
 		gitLease:  "Free",
-		maxRevs:   3,
+		maxRevs:   5,
 	}
 }
 
 func newIdleBatchTx() *batchTxState {
 	return &batchTxState{
-		Origin:     "None",
-		Mode:       "NONE",
-		Phase:      "Idle",
-		Targets:    make(map[string]bool),
-		OpKind:     map[string]string{"r1": "None", "r2": "None"},
-		ReqIP:      map[string]string{"r1": "None", "r2": "None"},
-		LockCursor: make(map[string]bool),
-		ClaimedIPs: make(map[string]bool),
-		PrevSpec:   map[string]int{"r1": 0, "r2": 0},
+		Origin:           "None",
+		Mode:             "NONE",
+		Phase:            "Idle",
+		GhostDraftID:     "None",
+		GhostBoundTenant: "None",
+		ExpectedHead:     -1,
+		Targets:          make(map[string]bool),
+		OpKind:           map[string]string{"r1": "None", "r2": "None"},
+		ReqIP:            map[string]string{"r1": "None", "r2": "None"},
+		LockCursor:       make(map[string]bool),
+		ClaimedIPs:       make(map[string]bool),
+		PrevSpec:         map[string]int{"r1": 0, "r2": 0},
 	}
 }
 
@@ -136,8 +146,16 @@ func (b *BatchWatchdog) stageBatch(txID, origin, actionName string, batch Tracke
 	tx.Mode = "STAGED"
 	tx.Phase = "Drafting"
 	tx.AutoCommit = false
+	if origin == "JevGhost" {
+		tx.GhostDraftID = txID
+		tx.GhostBoundTenant = "prod-core"
+	} else {
+		tx.GhostDraftID = "None"
+		tx.GhostBoundTenant = "None"
+	}
 	tx.GhostDryRunPassed = false
 	tx.GhostConfirmed = false
+	tx.ExpectedHead = -1
 	tx.Targets = make(map[string]bool)
 	tx.OpKind = map[string]string{"r1": "None", "r2": "None"}
 	tx.ReqIP = map[string]string{"r1": "None", "r2": "None"}
@@ -181,6 +199,7 @@ func (b *BatchWatchdog) ValidateGhostBlueprint(ctx context.Context, txID string)
 		}
 	}
 	tx.GhostDryRunPassed = true
+	tx.ExpectedHead = b.treeRev
 	return b.emitTraceLocked("ValidateGhostBlueprint", []any{txID})
 }
 
@@ -204,9 +223,10 @@ func (b *BatchWatchdog) SubmitUserStagedCart(txID string) error {
 	if tx == nil || tx.Phase != "Drafting" || tx.Origin != "UserStaged" {
 		return fmt.Errorf("tx %s cannot submit staged cart", txID)
 	}
+	tx.ExpectedHead = b.treeRev
 	tx.Phase = "Locking"
 	tx.LockCursor = cloneBoolMap(tx.Targets)
-	return b.emitTraceLocked("SubmitUserStagedCart", []any{txID})
+	return b.emitTraceLocked("SubmitLegacyStagedCart", []any{txID})
 }
 
 func (b *BatchWatchdog) AcquireNextOpLock(txID, resource string) error {
@@ -294,16 +314,16 @@ func (b *BatchWatchdog) PassDryRunAcquireGitLease(ctx context.Context, txID stri
 		}
 	}
 	b.gitLease = txID
-	tx.Phase = "Committing"
+	tx.Phase = "LeaseHeld"
 	tx.PrevSpec = cloneIntMap(b.committed)
-	return b.emitTraceLocked("PassDryRunAcquireGitLease", []any{txID})
+	return b.emitTraceLocked("AcquireGitLease", []any{txID})
 }
 
 func (b *BatchWatchdog) CommitBatchAndReleaseGitLease(ctx context.Context, txID string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	tx := b.txs[txID]
-	if tx == nil || tx.Phase != "Committing" || b.gitLease != txID {
+	if tx == nil || tx.Phase != "LeaseHeld" || b.gitLease != txID {
 		return "", fmt.Errorf("tx %s not holding commit lease", txID)
 	}
 
@@ -371,14 +391,23 @@ func (b *BatchWatchdog) CommitBatchAndReleaseGitLease(ctx context.Context, txID 
 
 	b.gitLease = "Free"
 	b.treeRev++
-	tx.Phase = "Monitoring"
+	b.commitCount++
+	tx.CommitRev = b.treeRev
+	tx.Phase = "CommittedUnwatched"
 	for r := range tx.Targets {
 		b.committed[r]++
 		if tx.OpKind[r] == "Create" {
 			b.clusterState[r] = "Provisioning"
+			b.liveIP[r] = tx.ReqIP[r]
+		} else if tx.OpKind[r] == "Update" && tx.ReqIP[r] != "None" {
+			b.liveIP[r] = tx.ReqIP[r]
 		}
 	}
-	if err := b.emitTraceLocked("CommitBatchAndReleaseGitLease", []any{txID}); err != nil {
+	if err := b.emitTraceLocked("CommitBatchUnderLease", []any{txID}); err != nil {
+		return "", err
+	}
+	tx.Phase = "Monitoring"
+	if err := b.emitTraceLocked("RegisterBatchWatchdog", []any{txID}); err != nil {
 		return "", err
 	}
 	return tx.Batch.CommitRevID, nil
@@ -487,9 +516,8 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 	}
 
 	tx.Phase = "Reverted"
-	if b.treeRev < b.maxRevs {
-		b.treeRev++
-	}
+	b.treeRev++
+	b.commitCount++
 	for ipLabel := range tx.ClaimedIPs {
 		b.ipLock[ipLabel] = "Free"
 	}
@@ -498,6 +526,7 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 		if tx.OpKind[r] == "Create" {
 			b.clusterState[r] = "Deleted"
 			b.committed[r] = 0
+			b.liveIP[r] = "None"
 		} else {
 			b.clusterState[r] = "Running"
 			b.committed[r] = tx.PrevSpec[r]
@@ -526,8 +555,12 @@ func (b *BatchWatchdog) emitTraceLocked(action string, params []any) error {
 	txMode := make(map[string]string, 2)
 	txPhase := make(map[string]string, 2)
 	autoCommit := make(map[string]bool, 2)
+	ghostDraftID := make(map[string]string, 2)
+	ghostBoundTenant := make(map[string]string, 2)
 	ghostDryRun := make(map[string]bool, 2)
 	ghostConfirm := make(map[string]bool, 2)
+	txExpectedHead := make(map[string]int, 2)
+	txCommitRev := make(map[string]int, 2)
 
 	for _, id := range []string{"tx1", "tx2"} {
 		tx := b.txs[id]
@@ -535,8 +568,12 @@ func (b *BatchWatchdog) emitTraceLocked(action string, params []any) error {
 		txMode[id] = tx.Mode
 		txPhase[id] = tx.Phase
 		autoCommit[id] = tx.AutoCommit
+		ghostDraftID[id] = tx.GhostDraftID
+		ghostBoundTenant[id] = tx.GhostBoundTenant
 		ghostDryRun[id] = tx.GhostDryRunPassed
 		ghostConfirm[id] = tx.GhostConfirmed
+		txExpectedHead[id] = tx.ExpectedHead
+		txCommitRev[id] = tx.CommitRev
 	}
 
 	state := map[string]any{
@@ -544,13 +581,19 @@ func (b *BatchWatchdog) emitTraceLocked(action string, params []any) error {
 		"txMode":            txMode,
 		"txPhase":           txPhase,
 		"autoCommit":        autoCommit,
+		"ghostDraftID":      ghostDraftID,
+		"ghostBoundTenant":  ghostBoundTenant,
 		"ghostDryRunPassed": ghostDryRun,
 		"ghostConfirmed":    ghostConfirm,
+		"txExpectedHead":    txExpectedHead,
+		"txCommitRev":       txCommitRev,
 		"gitLease":          b.gitLease,
 		"ipLock":            cloneStringMap(b.ipLock),
 		"clusterState":      cloneStringMap(b.clusterState),
+		"liveIP":            cloneStringMap(b.liveIP),
 		"committedSpec":     cloneIntMap(b.committed),
 		"treeRev":           b.treeRev,
+		"commitCount":       b.commitCount,
 	}
 
 	obs := trace.Observation{
