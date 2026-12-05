@@ -32,6 +32,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -74,6 +75,9 @@ func main() {
 	clusterSecretsFile := flag.String("cluster-secrets-file", "", "path to persisted cluster secrets file")
 	jevMCPURL := flag.String("jev-mcp-url", "", "URL of ai-jev-mcp JSON-RPC server")
 	jevMCPToken := flag.String("jev-mcp-token", "", "bearer token for ai-jev-mcp")
+	fluxNamespace := flag.String("flux-namespace", k8s.DefaultFluxNamespace, "namespace of Flux Kustomization observed for tenant batches")
+	fluxKustomizationName := flag.String("flux-kustomization-name", "ark-tenants", "name of Flux Kustomization observed for tenant batches")
+	fluxSourceName := flag.String("flux-source-name", "ark-state-git", "name of Flux GitRepository source for tenant batches")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
@@ -106,6 +110,9 @@ func main() {
 	applyEnvFallback(publicJoinURL, "ARK_PUBLIC_JOIN_URL")
 	applyEnvFallback(jevMCPURL, "ARK_JEV_MCP_URL")
 	applyEnvFallback(jevMCPToken, "ARK_JEV_MCP_TOKEN")
+	applyEnvFallback(fluxNamespace, "ARK_FLUX_NAMESPACE")
+	applyEnvFallback(fluxKustomizationName, "ARK_FLUX_KUSTOMIZATION_NAME")
+	applyEnvFallback(fluxSourceName, "ARK_FLUX_SOURCE_NAME")
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
@@ -215,11 +222,21 @@ func main() {
 		}
 	}
 
+	val := validator.NewValidator(store, dryRunner)
+	bw := watchdog.NewBatchWatchdog(store, engine, val, nil)
+	bw.SetFluxTarget(*fluxNamespace, *fluxKustomizationName, "GitRepository", *fluxSourceName, "tenants")
+	if recovered, recErr := bw.RecoverPendingBatches(rootCtx); recErr != nil {
+		log.Printf("recover pending batches: %v", recErr)
+	} else if recovered > 0 {
+		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
+	}
+
 	nodeIP := ""
 	if *mode == "kubernetes" {
-		syncer := k8s.NewClusterSyncerWithDiscovery(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll)
+		syncer := k8s.NewClusterSyncerWithFluxNamespace(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll, *fluxNamespace)
+		syncer.SetBatchObserver(bw)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
-		if err := syncer.Start(syncCtx); err != nil {
+		if err := syncer.StartWithSyncTimeout(rootCtx, syncCtx); err != nil {
 			syncCancel()
 			log.Fatalf("start cluster syncer: %v", err)
 		}
@@ -277,7 +294,6 @@ func main() {
 	joinMgr := clusterjoin.NewManager(resolvedEP, resolvedJoinURL, caFingerprint)
 
 	origins := splitCSV(*corsOrigins)
-	val := validator.NewValidator(store, dryRunner)
 	upg := upgrade.NewManager(store, engine, nil)
 	proxy := consoleproxy.NewProxyWithOrigins(consoleSecret, store, dialer, origins)
 	var packetTracer nettrace.PacketTracer = nettrace.NewStandaloneSimulator(store)
@@ -296,6 +312,7 @@ func main() {
 		RequireAuth:       *requireAuth,
 		PacketTracer:      packetTracer,
 		JevBridge:         jevClient,
+		BatchWatchdog:     bw,
 	}
 	if *fluxWebhookURL != "" {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)

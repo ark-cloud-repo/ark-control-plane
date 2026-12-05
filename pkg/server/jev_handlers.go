@@ -110,6 +110,13 @@ func (s *services) CompileIntent(
 		valResp.OperationsDigest = digest
 	}
 
+	if s.stagedObserver != nil && preview.GhostDraftId != "" {
+		s.stagedObserver.OnCompileGhostIntent(preview.GhostDraftId, id.Actor, tenant, headBeforeRead, compiled.Operations)
+		if valid {
+			s.stagedObserver.OnValidateGhostBlueprint(preview.GhostDraftId, headBeforeRead, compiled.Operations)
+		}
+	}
+
 	return connect.NewResponse(&arkv1.CompileIntentResponse{
 		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
 		Comment:        compiled.Comment,

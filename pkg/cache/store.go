@@ -116,6 +116,49 @@ func (s *Store) ReleaseIP(ip, owner string) {
 	}
 }
 
+func (s *Store) ReleaseObservedPriorIP(ownerID, ip string) {
+	s.ReleaseIP(ip, ownerID)
+}
+
+func (s *Store) ReleaseObservedWorkloadIPs(ownerID, name string) {
+	s.ReleaseUnprotectedWorkloadIPs(ownerID, name, nil)
+}
+
+func (s *Store) ReleaseUnprotectedWorkloadIPs(ownerID, name string, isProtected func(ip string) bool) {
+	if ownerID == "" && name == "" {
+		return
+	}
+	s.ipMu.Lock()
+	var candidates []string
+	for ip, lockedOwner := range s.ipLocks {
+		if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+			candidates = append(candidates, ip)
+		}
+	}
+	s.ipMu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+	var toDelete []string
+	for _, ip := range candidates {
+		if isProtected == nil || !isProtected(ip) {
+			toDelete = append(toDelete, ip)
+		}
+	}
+	if len(toDelete) == 0 {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	for _, ip := range toDelete {
+		if lockedOwner, ok := s.ipLocks[ip]; ok {
+			if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+				delete(s.ipLocks, ip)
+			}
+		}
+	}
+}
+
 func (s *Store) ReleaseIPsByOwner(owner string) {
 	if owner == "" {
 		return
@@ -210,8 +253,6 @@ func (s *Store) DeleteWorkload(id string) bool {
 	}
 	s.mu.Unlock()
 	if ok {
-		s.ReleaseIPsByOwner(w.Id)
-		s.ReleaseIPsByOwner(w.Name)
 		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, w.Id)
 		if w.Relations != nil {
 			s.PublishTopology(w.TenantId, w.Relations.VpcId)
