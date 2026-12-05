@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
@@ -18,6 +19,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -39,26 +41,33 @@ func sourceIPFromContext(ctx context.Context) string {
 type PostCommitHook func(ctx context.Context, revisionID, tenantID string, paths []string)
 
 type ServerOptions struct {
-	AllowedOrigins    []string
-	GitAuthToken      string
-	PostCommitHook    PostCommitHook
-	JoinManager       *clusterjoin.Manager
-	TokenManager      *auth.TokenManager
-	AdminUser         string
-	AdminPasswordHash string
-	RequireAuth       bool
-	PacketTracer      nettrace.PacketTracer
-	JevBridge         *jevbridge.Client
+	AllowedOrigins              []string
+	GitAuthToken                string
+	PostCommitHook              PostCommitHook
+	JoinManager                 *clusterjoin.Manager
+	TokenManager                *auth.TokenManager
+	AdminUser                   string
+	AdminPasswordHash           string
+	RequireAuth                 bool
+	PacketTracer                nettrace.PacketTracer
+	JevBridge                   *jevbridge.Client
+	BatchWatchdog               *watchdog.BatchWatchdog
+	StagedObserver              StagedTraceObserver
+	CherryPickObserver          CherryPickTraceObserver
+	SimulateCrashBeforeWatchdog bool
 }
 
 type Server struct {
-	store     *cache.Store
-	engine    *gitengine.Engine
-	validator *validator.Validator
-	upgrade   *upgrade.Manager
-	proxy     *consoleproxy.Proxy
-	opts      ServerOptions
-	handler   http.Handler
+	store                       *cache.Store
+	engine                      *gitengine.Engine
+	validator                   *validator.Validator
+	upgrade                     *upgrade.Manager
+	proxy                       *consoleproxy.Proxy
+	batchWatchdog               *watchdog.BatchWatchdog
+	ghostDrafts                 *GhostDraftStore
+	simulateCrashBeforeWatchdog *atomic.Bool
+	opts                        ServerOptions
+	handler                     http.Handler
 }
 
 func NewServer(
@@ -79,16 +88,37 @@ func NewServerWithOptions(
 	proxy *consoleproxy.Proxy,
 	opts ServerOptions,
 ) *Server {
+	bw := opts.BatchWatchdog
+	if bw == nil {
+		bw = watchdog.NewBatchWatchdog(store, engine, val, nil)
+	}
+	crashFlag := &atomic.Bool{}
+	crashFlag.Store(opts.SimulateCrashBeforeWatchdog)
 	s := &Server{
-		store:     store,
-		engine:    engine,
-		validator: val,
-		upgrade:   upg,
-		proxy:     proxy,
-		opts:      opts,
+		store:                       store,
+		engine:                      engine,
+		validator:                   val,
+		upgrade:                     upg,
+		proxy:                       proxy,
+		batchWatchdog:               bw,
+		ghostDrafts:                 newGhostDraftStore(),
+		simulateCrashBeforeWatchdog: crashFlag,
+		opts:                        opts,
 	}
 	s.handler = s.buildHandler()
 	return s
+}
+
+func (s *Server) SetSimulateCrashBeforeWatchdog(enabled bool) {
+	s.simulateCrashBeforeWatchdog.Store(enabled)
+}
+
+func (s *Server) BatchWatchdog() *watchdog.BatchWatchdog {
+	return s.batchWatchdog
+}
+
+func (s *Server) GhostDraftStore() *GhostDraftStore {
+	return s.ghostDrafts
 }
 
 func (s *Server) Handler() http.Handler {
@@ -127,16 +157,20 @@ func (s *Server) buildHandler() http.Handler {
 	}
 
 	svc := &services{
-		store:          s.store,
-		engine:         s.engine,
-		validator:      s.validator,
-		upgrade:        s.upgrade,
-		proxy:          s.proxy,
-		joinManager:    s.opts.JoinManager,
-		postCommitHook: s.opts.PostCommitHook,
-		tracer:         tracer,
-		jevBridge:      jev,
-		ghostDrafts:    newGhostDraftStore(),
+		store:                       s.store,
+		engine:                      s.engine,
+		validator:                   s.validator,
+		upgrade:                     s.upgrade,
+		proxy:                       s.proxy,
+		joinManager:                 s.opts.JoinManager,
+		postCommitHook:              s.opts.PostCommitHook,
+		tracer:                      tracer,
+		jevBridge:                   jev,
+		ghostDrafts:                 s.ghostDrafts,
+		batchWatchdog:               s.batchWatchdog,
+		stagedObserver:              s.opts.StagedObserver,
+		cpObserver:                  s.opts.CherryPickObserver,
+		simulateCrashBeforeWatchdog: s.simulateCrashBeforeWatchdog,
 	}
 
 	p1, h1 := arkv1connect.NewWorkloadServiceHandler(svc)
@@ -153,6 +187,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p6, h6)
 	p7, h7 := arkv1connect.NewTransactionServiceHandler(svc)
 	mux.Handle(p7, h7)
+	p8, h8 := arkv1connect.NewNetworkDiagnosticsServiceHandler(svc)
+	mux.Handle(p8, h8)
+	p9, h9 := arkv1connect.NewPatchBayServiceHandler(svc)
+	mux.Handle(p9, h9)
+	p10, h10 := arkv1connect.NewTimeMachineServiceHandler(svc)
+	mux.Handle(p10, h10)
+	p11, h11 := arkv1connect.NewIntentServiceHandler(svc)
+	mux.Handle(p11, h11)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))

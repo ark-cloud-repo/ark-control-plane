@@ -32,6 +32,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -278,6 +279,12 @@ func main() {
 
 	origins := splitCSV(*corsOrigins)
 	val := validator.NewValidator(store, dryRunner)
+	bw := watchdog.NewBatchWatchdog(store, engine, val, nil)
+	if recovered, recErr := bw.RecoverPendingBatches(rootCtx); recErr != nil {
+		log.Printf("recover pending batches: %v", recErr)
+	} else if recovered > 0 {
+		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
+	}
 	upg := upgrade.NewManager(store, engine, nil)
 	proxy := consoleproxy.NewProxyWithOrigins(consoleSecret, store, dialer, origins)
 	var packetTracer nettrace.PacketTracer = nettrace.NewStandaloneSimulator(store)
@@ -296,6 +303,7 @@ func main() {
 		RequireAuth:       *requireAuth,
 		PacketTracer:      packetTracer,
 		JevBridge:         jevClient,
+		BatchWatchdog:     bw,
 	}
 	if *fluxWebhookURL != "" {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)

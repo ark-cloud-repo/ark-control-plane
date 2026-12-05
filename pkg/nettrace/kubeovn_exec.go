@@ -200,7 +200,10 @@ var reDatapath = regexp.MustCompile(`dp="([^"]+)"`)
 func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (arkv1.TraceVerdict, []*arkv1.TraceHop) {
 	lines := strings.Split(raw, "\n")
 	var hops []*arkv1.TraceHop
-	verdict := arkv1.TraceVerdict_TRACE_VERDICT_ALLOW
+	sawDrop := false
+	sawReject := false
+	sawSNAT := false
+	sawOutput := false
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -216,7 +219,7 @@ func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (ark
 
 		switch {
 		case strings.Contains(lower, "drop"):
-			verdict = arkv1.TraceVerdict_TRACE_VERDICT_DROP
+			sawDrop = true
 			hops = append(hops, &arkv1.TraceHop{
 				Index:              idx,
 				Kind:               arkv1.TraceHopKind_TRACE_HOP_KIND_ACL,
@@ -228,8 +231,21 @@ func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (ark
 				SimulatedLatencyUs: 50,
 				Detail:             "Dropped by OVN pipeline: " + trimmed,
 			})
+		case strings.Contains(lower, "reject(") || strings.HasPrefix(lower, "reject"):
+			sawReject = true
+			hops = append(hops, &arkv1.TraceHop{
+				Index:              idx,
+				Kind:               arkv1.TraceHopKind_TRACE_HOP_KIND_ACL,
+				DatapathName:       dp,
+				NodeId:             dp,
+				Direction:          arkv1.RuleDirection_RULE_DIRECTION_INGRESS,
+				MatchedFlow:        trimmed,
+				Verdict:            arkv1.TraceVerdict_TRACE_VERDICT_REJECT,
+				SimulatedLatencyUs: 50,
+				Detail:             "Rejected by OVN pipeline: " + trimmed,
+			})
 		case strings.Contains(lower, "ct_snat"):
-			verdict = arkv1.TraceVerdict_TRACE_VERDICT_REDIRECT_SNAT
+			sawSNAT = true
 			hops = append(hops, &arkv1.TraceHop{
 				Index:              idx,
 				Kind:               arkv1.TraceHopKind_TRACE_HOP_KIND_NAT_GATEWAY,
@@ -241,9 +257,13 @@ func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (ark
 				SimulatedLatencyUs: 80,
 				Detail:             "SNAT translation applied",
 			})
-		case strings.HasPrefix(lower, "ingress("):
+		case strings.HasPrefix(lower, "ingress(") || strings.HasPrefix(lower, "egress("):
 			kind := arkv1.TraceHopKind_TRACE_HOP_KIND_LOGICAL_SWITCH
 			nodeID := dp
+			dir := arkv1.RuleDirection_RULE_DIRECTION_EGRESS
+			if strings.HasPrefix(lower, "egress(") {
+				dir = arkv1.RuleDirection_RULE_DIRECTION_INGRESS
+			}
 			if strings.Contains(dp, "router") || strings.Contains(dp, "lr") {
 				kind = arkv1.TraceHopKind_TRACE_HOP_KIND_LOGICAL_ROUTER
 			} else if len(hops) == 0 && srcNodeID != "" {
@@ -255,13 +275,14 @@ func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (ark
 				Kind:               kind,
 				DatapathName:       dp,
 				NodeId:             nodeID,
-				Direction:          arkv1.RuleDirection_RULE_DIRECTION_EGRESS,
+				Direction:          dir,
 				MatchedFlow:        trimmed,
-				Verdict:            arkv1.TraceVerdict_TRACE_VERDICT_ALLOW,
+				Verdict:            arkv1.TraceVerdict_TRACE_VERDICT_UNSPECIFIED,
 				SimulatedLatencyUs: 40,
 				Detail:             trimmed,
 			})
-		case strings.HasPrefix(lower, "output("):
+		case strings.HasPrefix(lower, "output(") || strings.HasPrefix(lower, "output;"):
+			sawOutput = true
 			nodeID := dp
 			if dstNodeID != "" {
 				nodeID = dstNodeID
@@ -280,8 +301,19 @@ func ParseOvnTraceOutput(raw, srcNodeID, dstNodeID, defaultSubnetID string) (ark
 		}
 	}
 
+	verdict := arkv1.TraceVerdict_TRACE_VERDICT_UNREACHABLE
+	switch {
+	case sawDrop:
+		verdict = arkv1.TraceVerdict_TRACE_VERDICT_DROP
+	case sawReject:
+		verdict = arkv1.TraceVerdict_TRACE_VERDICT_REJECT
+	case sawOutput && sawSNAT:
+		verdict = arkv1.TraceVerdict_TRACE_VERDICT_REDIRECT_SNAT
+	case sawOutput:
+		verdict = arkv1.TraceVerdict_TRACE_VERDICT_ALLOW
+	}
+
 	if len(hops) == 0 {
-		verdict = arkv1.TraceVerdict_TRACE_VERDICT_UNREACHABLE
 		hops = append(hops, &arkv1.TraceHop{
 			Index:        1,
 			Kind:         arkv1.TraceHopKind_TRACE_HOP_KIND_LOGICAL_SWITCH,

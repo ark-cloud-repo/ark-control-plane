@@ -2,12 +2,14 @@ package nettrace
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"gopkg.in/yaml.v3"
 )
 
 func setupNetTraceStore(t *testing.T) *cache.Store {
@@ -183,5 +185,111 @@ output("redis-cache.prod-core")`,
 	}
 	if strings.Contains(exec.argv[3], ";") || resp.EngineMode != "kube-ovn-trace" || len(resp.Hops) != 3 {
 		t.Fatalf("unexpected Kube-OVN trace response: %+v", resp)
+	}
+	if resp.FinalVerdict != arkv1.TraceVerdict_TRACE_VERDICT_REDIRECT_SNAT {
+		t.Fatalf("expected REDIRECT_SNAT, got %v", resp.FinalVerdict)
+	}
+
+	allowTrace := `ingress(dp="subnet-app", inport="api-gateway-01.prod-core")
+egress(dp="subnet-app", outport="redis-cache.prod-core")
+output("redis-cache.prod-core")`
+	if v, _ := ParseOvnTraceOutput(allowTrace, "api-gateway-01", "redis-cache", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_ALLOW {
+		t.Fatalf("expected ALLOW on complete v1.13 trace, got %v", v)
+	}
+
+	dropAfterSNAT := `ingress(dp="subnet-app", inport="api-gateway-01.prod-core")
+ct_snat(10.20.1.1)
+egress(dp="ovn-cluster-router", outport="ovn-cluster-router-external")
+drop "egress acl deny-8443"`
+	if v, _ := ParseOvnTraceOutput(dropAfterSNAT, "api-gateway-01", "8.8.8.8", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_DROP {
+		t.Fatalf("expected DROP even when ct_snat preceded drop, got %v", v)
+	}
+
+	dropBeforeSNAT := `ingress(dp="subnet-app", inport="api-gateway-01.prod-core")
+drop "ingress acl deny"
+ct_snat(10.20.1.1)`
+	if v, _ := ParseOvnTraceOutput(dropBeforeSNAT, "api-gateway-01", "8.8.8.8", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_DROP {
+		t.Fatalf("expected DROP when ct_snat follows drop, got %v", v)
+	}
+
+	rejectOut := `ingress(dp="subnet-app", inport="api-gateway-01.prod-core")
+reject(tcp_reset)`
+	if v, _ := ParseOvnTraceOutput(rejectOut, "api-gateway-01", "redis-cache", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_REJECT {
+		t.Fatalf("expected REJECT, got %v", v)
+	}
+
+	truncatedIngress := `ingress(dp="subnet-app", inport="api-gateway-01.prod-core")
+ingress(dp="ovn-cluster-router", inport="lrp-subnet-app")`
+	if v, _ := ParseOvnTraceOutput(truncatedIngress, "api-gateway-01", "redis-cache", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_UNREACHABLE {
+		t.Fatalf("expected UNREACHABLE when output is missing from ingress-only trace, got %v", v)
+	}
+
+	unrecognizedOut := `no flow matched in logical datapath`
+	if v, hops := ParseOvnTraceOutput(unrecognizedOut, "api-gateway-01", "redis-cache", "subnet-app"); v != arkv1.TraceVerdict_TRACE_VERDICT_UNREACHABLE || len(hops) != 1 {
+		t.Fatalf("expected UNREACHABLE for unrecognized output, got %v (%+v)", v, hops)
+	}
+}
+
+func TestDeployRBACAllowsPodsListAndExec(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/k8s/rbac.yaml")
+	if err != nil {
+		t.Fatalf("read deploy/k8s/rbac.yaml: %v", err)
+	}
+	var role struct {
+		Kind     string `yaml:"kind"`
+		Metadata struct {
+			Name string `yaml:"name"`
+		} `yaml:"metadata"`
+		Rules []struct {
+			Resources []string `yaml:"resources"`
+			Verbs     []string `yaml:"verbs"`
+		} `yaml:"rules"`
+	}
+	foundPodsList := false
+	foundExecCreate := false
+	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+	for {
+		var doc map[string]any
+		if decErr := dec.Decode(&doc); decErr != nil {
+			break
+		}
+		if doc["kind"] != "ClusterRole" {
+			continue
+		}
+		encoded, _ := yaml.Marshal(doc)
+		if uErr := yaml.Unmarshal(encoded, &role); uErr != nil {
+			t.Fatalf("decode ClusterRole: %v", uErr)
+		}
+		for _, r := range role.Rules {
+			hasPods := false
+			hasExec := false
+			for _, res := range r.Resources {
+				if res == "pods" {
+					hasPods = true
+				}
+				if res == "pods/exec" {
+					hasExec = true
+				}
+			}
+			hasList := false
+			hasCreate := false
+			for _, v := range r.Verbs {
+				if v == "list" {
+					hasList = true
+				}
+				if v == "create" {
+					hasCreate = true
+				}
+			}
+			if hasPods && hasList {
+				foundPodsList = true
+			}
+			if hasExec && hasCreate {
+				foundExecCreate = true
+			}
+		}
+	}
+	if !foundPodsList || !foundExecCreate {
+		t.Fatalf("expected ClusterRole ark-control-plane to allow pods/list=%v and pods/exec/create=%v", foundPodsList, foundExecCreate)
 	}
 }

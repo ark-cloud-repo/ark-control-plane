@@ -36,10 +36,16 @@ type Store struct {
 	broker *Broker
 }
 
+type topologySub struct {
+	tenantID string
+	vpcID    string
+	ch       chan *arkv1.WatchTopologyResponse
+}
+
 type Broker struct {
 	mu           sync.Mutex
 	workloadSubs map[uint64]chan *arkv1.WatchWorkloadsResponse
-	topologySubs map[uint64]chan *arkv1.WatchTopologyResponse
+	topologySubs map[uint64]topologySub
 	storageSubs  map[uint64]chan *arkv1.WatchStorageResponse
 	activitySubs map[uint64]chan *arkv1.WatchActivitiesResponse
 	pluginSubs   map[uint64]chan *arkv1.WatchPluginsResponse
@@ -50,7 +56,7 @@ type Broker struct {
 func newBroker() *Broker {
 	return &Broker{
 		workloadSubs: make(map[uint64]chan *arkv1.WatchWorkloadsResponse),
-		topologySubs: make(map[uint64]chan *arkv1.WatchTopologyResponse),
+		topologySubs: make(map[uint64]topologySub),
 		storageSubs:  make(map[uint64]chan *arkv1.WatchStorageResponse),
 		activitySubs: make(map[uint64]chan *arkv1.WatchActivitiesResponse),
 		pluginSubs:   make(map[uint64]chan *arkv1.WatchPluginsResponse),
@@ -107,6 +113,17 @@ func (s *Store) ReleaseIP(ip, owner string) {
 	defer s.ipMu.Unlock()
 	if owner == "" || s.ipLocks[ip] == owner {
 		delete(s.ipLocks, ip)
+	}
+}
+
+func (s *Store) ReleaseObservedPriorIP(ownerID, ip string) {
+	s.ReleaseIP(ip, ownerID)
+}
+
+func (s *Store) ReleaseObservedWorkloadIPs(ownerID, name string) {
+	s.ReleaseIPsByOwner(ownerID)
+	if name != "" && name != ownerID {
+		s.ReleaseIPsByOwner(name)
 	}
 }
 
@@ -174,14 +191,23 @@ func (s *Store) GetWorkload(tenant, id string) (*arkv1.Workload, bool) {
 
 func (s *Store) UpsertWorkload(w *arkv1.Workload) {
 	clone := proto.Clone(w).(*arkv1.Workload)
+	var prevVpcID string
 	s.mu.Lock()
+	if prev, ok := s.workloads[clone.Id]; ok && prev != nil && prev.Relations != nil {
+		prevVpcID = prev.Relations.VpcId
+	}
 	s.workloads[clone.Id] = clone
 	s.recomputeSubnetCountsLocked()
 	s.recomputeNodeCountsLocked()
 	s.mu.Unlock()
 	s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, clone, "")
+	var curVpcID string
 	if clone.Relations != nil {
-		s.PublishTopology(clone.TenantId, clone.Relations.VpcId)
+		curVpcID = clone.Relations.VpcId
+		s.PublishTopology(clone.TenantId, curVpcID)
+	}
+	if prevVpcID != "" && prevVpcID != curVpcID {
+		s.PublishTopology(clone.TenantId, prevVpcID)
 	}
 }
 
@@ -195,8 +221,6 @@ func (s *Store) DeleteWorkload(id string) bool {
 	}
 	s.mu.Unlock()
 	if ok {
-		s.ReleaseIPsByOwner(w.Id)
-		s.ReleaseIPsByOwner(w.Name)
 		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, w.Id)
 		if w.Relations != nil {
 			s.PublishTopology(w.TenantId, w.Relations.VpcId)
@@ -662,12 +686,22 @@ func (s *Store) PublishWorkload(evType arkv1.WatchEventType, w *arkv1.Workload, 
 	}
 }
 
-func (s *Store) SubscribeTopology(ctx context.Context) <-chan *arkv1.WatchTopologyResponse {
+type topologyScope struct {
+	tenantID string
+	vpcID    string
+}
+
+func (s *Store) SubscribeTopology(ctx context.Context, tenantID, vpcID string) <-chan *arkv1.WatchTopologyResponse {
 	ch := make(chan *arkv1.WatchTopologyResponse, 64)
+	sub := topologySub{
+		tenantID: strings.TrimSpace(tenantID),
+		vpcID:    strings.TrimSpace(vpcID),
+		ch:       ch,
+	}
 	s.broker.mu.Lock()
 	s.broker.nextID++
 	id := s.broker.nextID
-	s.broker.topologySubs[id] = ch
+	s.broker.topologySubs[id] = sub
 	s.broker.mu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -680,13 +714,43 @@ func (s *Store) SubscribeTopology(ctx context.Context) <-chan *arkv1.WatchTopolo
 }
 
 func (s *Store) PublishTopology(tenantID, vpcID string) {
-	topo := s.BuildTopology(tenantID, vpcID)
-	msg := &arkv1.WatchTopologyResponse{Topology: topo}
+	changedTenant := strings.TrimSpace(tenantID)
+	changedVPC := strings.TrimSpace(vpcID)
+
+	s.broker.mu.Lock()
+	scopes := make(map[topologyScope]struct{})
+	for _, sub := range s.broker.topologySubs {
+		if sub.tenantID != "" && changedTenant != "" && sub.tenantID != changedTenant {
+			continue
+		}
+		if sub.vpcID != "" && changedVPC != "" && sub.vpcID != changedVPC {
+			continue
+		}
+		scopes[topologyScope{tenantID: sub.tenantID, vpcID: sub.vpcID}] = struct{}{}
+	}
+	s.broker.mu.Unlock()
+
+	if len(scopes) == 0 {
+		return
+	}
+
+	built := make(map[topologyScope]*arkv1.WatchTopologyResponse, len(scopes))
+	for sc := range scopes {
+		built[sc] = &arkv1.WatchTopologyResponse{
+			Topology: s.BuildTopology(sc.tenantID, sc.vpcID),
+		}
+	}
+
 	s.broker.mu.Lock()
 	defer s.broker.mu.Unlock()
-	for _, ch := range s.broker.topologySubs {
+	for _, sub := range s.broker.topologySubs {
+		sc := topologyScope{tenantID: sub.tenantID, vpcID: sub.vpcID}
+		msg, ok := built[sc]
+		if !ok {
+			continue
+		}
 		select {
-		case ch <- msg:
+		case sub.ch <- msg:
 		default:
 		}
 	}
@@ -1239,15 +1303,16 @@ func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
 		subnetID = w.Relations.SubnetId
 	}
 	return map[string]any{
-		"id":         w.Id,
-		"vcpu":       w.Spec.Vcpu,
-		"memory_mib": w.Spec.MemoryMib,
-		"image_ref":  w.Spec.ImageRef,
-		"node_name":  w.NodeName,
-		"vpc_id":     vpcID,
-		"subnet_id":  subnetID,
-		"nics":       nics,
-		"volumes":    vols,
+		"id":          w.Id,
+		"vcpu":        w.Spec.Vcpu,
+		"memory_mib":  w.Spec.MemoryMib,
+		"image_ref":   w.Spec.ImageRef,
+		"gpu_profile": w.Spec.GpuProfile,
+		"node_name":   w.NodeName,
+		"vpc_id":      vpcID,
+		"subnet_id":   subnetID,
+		"nics":        nics,
+		"volumes":     vols,
 	}
 }
 
@@ -1357,6 +1422,10 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	s.PublishTopology(DefaultTenant, "")
 }
 
+func WorkloadFromDocument(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+	return workloadFromDoc(doc, id, prev, rev)
+}
+
 func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
 	kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
 	if doc.Kind == "Pod" {
@@ -1410,11 +1479,12 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 		StatusDetail: "Healthy",
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:      uint32(asUint64(doc.Spec["vcpu"])),
-			MemoryMib: asUint64(doc.Spec["memory_mib"]),
-			ImageRef:  asString(doc.Spec["image_ref"]),
-			Nics:      nics,
-			Volumes:   vols,
+			Vcpu:       uint32(asUint64(doc.Spec["vcpu"])),
+			MemoryMib:  asUint64(doc.Spec["memory_mib"]),
+			ImageRef:   asString(doc.Spec["image_ref"]),
+			GpuProfile: asString(doc.Spec["gpu_profile"]),
+			Nics:       nics,
+			Volumes:    vols,
 		},
 		Telemetry: telemetry,
 		Revision:  rev,

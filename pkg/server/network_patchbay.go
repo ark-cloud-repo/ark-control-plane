@@ -30,6 +30,15 @@ func (s *services) TracePacket(ctx context.Context, req *connect.Request[arkv1.T
 }
 
 func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[arkv1.RewireWorkloadNicRequest]) (*connect.Response[arkv1.RewireWorkloadNicResponse], error) {
+	var headBeforeRead string
+	if s.engine != nil {
+		var hErr error
+		headBeforeRead, hErr = s.engine.HeadRevision()
+		if hErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, hErr)
+		}
+	}
+
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
 	existing, ok := s.store.GetWorkload(tenant, req.Msg.WorkloadId)
 	if !ok {
@@ -57,9 +66,13 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 	if cloned.Spec == nil {
 		cloned.Spec = &arkv1.WorkloadSpec{}
 	}
+	var existingMAC string
+	var existingFIP string
 	replaced := false
 	for _, nic := range cloned.Spec.Nics {
 		if nic.NicName == nicName {
+			existingMAC = nic.MacAddress
+			existingFIP = nic.FloatingIp
 			nic.SubnetId = targetSub.Id
 			nic.IpAddress = ipAddr
 			nic.VlanId = targetSub.VlanId
@@ -80,12 +93,36 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 	if cloned.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
 		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
 	}
-	specMap := workloadSpecToMap(cloned.Name, cloned.NodeName, cloned.Spec)
-	specMap["vpc_id"] = targetSub.VpcId
-	specMap["subnet_id"] = targetSub.Id
-	specStruct, err := structpb.NewStruct(specMap)
+	nicPatch := map[string]any{
+		"nic_name":   nicName,
+		"subnet_id":  targetSub.Id,
+		"ip_address": ipAddr,
+		"vlan_id":    targetSub.VlanId,
+	}
+	if existingMAC != "" {
+		nicPatch["mac_address"] = existingMAC
+	}
+	if existingFIP != "" {
+		nicPatch["floating_ip"] = existingFIP
+	}
+	patchStruct, err := structpb.NewStruct(map[string]any{
+		"id":        cloned.Name,
+		"vpc_id":    targetSub.VpcId,
+		"subnet_id": targetSub.Id,
+		"nics":      []any{nicPatch},
+	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	expResRev := existing.GetRevision().GetId()
+	if expResRev == "" && s.engine != nil {
+		if p, pErr := adapters.ManifestPath(tenant, resKind, cloned.Name); pErr == nil {
+			expResRev, _ = s.engine.LastCommitForPath(p)
+		}
+	}
+	if expResRev == "" {
+		expResRev = headBeforeRead
 	}
 
 	op := &arkv1.TransactionOperation{
@@ -94,19 +131,34 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 		Kind:                       resKind,
 		TenantId:                   tenant,
 		TargetName:                 cloned.Name,
-		Spec:                       specStruct,
-		ExpectedResourceRevisionId: existing.GetRevision().GetId(),
+		Spec:                       patchStruct,
+		ExpectedResourceRevisionId: expResRev,
 		PartialNicRewire:           true,
 	}
 
-	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, []*arkv1.TransactionOperation{op})
-	headRev, _ := s.engine.HeadRevision()
+	resolvedOps, rErr := s.resolvePartialAndPreconditions([]*arkv1.TransactionOperation{op})
+	if rErr != nil {
+		return nil, rErr
+	}
+	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, resolvedOps)
+	if s.engine != nil {
+		headAfter, hErr := s.engine.HeadRevision()
+		if hErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, hErr)
+		}
+		if headAfter != headBeforeRead {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("STALE_HEAD_REVISION: expected %s, got %s", headBeforeRead, headAfter))
+		}
+	}
+
+	digest, _ := CanonicalOperationsDigest([]*arkv1.TransactionOperation{op})
 	valResp := &arkv1.ValidateTransactionResponse{
 		Valid:             valid,
 		Timing:            timing,
 		Results:           results,
 		ExecutionOrderIds: orderIDs,
-		HeadRevisionId:    headRev,
+		HeadRevisionId:    headBeforeRead,
+		OperationsDigest:  digest,
 	}
 
 	if req.Msg.DryRunOnly || req.Msg.Mode == arkv1.TransactionMode_TRANSACTION_MODE_STAGED {
@@ -132,7 +184,7 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 	}
 
 	comment := fmt.Sprintf("Rewire NIC %s on %s to subnet %s (%s)", nicName, cloned.Name, targetSub.Name, ipAddr)
-	resp, err := s.applyTransactionWithHead(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, comment, []*arkv1.TransactionOperation{op}, "")
+	resp, err := s.applyTransactionWithHead(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, comment, []*arkv1.TransactionOperation{op}, headBeforeRead)
 	if err != nil {
 		return nil, err
 	}

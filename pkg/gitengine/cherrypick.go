@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	ErrStaleHeadRevision = errors.New("head revision changed since simulation")
-	ErrNoDiffWithHead    = errors.New("resource matches current HEAD revision")
-	ErrResourceNotFound  = errors.New("resource not found at revision")
+	ErrStaleHeadRevision        = errors.New("head revision changed since simulation")
+	ErrResourceRevisionConflict = errors.New("resource modified concurrently")
+	ErrNoDiffWithHead           = errors.New("resource matches current HEAD revision")
+	ErrResourceNotFound         = errors.New("resource not found at revision")
 )
 
 type SnapshotMeta struct {

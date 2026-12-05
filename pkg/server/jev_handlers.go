@@ -8,6 +8,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 )
@@ -21,6 +22,15 @@ func (s *services) CompileIntent(
 		return nil, connect.NewError(connect.CodeInvalidArgument, jevbridge.ErrEmptyPrompt)
 	}
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+
+	var headBeforeRead string
+	if s.engine != nil {
+		var hErr error
+		headBeforeRead, hErr = s.engine.HeadRevision()
+		if hErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, hErr)
+		}
+	}
 
 	bridge := s.jevBridge
 	if bridge == nil {
@@ -42,17 +52,38 @@ func (s *services) CompileIntent(
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, compiled.Operations)
-	var headRev string
-	if s.engine != nil {
-		headRev, _ = s.engine.HeadRevision()
+	for _, op := range compiled.Operations {
+		if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && strings.TrimSpace(op.ExpectedResourceRevisionId) == "" {
+			if s.engine != nil {
+				if p, pErr := adapters.ManifestPath(tenant, op.Kind, op.TargetName); pErr == nil {
+					if rev, _ := s.engine.LastCommitForPath(p); rev != "" {
+						op.ExpectedResourceRevisionId = rev
+					}
+				}
+			}
+			if strings.TrimSpace(op.ExpectedResourceRevisionId) == "" {
+				op.ExpectedResourceRevisionId = headBeforeRead
+			}
+		}
 	}
+
+	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, compiled.Operations)
+	if s.engine != nil {
+		headAfterRead, hErr := s.engine.HeadRevision()
+		if hErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, hErr)
+		}
+		if headAfterRead != headBeforeRead {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("STALE_HEAD_REVISION: expected %s, got %s", headBeforeRead, headAfterRead))
+		}
+	}
+
 	valResp := &arkv1.ValidateTransactionResponse{
 		Valid:             valid,
 		Timing:            timing,
 		Results:           results,
 		ExecutionOrderIds: orderIDs,
-		HeadRevisionId:    headRev,
+		HeadRevisionId:    headBeforeRead,
 	}
 
 	preview := compiled.GhostPreview
@@ -62,11 +93,27 @@ func (s *services) CompileIntent(
 	preview.StagedOnly = true
 	preview.AutoCommit = false
 	preview.RequiresConfirmation = true
-	preview.HeadRevisionId = headRev
+	preview.HeadRevisionId = headBeforeRead
+
+	id := auth.FromContext(ctx)
 	if s.ghostDrafts != nil {
-		if draftID, digest, regErr := s.ghostDrafts.Register(tenant, headRev, compiled.Operations, valid); regErr == nil {
-			preview.GhostDraftId = draftID
-			preview.OperationsDigest = digest
+		draftID, digest, regErr := s.ghostDrafts.Register(id.Actor, tenant, headBeforeRead, compiled.Operations, valid)
+		if regErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, regErr)
+		}
+		for _, op := range compiled.Operations {
+			op.SourceGhostDraftId = draftID
+		}
+		preview.GhostDraftId = draftID
+		preview.OperationsDigest = digest
+		valResp.GhostDraftId = draftID
+		valResp.OperationsDigest = digest
+	}
+
+	if s.stagedObserver != nil && preview.GhostDraftId != "" {
+		s.stagedObserver.OnCompileGhostIntent(preview.GhostDraftId, id.Actor, tenant, headBeforeRead, compiled.Operations)
+		if valid {
+			s.stagedObserver.OnValidateGhostBlueprint(preview.GhostDraftId, headBeforeRead, compiled.Operations)
 		}
 	}
 

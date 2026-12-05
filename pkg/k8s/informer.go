@@ -275,7 +275,9 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 }
 
 func (s *ClusterSyncer) onWorkloadDelete(u *unstructured.Unstructured) {
-	s.store.DeleteWorkload(resourceID(u))
+	id := resourceID(u)
+	s.store.DeleteWorkload(id)
+	s.store.ReleaseObservedWorkloadIPs(id, u.GetName())
 }
 
 func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {

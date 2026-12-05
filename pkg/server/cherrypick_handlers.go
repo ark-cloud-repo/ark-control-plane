@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,9 +12,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
-	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -31,6 +33,9 @@ func (s *services) SimulateCherryPickRestore(
 	if err != nil {
 		return nil, err
 	}
+	if s.cpObserver != nil {
+		s.cpObserver.OnSimulateCherryPick(impact.SourceRevisionId, impact.HeadRevisionId, req.Msg.TargetName, impact.SafeDryRunPassed, impact.ConflictCode)
+	}
 	return connect.NewResponse(&arkv1.SimulateCherryPickRestoreResponse{Impact: impact}), nil
 }
 
@@ -38,7 +43,8 @@ func (s *services) ExecuteCherryPickRestore(
 	ctx context.Context,
 	req *connect.Request[arkv1.ExecuteCherryPickRestoreRequest],
 ) (*connect.Response[arkv1.ExecuteCherryPickRestoreResponse], error) {
-	if strings.TrimSpace(req.Msg.ExpectedHeadRevisionId) == "" {
+	expectedHead := strings.TrimSpace(req.Msg.ExpectedHeadRevisionId)
+	if expectedHead == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected_head_revision_id is required"))
 	}
 	impact, resKind, op, rawBytes, err := s.evaluateCherryPick(
@@ -51,6 +57,12 @@ func (s *services) ExecuteCherryPickRestore(
 	if err != nil {
 		return nil, err
 	}
+	if impact.HeadRevisionId != "" && impact.HeadRevisionId != expectedHead {
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnStaleHead("cp-" + req.Msg.TargetName)
+		}
+		return nil, connect.NewError(connect.CodeAborted, gitengine.ErrStaleHeadRevision)
+	}
 	if !impact.SafeDryRunPassed {
 		code := connect.CodeFailedPrecondition
 		if impact.ConflictCode == "IP_CONFLICT" {
@@ -60,6 +72,10 @@ func (s *services) ExecuteCherryPickRestore(
 	}
 
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	manifestPath, err := adapters.ManifestPath(tenant, resKind, req.Msg.TargetName)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	newClaims, oldRetained := s.collectBatchIPClaims([]*arkv1.TransactionOperation{op})
 	batchRes, err := s.store.ReserveBatchIPs(newClaims, oldRetained)
 	if err != nil {
@@ -72,6 +88,13 @@ func (s *services) ExecuteCherryPickRestore(
 		}
 	}()
 
+	desiredIPs := extractClaimIPList(newClaims)
+	priorIPs := extractClaimIPList(oldRetained)
+	ownerID := req.Msg.TargetName
+	if w, ok := s.store.GetWorkload(tenant, req.Msg.TargetName); ok {
+		ownerID = w.Id
+	}
+
 	kindLabel := adapters.KindDisplayName(resKind)
 	title := fmt.Sprintf("Cherry-pick restore %s %s from rev %s", kindLabel, req.Msg.TargetName, shortRev(impact.SourceRevisionId))
 	actionItems := []*arkv1.ActionItem{{
@@ -81,23 +104,86 @@ func (s *services) ExecuteCherryPickRestore(
 		TargetName: req.Msg.TargetName,
 		Summary:    title,
 		Deltas:     impact.Deltas,
-		StateLabel: "Restored",
+		StateLabel: "Reconciling",
 	}}
 
 	id := auth.FromContext(ctx)
+	sourceIP := sourceIPFromContext(ctx)
+	batchID := newRuntimeBatchID("cp-" + req.Msg.TargetName)
+	var pendingRec watchdog.PendingBatchRecord
 	reconcileStart := time.Now()
-	ev, rev, err := s.engine.CommitSingleResourceForward(
+
+	onLeaseAcquired := func() {
+		if s.cpObserver != nil {
+			s.cpObserver.OnAcquireCherryPickLease(req.Msg.TargetName, firstStringOrNone(desiredIPs), firstStringOrNone(priorIPs))
+		}
+	}
+
+	ev, rev, preHead, err := s.engine.CommitWithLeaseCheck(
 		ctx,
 		id.Actor,
-		sourceIPFromContext(ctx),
+		sourceIP,
 		tenant,
-		req.Msg.ExpectedHeadRevisionId,
-		resKind,
-		req.Msg.TargetName,
-		rawBytes,
+		expectedHead,
 		title,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING,
+		"",
 		impact.Timing,
-		actionItems,
+		onLeaseAcquired,
+		func(curHead string, currentFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if curRaw, ok := currentFiles[manifestPath]; ok && bytes.Equal(curRaw, rawBytes) {
+				return nil, gitengine.ErrNoDiffWithHead
+			}
+			var priorYAML []byte
+			if curRaw, ok := currentFiles[manifestPath]; ok {
+				priorYAML = append([]byte(nil), curRaw...)
+				if len(priorIPs) == 0 {
+					priorIPs = extractManifestIPs(priorYAML)
+				}
+			}
+			var specMap map[string]any
+			if op.Spec != nil {
+				specMap = op.Spec.AsMap()
+			}
+			pendingRec = watchdog.PendingBatchRecord{
+				BatchID:       batchID,
+				Origin:        "CherryPick",
+				Mode:          "CHERRY_PICK",
+				TenantID:      tenant,
+				Actor:         id.Actor,
+				SourceIP:      sourceIP,
+				PreBatchRevID: curHead,
+				IsCherryPick:  true,
+				Members: []watchdog.BatchMember{
+					{
+						OperationID: op.OperationId,
+						TenantID:    tenant,
+						Kind:        resKind,
+						Name:        req.Msg.TargetName,
+						OwnerID:     ownerID,
+						Action:      op.Action,
+						IP:          firstStringOrEmpty(desiredIPs),
+						IPs:         desiredIPs,
+						PriorIP:     firstStringOrEmpty(priorIPs),
+						PriorIPs:    priorIPs,
+						PriorYAML:   priorYAML,
+						Actor:       id.Actor,
+						SourceIP:    sourceIP,
+						Spec:        specMap,
+					},
+				},
+			}
+			rawPending, mErr := json.Marshal(pendingRec)
+			if mErr != nil {
+				return nil, mErr
+			}
+			return &gitengine.LeaseCommitResult{
+				Ops:            []gitengine.BundleOp{{Path: manifestPath, Content: rawBytes}},
+				Actions:        actionItems,
+				PendingBatchID: batchID,
+				PendingBatch:   rawPending,
+			}, nil
+		},
 	)
 	if err != nil {
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) {
@@ -115,16 +201,25 @@ func (s *services) ExecuteCherryPickRestore(
 		}
 	}
 
+	pendingRec.PreBatchRevID = preHead
+	pendingRec.CommitRevID = rev.Id
 	s.applyOpToStore(op, rev)
 	committed = true
-	s.store.FinalizeBatchReservation(batchRes)
-	if isTopologyKind(op.Kind) {
-		s.store.PublishTopology(tenant, "")
+
+	if s.cpObserver != nil {
+		s.cpObserver.OnCommitCherryPickUnderLease(req.Msg.TargetName, rev.Id)
 	}
+	if s.simulateCrashBeforeWatchdog != nil && s.simulateCrashBeforeWatchdog.Load() {
+		if s.cpObserver != nil {
+			s.cpObserver.OnPostCommitCrashBeforeWatchdog(pendingRec.BatchID)
+		}
+	} else if s.batchWatchdog != nil {
+		_ = s.batchWatchdog.RegisterCommittedBatch(pendingRec, batchRes)
+	}
+
+	s.publishTopologyForExtraOps([]*arkv1.TransactionOperation{op})
 	s.store.RecordActivity(ev)
-	if p, pErr := adapters.ManifestPath(tenant, resKind, req.Msg.TargetName); pErr == nil {
-		s.notifyPostCommit(ctx, rev.Id, tenant, []string{p})
-	}
+	s.notifyPostCommit(ctx, rev.Id, tenant, []string{manifestPath})
 
 	return connect.NewResponse(&arkv1.ExecuteCherryPickRestoreResponse{
 		RestoreEvent: ev,
@@ -145,15 +240,16 @@ func (s *services) evaluateCherryPick(
 	if err != nil {
 		return nil, arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED, nil, nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	snapRaw, snapDoc, resolvedRev, err := s.engine.ExtractResourceAtRevision(tenant, sourceRevID, resKind, targetName)
-	if errors.Is(err, gitengine.ErrRevisionNotFound) || errors.Is(err, gitengine.ErrResourceNotFound) {
-		return nil, resKind, nil, nil, connect.NewError(connect.CodeNotFound, err)
-	}
+
+	headRev, err := s.engine.HeadRevision()
 	if err != nil {
 		return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, err)
 	}
 
-	headRev, err := s.engine.HeadRevision()
+	snapRaw, snapDoc, resolvedRev, err := s.engine.ExtractResourceAtRevision(tenant, sourceRevID, resKind, targetName)
+	if errors.Is(err, gitengine.ErrRevisionNotFound) || errors.Is(err, gitengine.ErrResourceNotFound) {
+		return nil, resKind, nil, nil, connect.NewError(connect.CodeNotFound, err)
+	}
 	if err != nil {
 		return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -201,6 +297,14 @@ func (s *services) evaluateCherryPick(
 	}
 
 	valid, timing, results, _ := s.validator.ValidateOperationsOrdered(ctx, []*arkv1.TransactionOperation{op})
+	headAfter, hErr := s.engine.HeadRevision()
+	if hErr != nil {
+		return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, hErr)
+	}
+	if headAfter != headRev {
+		return nil, resKind, nil, nil, connect.NewError(connect.CodeAborted, fmt.Errorf("STALE_HEAD_REVISION: expected %s, got %s", headRev, headAfter))
+	}
+
 	impact := &arkv1.CherryPickImpact{
 		SourceRevisionId: resolvedRev,
 		HeadRevisionId:   headRev,
@@ -230,5 +334,3 @@ func shortRev(rev string) string {
 	}
 	return rev
 }
-
-var _ = cache.IPClaim{}

@@ -68,22 +68,36 @@ type NICContext struct {
 	NICName    string `json:"nic_name"`
 	SubnetID   string `json:"subnet_id"`
 	IPAddress  string `json:"ip_address,omitempty"`
+	MACAddress string `json:"mac_address,omitempty"`
 	VLANID     uint32 `json:"vlan_id,omitempty"`
 	FloatingIP string `json:"floating_ip,omitempty"`
 }
 
+type VolumeContext struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	PoolName   string `json:"pool_name,omitempty"`
+	SizeGiB    int    `json:"size_gib,omitempty"`
+	MountPath  string `json:"mount_path,omitempty"`
+	Bootable   bool   `json:"bootable,omitempty"`
+	AccessMode string `json:"access_mode,omitempty"`
+}
+
 type WorkloadContext struct {
-	ID        string       `json:"id"`
-	Name      string       `json:"name"`
-	Kind      string       `json:"kind"`
-	VCPU      int          `json:"vcpu,omitempty"`
-	MemoryMiB int          `json:"memory_mib,omitempty"`
-	ImageRef  string       `json:"image_ref,omitempty"`
-	NodeName  string       `json:"node_name,omitempty"`
-	SubnetID  string       `json:"subnet_id,omitempty"`
-	IPAddress string       `json:"ip_address,omitempty"`
-	NICs      []NICContext `json:"nics,omitempty"`
-	Status    string       `json:"status,omitempty"`
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Kind       string          `json:"kind"`
+	VCPU       int             `json:"vcpu,omitempty"`
+	MemoryMiB  int             `json:"memory_mib,omitempty"`
+	ImageRef   string          `json:"image_ref,omitempty"`
+	GPUProfile string          `json:"gpu_profile,omitempty"`
+	NodeName   string          `json:"node_name,omitempty"`
+	SubnetID   string          `json:"subnet_id,omitempty"`
+	IPAddress  string          `json:"ip_address,omitempty"`
+	NICs       []NICContext    `json:"nics,omitempty"`
+	Volumes    []VolumeContext `json:"volumes,omitempty"`
+	RevisionID string          `json:"revision_id,omitempty"`
+	Status     string          `json:"status,omitempty"`
 }
 
 type StoragePoolContext struct {
@@ -96,6 +110,7 @@ type TenantContext struct {
 	VPCs         []VPCContext         `json:"vpcs,omitempty"`
 	Subnets      []SubnetContext      `json:"subnets,omitempty"`
 	Workloads    []WorkloadContext    `json:"workloads,omitempty"`
+	Volumes      []VolumeContext      `json:"volumes,omitempty"`
 	StoragePools []StoragePoolContext `json:"storage_pools,omitempty"`
 	AllocatedIPs []string             `json:"allocated_ips,omitempty"`
 }
@@ -163,12 +178,15 @@ type mcpTxPayload struct {
 }
 
 type mcpOpPayload struct {
-	OperationID string         `json:"operation_id"`
-	Action      string         `json:"action"`
-	Kind        string         `json:"kind"`
-	TenantID    string         `json:"tenant_id"`
-	TargetName  string         `json:"target_name"`
-	Spec        map[string]any `json:"spec"`
+	OperationID                string         `json:"operation_id"`
+	Action                     string         `json:"action"`
+	Kind                       string         `json:"kind"`
+	TenantID                   string         `json:"tenant_id"`
+	TargetName                 string         `json:"target_name"`
+	Spec                       map[string]any `json:"spec"`
+	ExpectedResourceRevisionID string         `json:"expected_resource_revision_id,omitempty"`
+	PartialNicRewire           bool           `json:"partial_nic_rewire,omitempty"`
+	PatchUpdate                bool           `json:"patch_update,omitempty"`
 }
 
 type mcpGhostState struct {
@@ -247,16 +265,18 @@ func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
 	}
 	for _, w := range store.ListWorkloads(normTenant, arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED, "") {
 		wCtx := WorkloadContext{
-			ID:       w.Id,
-			Name:     w.Name,
-			Kind:     w.Kind.String(),
-			NodeName: w.NodeName,
-			Status:   w.Status.String(),
+			ID:         w.Id,
+			Name:       w.Name,
+			Kind:       w.Kind.String(),
+			NodeName:   w.NodeName,
+			RevisionID: w.GetRevision().GetId(),
+			Status:     w.Status.String(),
 		}
 		if w.Spec != nil {
 			wCtx.VCPU = int(w.Spec.Vcpu)
 			wCtx.MemoryMiB = int(w.Spec.MemoryMib)
 			wCtx.ImageRef = w.Spec.ImageRef
+			wCtx.GPUProfile = w.Spec.GpuProfile
 			if len(w.Spec.Nics) > 0 {
 				wCtx.SubnetID = w.Spec.Nics[0].SubnetId
 				wCtx.IPAddress = w.Spec.Nics[0].IpAddress
@@ -266,12 +286,32 @@ func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
 					NICName:    n.NicName,
 					SubnetID:   n.SubnetId,
 					IPAddress:  n.IpAddress,
+					MACAddress: n.MacAddress,
 					VLANID:     n.VlanId,
 					FloatingIP: n.FloatingIp,
 				})
 			}
+			for _, vol := range w.Spec.Volumes {
+				wCtx.Volumes = append(wCtx.Volumes, VolumeContext{
+					ID:        vol.VolumeId,
+					Name:      vol.VolumeId,
+					PoolName:  vol.StoragePool,
+					SizeGiB:   int(vol.SizeGib),
+					MountPath: vol.MountPath,
+					Bootable:  vol.Bootable,
+				})
+			}
 		}
 		tctx.Workloads = append(tctx.Workloads, wCtx)
+	}
+	for _, v := range store.ListVolumes(normTenant) {
+		tctx.Volumes = append(tctx.Volumes, VolumeContext{
+			ID:         v.Id,
+			Name:       v.Name,
+			PoolName:   v.PoolName,
+			SizeGiB:    int(v.SizeGib),
+			AccessMode: v.AccessMode.String(),
+		})
 	}
 	for _, p := range store.ListStoragePools() {
 		tctx.StoragePools = append(tctx.StoragePools, StoragePoolContext{
@@ -410,7 +450,20 @@ func (c *Client) callMCP(
 		if specMap == nil {
 			specMap = map[string]any{}
 		}
-		if _, hasID := specMap["id"]; !hasID {
+		expRev := strings.TrimSpace(item.ExpectedResourceRevisionID)
+		patchUpdate := item.PatchUpdate
+		partialNic := item.PartialNicRewire
+		if action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+			baseSpec, curRev := CurrentResourceSpecAndRevision(store, tenant, kind, target)
+			if baseSpec == nil {
+				return nil, fmt.Errorf("%w: operation[%d] target %s %q not found", ErrInvalidIntent, i, kind.String(), target)
+			}
+			specMap = MergeSpecPatch(baseSpec, specMap, partialNic)
+			if expRev == "" {
+				expRev = curRev
+			}
+			patchUpdate = true
+		} else if _, hasID := specMap["id"]; !hasID {
 			specMap["id"] = target
 		}
 		specStruct, err := structpb.NewStruct(NormalizeStructMap(specMap))
@@ -418,12 +471,15 @@ func (c *Client) callMCP(
 			return nil, fmt.Errorf("operation[%d] spec: %w", i, err)
 		}
 		ops = append(ops, &arkv1.TransactionOperation{
-			OperationId: opID,
-			Action:      action,
-			Kind:        kind,
-			TenantId:    tenant,
-			TargetName:  target,
-			Spec:        specStruct,
+			OperationId:                opID,
+			Action:                     action,
+			Kind:                       kind,
+			TenantId:                   tenant,
+			TargetName:                 target,
+			Spec:                       specStruct,
+			ExpectedResourceRevisionId: expRev,
+			PartialNicRewire:           partialNic,
+			PatchUpdate:                patchUpdate,
 		})
 	}
 
@@ -608,33 +664,50 @@ func computeOpDeltas(store *cache.Store, op *arkv1.TransactionOperation) []*arkv
 	}
 	targetSpec := map[string]any{}
 	if op.Spec != nil {
-		targetSpec = op.Spec.AsMap()
+		targetSpec = NormalizeStructMap(op.Spec.AsMap())
 	}
-	currentSpec := currentResourceSpec(store, op.TenantId, op.Kind, op.TargetName)
+	currentSpec, _ := CurrentResourceSpecAndRevision(store, op.TenantId, op.Kind, op.TargetName)
+	if currentSpec != nil {
+		currentSpec = NormalizeStructMap(currentSpec)
+	}
 	return gitengine.ComputeSpecDeltas(currentSpec, targetSpec)
 }
 
 func currentResourceSpec(store *cache.Store, tenant string, kind arkv1.ResourceKind, name string) map[string]any {
+	spec, _ := CurrentResourceSpecAndRevision(store, tenant, kind, name)
+	return spec
+}
+
+func CurrentResourceSpecAndRevision(store *cache.Store, tenant string, kind arkv1.ResourceKind, name string) (map[string]any, string) {
 	if store == nil {
-		return nil
+		return nil, ""
 	}
+	normTenant := adapters.NormalizeTenant(tenant)
 	switch kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
-		w, ok := store.GetWorkload(tenant, name)
+		w, ok := store.GetWorkload(normTenant, name)
 		if !ok || w.Spec == nil {
-			return nil
+			return nil, ""
 		}
 		nics := make([]any, 0, len(w.Spec.Nics))
 		for _, n := range w.Spec.Nics {
-			nics = append(nics, map[string]any{
-				"nic_name":    n.NicName,
-				"subnet_id":   n.SubnetId,
-				"ip_address":  n.IpAddress,
-				"floating_ip": n.FloatingIp,
-				"vlan_id":     n.VlanId,
-			})
+			entry := map[string]any{
+				"nic_name":   n.NicName,
+				"subnet_id":  n.SubnetId,
+				"ip_address": n.IpAddress,
+			}
+			if n.MacAddress != "" {
+				entry["mac_address"] = n.MacAddress
+			}
+			if n.FloatingIp != "" {
+				entry["floating_ip"] = n.FloatingIp
+			}
+			if n.VlanId > 0 {
+				entry["vlan_id"] = n.VlanId
+			}
+			nics = append(nics, entry)
 		}
-		return map[string]any{
+		out := map[string]any{
 			"id":         w.Name,
 			"vcpu":       w.Spec.Vcpu,
 			"memory_mib": w.Spec.MemoryMib,
@@ -642,44 +715,195 @@ func currentResourceSpec(store *cache.Store, tenant string, kind arkv1.ResourceK
 			"node_name":  w.NodeName,
 			"nics":       nics,
 		}
-	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
-		v, ok := store.GetVpc(tenant, name)
-		if !ok {
-			return nil
+		if w.Spec.GpuProfile != "" {
+			out["gpu_profile"] = w.Spec.GpuProfile
 		}
-		return map[string]any{
+		if len(w.Spec.Volumes) > 0 {
+			vols := make([]any, 0, len(w.Spec.Volumes))
+			for _, vol := range w.Spec.Volumes {
+				vols = append(vols, map[string]any{
+					"volume_id":    vol.VolumeId,
+					"storage_pool": vol.StoragePool,
+					"size_gib":     vol.SizeGib,
+					"mount_path":   vol.MountPath,
+					"bootable":     vol.Bootable,
+				})
+			}
+			out["volumes"] = vols
+		}
+		return NormalizeStructMap(out), w.GetRevision().GetId()
+	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+		v, ok := store.GetVpc(normTenant, name)
+		if !ok {
+			return nil, ""
+		}
+		return NormalizeStructMap(map[string]any{
 			"id":          v.Name,
 			"cidr_block":  v.CidrBlock,
 			"router_name": v.RouterName,
 			"vni":         v.Vni,
 			"mtu":         v.Mtu,
-		}
+		}), ""
 	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
-		s, ok := store.GetSubnet(tenant, name)
+		s, ok := store.GetSubnet(normTenant, name)
 		if !ok {
-			return nil
+			return nil, ""
 		}
-		return map[string]any{
+		return NormalizeStructMap(map[string]any{
 			"id":           s.Name,
 			"vpc_id":       s.VpcId,
 			"cidr_block":   s.CidrBlock,
 			"gateway_ip":   s.GatewayIp,
 			"vlan_id":      s.VlanId,
+			"mtu":          s.Mtu,
 			"nat_outgoing": s.NatOutgoing,
-		}
+		}), ""
 	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
-		v, ok := store.GetVolume(tenant, name)
+		v, ok := store.GetVolume(normTenant, name)
 		if !ok {
-			return nil
+			return nil, ""
 		}
-		return map[string]any{
-			"id":        v.Name,
-			"pool_name": v.PoolName,
-			"size_gib":  v.SizeGib,
-		}
+		return NormalizeStructMap(map[string]any{
+			"id":          v.Name,
+			"pool_name":   v.PoolName,
+			"size_gib":    v.SizeGib,
+			"access_mode": v.AccessMode.String(),
+		}), ""
 	default:
-		return nil
+		return nil, ""
 	}
+}
+
+func MergeSpecPatch(baseSpec, patchSpec map[string]any, partialNicRewire bool) map[string]any {
+	out := NormalizeStructMap(cloneAnyMap(baseSpec))
+	patch := NormalizeStructMap(patchSpec)
+	for k, v := range patch {
+		if k == "id" {
+			if existingID, ok := out["id"].(string); ok && existingID != "" {
+				continue
+			}
+		}
+		if k == "nics" {
+			patchNICs, ok := v.([]any)
+			if !ok || len(patchNICs) == 0 {
+				continue
+			}
+			existingNICs, _ := out["nics"].([]any)
+			out["nics"] = mergeNICList(existingNICs, patchNICs, partialNicRewire)
+			continue
+		}
+		if k == "volumes" {
+			if patchVols, ok := v.([]any); ok && len(patchVols) == 0 {
+				continue
+			}
+		}
+		if isEmptyPatchValue(v) {
+			if _, exists := out[k]; exists {
+				continue
+			}
+		}
+		out[k] = cloneAnyValue(v)
+	}
+	return NormalizeStructMap(out)
+}
+
+func mergeNICList(existing, patches []any, _ bool) []any {
+	merged := make([]any, len(existing))
+	for i, item := range existing {
+		merged[i] = cloneAnyValue(item)
+	}
+	for _, rawPatch := range patches {
+		pm, ok := rawPatch.(map[string]any)
+		if !ok {
+			continue
+		}
+		nicName := strings.TrimSpace(strAny(pm["nic_name"]))
+		if nicName == "" {
+			nicName = "eth0"
+		}
+		replaced := false
+		for i, rawExisting := range merged {
+			em, ok := rawExisting.(map[string]any)
+			if !ok {
+				continue
+			}
+			if strings.TrimSpace(strAny(em["nic_name"])) != nicName {
+				continue
+			}
+			next := cloneAnyMap(em)
+			next["nic_name"] = nicName
+			for pk, pv := range pm {
+				if isEmptyPatchValue(pv) {
+					continue
+				}
+				next[pk] = cloneAnyValue(pv)
+			}
+			merged[i] = next
+			replaced = true
+			break
+		}
+		if !replaced {
+			entry := cloneAnyMap(pm)
+			entry["nic_name"] = nicName
+			merged = append(merged, entry)
+		}
+	}
+	return merged
+}
+
+func isEmptyPatchValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t) == ""
+	case []any:
+		return len(t) == 0
+	case map[string]any:
+		return len(t) == 0
+	case int:
+		return t == 0
+	case int64:
+		return t == 0
+	case float64:
+		return t == 0
+	default:
+		return false
+	}
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAnyValue(v)
+	}
+	return out
+}
+
+func cloneAnyValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(t)
+	case []any:
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = cloneAnyValue(item)
+		}
+		return out
+	default:
+		return t
+	}
+}
+
+func strAny(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }
 
 func compileClause(
@@ -697,12 +921,16 @@ func compileClause(
 	target := extractTargetName(stripped, kind, idx)
 
 	spec := map[string]any{"id": target}
+	var expRev string
+	partialNIC := false
+	patchUpdate := false
 	if action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
 		var err error
-		spec, err = buildUpdateSpec(stripped, strings.ToLower(clause), kind, target, subnetRef, tctx, refs, usedIPs)
+		spec, expRev, partialNIC, err = buildUpdateSpec(stripped, strings.ToLower(clause), kind, target, subnetRef, tctx, refs, usedIPs)
 		if err != nil {
 			return nil, err
 		}
+		patchUpdate = true
 	} else if action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
 		switch kind {
 		case arkv1.ResourceKind_RESOURCE_KIND_VPC:
@@ -788,17 +1016,20 @@ func compileClause(
 		}
 	}
 
-	specStruct, err := structpb.NewStruct(spec)
+	specStruct, err := structpb.NewStruct(NormalizeStructMap(spec))
 	if err != nil {
 		return nil, err
 	}
 	return &arkv1.TransactionOperation{
-		OperationId: fmt.Sprintf("jev-op-%02d", idx),
-		Action:      action,
-		Kind:        kind,
-		TenantId:    tenant,
-		TargetName:  target,
-		Spec:        specStruct,
+		OperationId:                fmt.Sprintf("jev-op-%02d", idx),
+		Action:                     action,
+		Kind:                       kind,
+		TenantId:                   tenant,
+		TargetName:                 target,
+		Spec:                       specStruct,
+		ExpectedResourceRevisionId: expRev,
+		PartialNicRewire:           partialNIC,
+		PatchUpdate:                patchUpdate,
 	}, nil
 }
 
@@ -811,83 +1042,219 @@ func buildUpdateSpec(
 	tctx *TenantContext,
 	refs *batchRefs,
 	usedIPs map[string]bool,
-) (map[string]any, error) {
-	spec := map[string]any{"id": target}
+) (map[string]any, string, bool, error) {
+	patch := map[string]any{"id": target}
 	switch kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
 		wl := findWorkloadContext(tctx, target)
-		if wl == nil || wl.VCPU <= 0 || wl.MemoryMiB <= 0 || strings.TrimSpace(wl.ImageRef) == "" {
-			return nil, fmt.Errorf("%w: workload %q not found in tenant context for safe update", ErrInvalidIntent, target)
+		if wl == nil {
+			return nil, "", false, fmt.Errorf("%w: workload %q not found in tenant context for safe update", ErrInvalidIntent, target)
 		}
-		vcpu := int64(wl.VCPU)
-		memMiB := int64(wl.MemoryMiB)
+		base := workloadContextToMap(wl)
+		changed := false
 		if m := reVCPU.FindStringSubmatch(clause); len(m) == 2 {
 			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 128 {
-				vcpu = parsed
+				patch["vcpu"] = parsed
+				changed = true
 			}
 		}
 		if m := reMemGiB.FindStringSubmatch(clause); len(m) == 2 {
 			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 512 {
-				memMiB = parsed * 1024
+				patch["memory_mib"] = parsed * 1024
+				changed = true
 			}
 		}
-		nodeName := wl.NodeName
-		if nodeName == "" {
-			nodeName = "ark-node-01"
-		}
-		spec["vcpu"] = vcpu
-		spec["memory_mib"] = memMiB
-		spec["image_ref"] = wl.ImageRef
-		spec["node_name"] = nodeName
-
-		if subnetRef != "" {
-			subID, subCIDR, err := resolveSubnet(tctx, refs, subnetRef)
-			if err != nil {
-				return nil, err
+		partialNIC := false
+		explicitIP := pickClauseIP(clause)
+		if subnetRef != "" || explicitIP != "" {
+			subID := wl.SubnetID
+			subCIDR := ""
+			if subnetRef != "" {
+				resolvedID, resolvedCIDR, err := resolveSubnet(tctx, refs, subnetRef)
+				if err != nil {
+					return nil, "", false, err
+				}
+				subID = resolvedID
+				subCIDR = resolvedCIDR
+			} else if sub := findSubnetContext(tctx, subID); sub != nil {
+				subCIDR = sub.CIDRBlock
 			}
-			ipAddr := pickClauseIP(clause)
-			if ipAddr == "" {
+			ipAddr := explicitIP
+			if ipAddr == "" && subCIDR != "" {
 				ipAddr = allocateFreeIP(subCIDR, usedIPs)
 			}
 			if ipAddr != "" {
 				usedIPs[ipAddr] = true
 			}
-			spec["nics"] = []any{map[string]any{"nic_name": "eth0", "subnet_id": subID, "ip_address": ipAddr}}
-		} else if len(wl.NICs) > 0 {
-			nics := make([]any, 0, len(wl.NICs))
-			for _, n := range wl.NICs {
-				entry := map[string]any{"nic_name": n.NICName, "subnet_id": n.SubnetID}
-				if n.IPAddress != "" {
-					entry["ip_address"] = n.IPAddress
-				}
-				if n.VLANID > 0 {
-					entry["vlan_id"] = int64(n.VLANID)
-				}
-				if n.FloatingIP != "" {
-					entry["floating_ip"] = n.FloatingIP
-				}
-				nics = append(nics, entry)
+			nicName := "eth0"
+			if strings.Contains(fullLower, "eth1") {
+				nicName = "eth1"
 			}
-			spec["nics"] = nics
+			nicPatch := map[string]any{
+				"nic_name":  nicName,
+				"subnet_id": subID,
+			}
+			if ipAddr != "" {
+				nicPatch["ip_address"] = ipAddr
+			}
+			patch["nics"] = []any{nicPatch}
+			partialNIC = true
+			changed = true
 		}
+		if !changed {
+			return nil, "", false, fmt.Errorf("%w: update workload %q requires an explicit field change", ErrInvalidIntent, target)
+		}
+		return MergeSpecPatch(base, patch, partialNIC), wl.RevisionID, partialNIC, nil
+
+	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+		vpc := findVPCContext(tctx, target)
+		if vpc == nil {
+			return nil, "", false, fmt.Errorf("%w: vpc %q not found in tenant context for update", ErrInvalidIntent, target)
+		}
+		base := map[string]any{"id": vpc.Name, "cidr_block": vpc.CIDRBlock}
+		if cidr := pickCIDR(clause, ""); cidr != "" {
+			patch["cidr_block"] = cidr
+			return MergeSpecPatch(base, patch, false), "", false, nil
+		}
+		return nil, "", false, fmt.Errorf("%w: update vpc %q requires an explicit field change", ErrInvalidIntent, target)
+
 	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
 		sub := findSubnetContext(tctx, target)
 		if sub == nil {
-			return nil, fmt.Errorf("%w: subnet %q not found in tenant context for update", ErrInvalidIntent, target)
+			return nil, "", false, fmt.Errorf("%w: subnet %q not found in tenant context for update", ErrInvalidIntent, target)
 		}
-		spec["vpc_id"] = sub.VPCID
-		spec["cidr_block"] = pickCIDR(clause, sub.CIDRBlock)
-		if sub.GatewayIP != "" {
-			spec["gateway_ip"] = sub.GatewayIP
+		base := map[string]any{
+			"id":         sub.Name,
+			"vpc_id":     sub.VPCID,
+			"cidr_block": sub.CIDRBlock,
+			"gateway_ip": sub.GatewayIP,
+			"vlan_id":    int64(sub.VLANID),
 		}
-		spec["vlan_id"] = parseVLAN(clause, sub.VLANID)
-		spec["nat_outgoing"] = !strings.Contains(fullLower, "private")
+		changed := false
+		if cidr := pickCIDR(clause, ""); cidr != "" {
+			patch["cidr_block"] = cidr
+			changed = true
+		}
+		if m := reVLAN.FindStringSubmatch(clause); len(m) == 2 {
+			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 4094 {
+				patch["vlan_id"] = parsed
+				changed = true
+			}
+		}
+		if strings.Contains(fullLower, "private") {
+			patch["nat_outgoing"] = false
+			changed = true
+		} else if strings.Contains(fullLower, "public") || strings.Contains(fullLower, "nat") {
+			patch["nat_outgoing"] = true
+			changed = true
+		}
+		if !changed {
+			return nil, "", false, fmt.Errorf("%w: update subnet %q requires an explicit field change", ErrInvalidIntent, target)
+		}
+		return MergeSpecPatch(base, patch, false), "", false, nil
+
 	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
-		_, _, sizeGiB := parseComputeSizing(clause)
-		spec["size_gib"] = sizeGiB
-		spec["pool_name"] = defaultPoolName(tctx)
+		vol := findVolumeContext(tctx, target)
+		if vol == nil {
+			return nil, "", false, fmt.Errorf("%w: volume %q not found in tenant context for update", ErrInvalidIntent, target)
+		}
+		base := map[string]any{
+			"id":        vol.Name,
+			"pool_name": vol.PoolName,
+			"size_gib":  int64(vol.SizeGiB),
+		}
+		if vol.AccessMode != "" {
+			base["access_mode"] = vol.AccessMode
+		}
+		if m := reSizeGiB.FindStringSubmatch(clause); len(m) == 2 {
+			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 4096 {
+				patch["size_gib"] = parsed
+				return MergeSpecPatch(base, patch, false), "", false, nil
+			}
+		}
+		return nil, "", false, fmt.Errorf("%w: update volume %q requires an explicit size_gib change", ErrInvalidIntent, target)
+
+	default:
+		return nil, "", false, fmt.Errorf("%w: unsupported update kind %s", ErrInvalidIntent, kind.String())
 	}
-	return spec, nil
+}
+
+func workloadContextToMap(wl *WorkloadContext) map[string]any {
+	nodeName := wl.NodeName
+	if nodeName == "" {
+		nodeName = "ark-node-01"
+	}
+	nics := make([]any, 0, len(wl.NICs))
+	for _, n := range wl.NICs {
+		entry := map[string]any{
+			"nic_name":  n.NICName,
+			"subnet_id": n.SubnetID,
+		}
+		if n.IPAddress != "" {
+			entry["ip_address"] = n.IPAddress
+		}
+		if n.MACAddress != "" {
+			entry["mac_address"] = n.MACAddress
+		}
+		if n.VLANID > 0 {
+			entry["vlan_id"] = int64(n.VLANID)
+		}
+		if n.FloatingIP != "" {
+			entry["floating_ip"] = n.FloatingIP
+		}
+		nics = append(nics, entry)
+	}
+	out := map[string]any{
+		"id":         wl.Name,
+		"vcpu":       int64(wl.VCPU),
+		"memory_mib": int64(wl.MemoryMiB),
+		"image_ref":  wl.ImageRef,
+		"node_name":  nodeName,
+		"nics":       nics,
+	}
+	if wl.GPUProfile != "" {
+		out["gpu_profile"] = wl.GPUProfile
+	}
+	if len(wl.Volumes) > 0 {
+		vols := make([]any, 0, len(wl.Volumes))
+		for _, v := range wl.Volumes {
+			vols = append(vols, map[string]any{
+				"volume_id":    v.ID,
+				"storage_pool": v.PoolName,
+				"size_gib":     int64(v.SizeGiB),
+				"mount_path":   v.MountPath,
+				"bootable":     v.Bootable,
+			})
+		}
+		out["volumes"] = vols
+	}
+	return NormalizeStructMap(out)
+}
+
+func findVPCContext(tctx *TenantContext, target string) *VPCContext {
+	if tctx == nil {
+		return nil
+	}
+	for i := range tctx.VPCs {
+		v := &tctx.VPCs[i]
+		if strings.EqualFold(v.ID, target) || strings.EqualFold(v.Name, target) {
+			return v
+		}
+	}
+	return nil
+}
+
+func findVolumeContext(tctx *TenantContext, target string) *VolumeContext {
+	if tctx == nil {
+		return nil
+	}
+	for i := range tctx.Volumes {
+		v := &tctx.Volumes[i]
+		if strings.EqualFold(v.ID, target) || strings.EqualFold(v.Name, target) {
+			return v
+		}
+	}
+	return nil
 }
 
 func findWorkloadContext(tctx *TenantContext, target string) *WorkloadContext {
