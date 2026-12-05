@@ -41,10 +41,10 @@ var (
 )
 
 type rawPluginManifest struct {
-	APIVersion string        `yaml:"apiVersion"`
-	Kind       string        `yaml:"kind"`
-	Metadata   *rawMetadata  `yaml:"metadata"`
-	Spec       *rawSpec      `yaml:"spec"`
+	APIVersion string       `yaml:"apiVersion"`
+	Kind       string       `yaml:"kind"`
+	Metadata   *rawMetadata `yaml:"metadata"`
+	Spec       *rawSpec     `yaml:"spec"`
 }
 
 type rawMetadata struct {
