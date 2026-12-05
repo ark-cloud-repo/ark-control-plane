@@ -531,9 +531,11 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				"vni": fmt.Sprintf("%d", v.Vni),
 				"mtu": fmt.Sprintf("%d", v.Mtu),
 			},
+			Relations: &arkv1.ResourceRelations{VpcId: v.Id},
 		})
 	}
 	includedSubnets := make(map[string]bool)
+	subnetByID := make(map[string]*arkv1.Subnet)
 	for _, sub := range s.subnets {
 		if tenant != "" && sub.TenantId != tenant {
 			continue
@@ -542,6 +544,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			continue
 		}
 		includedSubnets[sub.Id] = true
+		subnetByID[sub.Id] = sub
 		topo.Nodes = append(topo.Nodes, &arkv1.TopologyNode{
 			Id:            sub.Id,
 			Kind:          "subnet",
@@ -553,6 +556,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				"vlan": fmt.Sprintf("%d", sub.VlanId),
 				"nat":  fmt.Sprintf("%v", sub.NatOutgoing),
 			},
+			Relations: &arkv1.ResourceRelations{VpcId: sub.VpcId, SubnetId: sub.Id},
 		})
 		if includedVpcs[sub.VpcId] {
 			topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
@@ -560,6 +564,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				SourceId: sub.VpcId,
 				TargetId: sub.Id,
 				Label:    fmt.Sprintf("VLAN %d", sub.VlanId),
+				VlanId:   sub.VlanId,
 			})
 		}
 	}
@@ -582,11 +587,19 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			}
 			if includedSubnets[nic.SubnetId] {
 				connected = true
+				vlan := nic.VlanId
+				if vlan == 0 {
+					if sub, ok := subnetByID[nic.SubnetId]; ok {
+						vlan = sub.VlanId
+					}
+				}
 				topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
 					Id:       fmt.Sprintf("edge-%s-%s-%s", nic.SubnetId, w.Id, nic.NicName),
 					SourceId: nic.SubnetId,
 					TargetId: w.Id,
 					Label:    nic.IpAddress,
+					NicName:  nic.NicName,
+					VlanId:   vlan,
 				})
 			}
 		}
@@ -604,6 +617,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			PrimaryAddr:   primaryIP,
 			SecondaryAddr: floatingIP,
 			Status:        w.Status.String(),
+			Relations:     w.Relations,
 		})
 	}
 	sort.Slice(topo.Nodes, func(i, j int) bool { return topo.Nodes[i].Id < topo.Nodes[j].Id })

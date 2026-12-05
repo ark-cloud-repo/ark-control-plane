@@ -14,6 +14,8 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
@@ -45,6 +47,8 @@ type ServerOptions struct {
 	AdminUser         string
 	AdminPasswordHash string
 	RequireAuth       bool
+	PacketTracer      nettrace.PacketTracer
+	JevBridge         *jevbridge.Client
 }
 
 type Server struct {
@@ -113,6 +117,15 @@ func (s *Server) buildHandler() http.Handler {
 		mux.Handle("/internal/git/state.git", gitHandler)
 	}
 
+	tracer := s.opts.PacketTracer
+	if tracer == nil {
+		tracer = nettrace.NewStandaloneSimulator(s.store)
+	}
+	jev := s.opts.JevBridge
+	if jev == nil {
+		jev = jevbridge.NewClient("")
+	}
+
 	svc := &services{
 		store:          s.store,
 		engine:         s.engine,
@@ -121,6 +134,8 @@ func (s *Server) buildHandler() http.Handler {
 		proxy:          s.proxy,
 		joinManager:    s.opts.JoinManager,
 		postCommitHook: s.opts.PostCommitHook,
+		tracer:         tracer,
+		jevBridge:      jev,
 	}
 
 	p1, h1 := arkv1connect.NewWorkloadServiceHandler(svc)

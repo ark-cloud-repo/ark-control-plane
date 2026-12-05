@@ -24,7 +24,9 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/server"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
@@ -70,6 +72,7 @@ func main() {
 	clusterEndpoint := flag.String("cluster-endpoint", "", "Kubernetes/Talos API endpoint for node join")
 	publicJoinURL := flag.String("public-join-url", "", "public URL of ark-control-plane for node join")
 	clusterSecretsFile := flag.String("cluster-secrets-file", "", "path to persisted cluster secrets file")
+	jevMCPURL := flag.String("jev-mcp-url", "", "URL of ai-jev-mcp JSON-RPC server")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
@@ -100,6 +103,7 @@ func main() {
 	applyEnvFallback(jwtSecret, "ARK_JWT_SECRET")
 	applyEnvFallback(clusterEndpoint, "ARK_CLUSTER_ENDPOINT")
 	applyEnvFallback(publicJoinURL, "ARK_PUBLIC_JOIN_URL")
+	applyEnvFallback(jevMCPURL, "ARK_JEV_MCP_URL")
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
@@ -274,6 +278,11 @@ func main() {
 	val := validator.NewValidator(store, dryRunner)
 	upg := upgrade.NewManager(store, engine, nil)
 	proxy := consoleproxy.NewProxyWithOrigins(consoleSecret, store, dialer, origins)
+	var packetTracer nettrace.PacketTracer = nettrace.NewStandaloneSimulator(store)
+	if kubeClient != nil && k8sCfg != nil {
+		packetTracer = nettrace.NewKubeOVNTracer(store, nettrace.NewK8sPodExecutor(kubeClient, k8sCfg))
+	}
+	jevClient := jevbridge.NewClient(*jevMCPURL)
 
 	opts := server.ServerOptions{
 		AllowedOrigins:    origins,
@@ -283,6 +292,8 @@ func main() {
 		AdminUser:         *adminUser,
 		AdminPasswordHash: *adminPasswordHash,
 		RequireAuth:       *requireAuth,
+		PacketTracer:      packetTracer,
+		JevBridge:         jevClient,
 	}
 	if *fluxWebhookURL != "" {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
