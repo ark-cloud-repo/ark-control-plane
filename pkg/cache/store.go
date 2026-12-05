@@ -30,8 +30,10 @@ type Store struct {
 	plugins           map[string]*arkv1.PluginManifest
 	activities        []*arkv1.ActivityEvent
 
-	ipMu    sync.Mutex
-	ipLocks map[string]string
+	ipMu            sync.Mutex
+	ipLocks         map[string]string
+	ipPendingTokens map[string]uint64
+	nextIPToken     uint64
 
 	broker *Broker
 }
@@ -76,6 +78,7 @@ func NewStore(singleNode bool) *Store {
 		nodes:             make(map[string]*arkv1.Node),
 		plugins:           make(map[string]*arkv1.PluginManifest),
 		ipLocks:           make(map[string]string),
+		ipPendingTokens:   make(map[string]uint64),
 		broker:            newBroker(),
 	}
 }
@@ -98,6 +101,9 @@ func (s *Store) ReserveIP(ip, owner string) error {
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
+	if s.ipPendingTokens[ip] != 0 {
+		return fmt.Errorf("ip %s already reserved by in-flight batch", ip)
+	}
 	if existing, ok := s.ipLocks[ip]; ok && existing != owner {
 		return fmt.Errorf("ip %s already allocated to %s", ip, existing)
 	}
@@ -111,6 +117,9 @@ func (s *Store) ReleaseIP(ip, owner string) {
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
+	if s.ipPendingTokens[ip] != 0 {
+		return
+	}
 	if owner == "" || s.ipLocks[ip] == owner {
 		delete(s.ipLocks, ip)
 	}
@@ -151,6 +160,9 @@ func (s *Store) ReleaseUnprotectedWorkloadIPs(ownerID, name string, isProtected 
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	for _, ip := range toDelete {
+		if s.ipPendingTokens[ip] != 0 {
+			continue
+		}
 		if lockedOwner, ok := s.ipLocks[ip]; ok {
 			if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
 				delete(s.ipLocks, ip)
@@ -166,6 +178,9 @@ func (s *Store) ReleaseIPsByOwner(owner string) {
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	for ip, lockedOwner := range s.ipLocks {
+		if s.ipPendingTokens[ip] != 0 {
+			continue
+		}
 		if lockedOwner == owner {
 			delete(s.ipLocks, ip)
 		}
