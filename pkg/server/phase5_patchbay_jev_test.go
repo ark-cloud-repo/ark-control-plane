@@ -1112,6 +1112,90 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 			t.Fatalf("expected %q in committed manifest YAML:\n%s", needle, rawManifest)
 		}
 	}
+
+	headBeforeIPPatch, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision before IP-changing PatchUpdate: %v", err)
+	}
+	updatedWL, _ := store.GetWorkload("prod-core", "vm-gpu-preserve")
+	curRev := updatedWL.GetRevision().GetId()
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "PatchUpdate changing NIC IP without BatchWatchdog",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId:                "op-patch-change-ip-blocked",
+				Action:                     arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:                       arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:                   "prod-core",
+				TargetName:                 "vm-gpu-preserve",
+				ExpectedResourceRevisionId: curRev,
+				PatchUpdate:                true,
+				PartialNicRewire:           false,
+				Spec: makeStruct(t, map[string]any{
+					"id":   "vm-gpu-preserve",
+					"vcpu": 8,
+					"nics": []any{
+						map[string]any{
+							"nic_name":   "eth0",
+							"subnet_id":  "subnet-db",
+							"ip_address": "10.20.2.88",
+						},
+					},
+				}),
+			},
+		},
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) when direct PatchUpdate changes NIC IP without Watchdog, got %v", err)
+	}
+
+	headAfterBlockedIPPatch, _ := eng.HeadRevision()
+	if headAfterBlockedIPPatch != headBeforeIPPatch {
+		t.Fatalf("blocked IP-changing PatchUpdate advanced git HEAD from %s to %s", headBeforeIPPatch, headAfterBlockedIPPatch)
+	}
+	if owner, ok := store.HasIP("10.20.1.131"); !ok || owner == "" {
+		t.Fatalf("expected prior IP 10.20.1.131 to remain reserved after blocked PatchUpdate, got (%q, %v)", owner, ok)
+	}
+	if _, leaked := store.HasIP("10.20.2.88"); leaked {
+		t.Fatal("new IP 10.20.2.88 must not be reserved when PatchUpdate is blocked without Watchdog")
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Full-replacement UPDATE dropping NIC without BatchWatchdog",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId:                "op-full-drop-ip-blocked",
+				Action:                     arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:                       arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:                   "prod-core",
+				TargetName:                 "vm-gpu-preserve",
+				ExpectedResourceRevisionId: curRev,
+				PatchUpdate:                false,
+				PartialNicRewire:           false,
+				Spec: makeStruct(t, map[string]any{
+					"id":         "vm-gpu-preserve",
+					"vcpu":       8,
+					"memory_mib": 16384,
+					"image_ref":  "ubuntu:24.04",
+					"node_name":  "ark-node-01",
+					"nics": []any{
+						map[string]any{
+							"nic_name":   "eth1",
+							"subnet_id":  "subnet-db",
+							"ip_address": "10.20.2.131",
+						},
+					},
+				}),
+			},
+		},
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) when full UPDATE removes runtime IP without Watchdog, got %v", err)
+	}
+	if owner, ok := store.HasIP("10.20.1.131"); !ok || owner == "" {
+		t.Fatalf("expected prior IP 10.20.1.131 to remain reserved after blocked full UPDATE, got (%q, %v)", owner, ok)
+	}
 }
 
 func containsSubstring(haystack, needle string) bool {

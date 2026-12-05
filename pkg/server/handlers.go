@@ -1164,6 +1164,55 @@ func (s *services) applyTransactionWithHead(
 	return resp, err
 }
 
+func extractRuntimeSpecIPs(spec map[string]any) map[string]struct{} {
+	ips := make(map[string]struct{})
+	if len(spec) == 0 {
+		return ips
+	}
+	addIP := func(raw any) {
+		if s := strings.TrimSpace(strAnyVal(raw)); s != "" {
+			ips[s] = struct{}{}
+		}
+	}
+	addIP(spec["ip_address"])
+	addIP(spec["floating_ip"])
+	switch nics := spec["nics"].(type) {
+	case []any:
+		for _, item := range nics {
+			if m, ok := item.(map[string]any); ok {
+				addIP(m["ip_address"])
+				addIP(m["floating_ip"])
+			}
+		}
+	case []map[string]any:
+		for _, m := range nics {
+			addIP(m["ip_address"])
+			addIP(m["floating_ip"])
+		}
+	}
+	return ips
+}
+
+func strAnyVal(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return s
+}
+
+func ipSetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *services) applyTransactionCore(
 	ctx context.Context,
 	mode arkv1.TransactionMode,
@@ -1288,19 +1337,40 @@ func (s *services) applyTransactionCore(
 					specMap = opCopy.Spec.AsMap()
 				}
 
-				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && len(priorYAML) > 0 {
+				var priorSpec map[string]any
+				if len(priorYAML) > 0 {
 					if priorDoc, parseErr := adapters.ParseManifest(priorYAML); parseErr == nil && priorDoc.Spec != nil {
-						specMap = jevbridge.MergeSpecPatch(priorDoc.Spec, specMap, opCopy.PartialNicRewire)
-						if st, sErr := structpb.NewStruct(specMap); sErr == nil {
-							opCopy.Spec = st
+						priorSpec = priorDoc.Spec
+					}
+				}
+				if priorSpec == nil {
+					priorSpec, _ = jevbridge.CurrentResourceSpecAndRevision(s.store, tenant, opCopy.Kind, opCopy.TargetName)
+				}
+
+				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && priorSpec != nil {
+					specMap = jevbridge.MergeSpecPatch(priorSpec, specMap, opCopy.PartialNicRewire)
+					if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+						opCopy.Spec = st
+					}
+				}
+
+				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+					priorIPs := extractRuntimeSpecIPs(priorSpec)
+					if len(priorIPs) == 0 && (opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD) {
+						if existing, ok := s.store.GetWorkload(tenant, opCopy.TargetName); ok && existing.GetSpec() != nil {
+							for _, nic := range existing.GetSpec().GetNics() {
+								if ip := strings.TrimSpace(nic.GetIpAddress()); ip != "" {
+									priorIPs[ip] = struct{}{}
+								}
+								if fip := strings.TrimSpace(nic.GetFloatingIp()); fip != "" {
+									priorIPs[fip] = struct{}{}
+								}
+							}
 						}
 					}
-				} else if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) {
-					if baseSpec, _ := jevbridge.CurrentResourceSpecAndRevision(s.store, tenant, opCopy.Kind, opCopy.TargetName); baseSpec != nil {
-						specMap = jevbridge.MergeSpecPatch(baseSpec, specMap, opCopy.PartialNicRewire)
-						if st, sErr := structpb.NewStruct(specMap); sErr == nil {
-							opCopy.Spec = st
-						}
+					mergedIPs := extractRuntimeSpecIPs(specMap)
+					if !ipSetsEqual(priorIPs, mergedIPs) {
+						return nil, ErrWatchdogRequired
 					}
 				}
 
@@ -1335,6 +1405,9 @@ func (s *services) applyTransactionCore(
 		},
 	)
 	if err != nil {
+		if errors.Is(err, ErrWatchdogRequired) {
+			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) || errors.Is(err, gitengine.ErrResourceRevisionConflict) {
 			return nil, false, connect.NewError(connect.CodeAborted, err)
 		}
