@@ -2,9 +2,13 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -18,6 +22,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"google.golang.org/protobuf/proto"
@@ -26,19 +31,25 @@ import (
 )
 
 type services struct {
+	arkv1connect.UnimplementedNetworkServiceHandler
 	arkv1connect.UnimplementedNetworkDiagnosticsServiceHandler
 	arkv1connect.UnimplementedPatchBayServiceHandler
+	arkv1connect.UnimplementedActivityServiceHandler
+	arkv1connect.UnimplementedTransactionServiceHandler
 	arkv1connect.UnimplementedIntentServiceHandler
-	store          *cache.Store
-	engine         *gitengine.Engine
-	validator      *validator.Validator
-	upgrade        *upgrade.Manager
-	proxy          *consoleproxy.Proxy
-	joinManager    *clusterjoin.Manager
-	postCommitHook PostCommitHook
-	tracer         nettrace.PacketTracer
-	jevBridge      *jevbridge.Client
-	ghostDrafts    *GhostDraftStore
+	store                       *cache.Store
+	engine                      *gitengine.Engine
+	validator                   *validator.Validator
+	upgrade                     *upgrade.Manager
+	proxy                       *consoleproxy.Proxy
+	joinManager                 *clusterjoin.Manager
+	postCommitHook              PostCommitHook
+	tracer                      nettrace.PacketTracer
+	jevBridge                   *jevbridge.Client
+	ghostDrafts                 *GhostDraftStore
+	batchWatchdog               *watchdog.BatchWatchdog
+	stagedObserver              StagedTraceObserver
+	simulateCrashBeforeWatchdog *atomic.Bool
 }
 
 func (s *services) notifyPostCommit(ctx context.Context, revID, tenantID string, paths []string) {
@@ -1047,6 +1058,9 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 			return nil, connect.NewError(GhostConnectCode(rErr), rErr)
 		}
 		digest = revalDigest
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnRevalidateGhostDraft(draftID, headBeforeRead, req.Msg.Operations)
+		}
 	}
 
 	return connect.NewResponse(&arkv1.ValidateTransactionResponse{
@@ -1082,7 +1096,7 @@ func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[a
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	}
-	if requiresBatchWatchdog(req.Msg.Mode, draftID, req.Msg.Operations) {
+	if s.batchWatchdog == nil && requiresBatchWatchdog(req.Msg.Mode, draftID, req.Msg.Operations) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, ErrWatchdogRequired)
 	}
 	id := auth.FromContext(ctx)
@@ -1091,6 +1105,9 @@ func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[a
 	if draftID == "" {
 		if s.ghostDrafts != nil {
 			if _, needsGate := s.ghostDrafts.RequiresGhostGate(reqTenant, req.Msg.Operations); needsGate {
+				if s.stagedObserver != nil {
+					s.stagedObserver.OnRejectGhostWithoutID(id.Actor, req.Msg.Operations)
+				}
 				return nil, connect.NewError(connect.CodeFailedPrecondition, ErrGhostBypass)
 			}
 		}
@@ -1100,6 +1117,9 @@ func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[a
 		}
 		if err := s.ghostDrafts.BeginCommit(draftID, id.Actor, req.Msg.Mode, req.Msg.GhostConfirmed, strings.TrimSpace(req.Msg.ExpectedHeadRevisionId), req.Msg.Operations); err != nil {
 			return nil, connect.NewError(GhostConnectCode(err), err)
+		}
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnConfirmGhostBeginCommit(draftID)
 		}
 	}
 
@@ -1219,7 +1239,7 @@ func (s *services) applyTransactionCore(
 	comment string,
 	ops []*arkv1.TransactionOperation,
 	expectedHeadRev string,
-	_ string,
+	ghostDraftID string,
 ) (*arkv1.CommitTransactionResponse, bool, error) {
 	if len(ops) == 0 {
 		return nil, false, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("at least one operation is required"))
@@ -1244,6 +1264,36 @@ func (s *services) applyTransactionCore(
 	}
 	orderedOps := validator.TopologicalSortOps(preparedOps)
 	rawOrdered := validator.TopologicalSortOps(ops)
+
+	batchID := newRuntimeBatchID("tx")
+	if ghostDraftID == "" && s.stagedObserver != nil {
+		if mode == arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE {
+			s.stagedObserver.OnStartImmediateOp(batchID, orderedOps, effectiveExpectedHead)
+		} else {
+			s.stagedObserver.OnSubmitStagedCart(batchID, orderedOps, effectiveExpectedHead)
+		}
+	}
+
+	newClaims, oldRetained := s.collectBatchIPClaims(orderedOps)
+	batchRes, err := s.store.ReserveBatchIPs(newClaims, oldRetained)
+	if err != nil {
+		if s.stagedObserver != nil {
+			target := orderedOps[0].TargetName
+			s.stagedObserver.OnAbortLockConflict(batchID, target)
+		}
+		return nil, false, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("IP_CONFLICT: %w", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			s.store.AbortBatchReservation(batchRes)
+		}
+	}()
+	if s.stagedObserver != nil {
+		for _, op := range orderedOps {
+			s.stagedObserver.OnAcquireOpLock(batchID, op.TargetName, batchRes, orderedOps)
+		}
+	}
 
 	valid, timing, results, _ := s.validator.ValidateOperationsOrdered(ctx, orderedOps)
 	if !valid {
@@ -1274,6 +1324,12 @@ func (s *services) applyTransactionCore(
 	}
 	id := auth.FromContext(ctx)
 	sourceIP := sourceIPFromContext(ctx)
+	origin := "UserStaged"
+	if ghostDraftID != "" {
+		origin = "JevGhost"
+	} else if mode == arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE {
+		origin = "UserImmediate"
+	}
 
 	rawByOpID := make(map[string]*arkv1.TransactionOperation, len(rawOrdered))
 	for _, rop := range rawOrdered {
@@ -1283,23 +1339,31 @@ func (s *services) applyTransactionCore(
 	}
 
 	var mergedOps []*arkv1.TransactionOperation
+	var pendingRec watchdog.PendingBatchRecord
 	var committedPaths []string
 	reconcileStart := time.Now()
 
-	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+	onLeaseAcquired := func() {
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnAcquireGitLease(batchID)
+		}
+	}
+
+	ev, rev, preHead, err := s.engine.CommitWithLeaseCheck(
 		ctx,
 		id.Actor,
 		sourceIP,
 		primaryTenant,
 		effectiveExpectedHead,
 		title,
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING,
 		"",
 		timing,
-		nil,
-		func(_ string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
+		onLeaseAcquired,
+		func(curHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
 			var bundleOps []gitengine.BundleOp
 			var actions []*arkv1.ActionItem
+			var members []watchdog.BatchMember
 			mergedOps = make([]*arkv1.TransactionOperation, 0, len(orderedOps))
 			committedPaths = make([]string, 0, len(orderedOps))
 
@@ -1329,6 +1393,26 @@ func (s *services) applyTransactionCore(
 				if rawCur, ok := currentFiles[manifestPath]; ok {
 					priorYAML = append([]byte(nil), rawCur...)
 				}
+				var priorIPs []string
+				if len(priorYAML) > 0 {
+					priorIPs = extractManifestIPs(priorYAML)
+				}
+				ownerID := opCopy.TargetName
+				if opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
+					if existing, ok := s.store.GetWorkload(tenant, opCopy.TargetName); ok {
+						ownerID = existing.Id
+						if len(priorIPs) == 0 && existing.Spec != nil {
+							for _, nic := range existing.Spec.Nics {
+								if nic.IpAddress != "" {
+									priorIPs = append(priorIPs, nic.IpAddress)
+								}
+								if nic.FloatingIp != "" {
+									priorIPs = append(priorIPs, nic.FloatingIp)
+								}
+							}
+						}
+					}
+				}
 
 				specMap := map[string]any{}
 				if rop, ok := rawByOpID[opCopy.OperationId]; ok && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && rop.Spec != nil {
@@ -1354,26 +1438,27 @@ func (s *services) applyTransactionCore(
 					}
 				}
 
-				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
-					priorIPs := extractRuntimeSpecIPs(priorSpec)
-					if len(priorIPs) == 0 && (opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD) {
+				if s.batchWatchdog == nil && opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+					priorIPSet := extractRuntimeSpecIPs(priorSpec)
+					if len(priorIPSet) == 0 && (opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD) {
 						if existing, ok := s.store.GetWorkload(tenant, opCopy.TargetName); ok && existing.GetSpec() != nil {
 							for _, nic := range existing.GetSpec().GetNics() {
 								if ip := strings.TrimSpace(nic.GetIpAddress()); ip != "" {
-									priorIPs[ip] = struct{}{}
+									priorIPSet[ip] = struct{}{}
 								}
 								if fip := strings.TrimSpace(nic.GetFloatingIp()); fip != "" {
-									priorIPs[fip] = struct{}{}
+									priorIPSet[fip] = struct{}{}
 								}
 							}
 						}
 					}
-					mergedIPs := extractRuntimeSpecIPs(specMap)
-					if !ipSetsEqual(priorIPs, mergedIPs) {
+					mergedIPSet := extractRuntimeSpecIPs(specMap)
+					if !ipSetsEqual(priorIPSet, mergedIPSet) {
 						return nil, ErrWatchdogRequired
 					}
 				}
 
+				var newIPs []string
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 					dir, dErr := adapters.ResourceDirectory(tenant, opCopy.Kind, opCopy.TargetName)
 					if dErr != nil {
@@ -1388,6 +1473,7 @@ func (s *services) applyTransactionCore(
 					}
 					bundleOps = append(bundleOps, gitengine.BundleOp{Path: manifestPath, Content: y})
 					committedPaths = append(committedPaths, manifestPath)
+					newIPs = extractSpecIPs(specMap)
 				}
 
 				item := buildActionItem(opCopy, specMap)
@@ -1396,20 +1482,72 @@ func (s *services) applyTransactionCore(
 				}
 				actions = append(actions, item)
 				mergedOps = append(mergedOps, opCopy)
+
+				if opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP && len(priorIPs) == 0 {
+					if fip := strFromMap(specMap, "floating_ip"); fip != "" {
+						if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+							priorIPs = []string{fip}
+							ownerID = strFromMap(specMap, "workload_id")
+						} else {
+							newIPs = []string{fip}
+							ownerID = strFromMap(specMap, "workload_id")
+						}
+					}
+				}
+
+				members = append(members, watchdog.BatchMember{
+					OperationID: opCopy.OperationId,
+					TenantID:    tenant,
+					Kind:        opCopy.Kind,
+					Name:        opCopy.TargetName,
+					OwnerID:     ownerID,
+					Action:      opCopy.Action,
+					IP:          firstStringOrEmpty(newIPs),
+					IPs:         newIPs,
+					PriorIP:     firstStringOrEmpty(priorIPs),
+					PriorIPs:    priorIPs,
+					PriorYAML:   priorYAML,
+					Actor:       id.Actor,
+					SourceIP:    sourceIP,
+					Spec:        specMap,
+				})
 			}
 
+			pendingRec = watchdog.PendingBatchRecord{
+				BatchID:       batchID,
+				Origin:        origin,
+				Mode:          mode.String(),
+				TenantID:      primaryTenant,
+				Actor:         id.Actor,
+				SourceIP:      sourceIP,
+				PreBatchRevID: curHead,
+				Members:       members,
+			}
+			rawPending, mErr := json.Marshal(pendingRec)
+			if mErr != nil {
+				return nil, mErr
+			}
 			return &gitengine.LeaseCommitResult{
-				Ops:     bundleOps,
-				Actions: actions,
+				Ops:            bundleOps,
+				Actions:        actions,
+				PendingBatchID: batchID,
+				PendingBatch:   rawPending,
 			}, nil
 		},
 	)
 	if err != nil {
+		s.store.AbortBatchReservation(batchRes)
 		if errors.Is(err, ErrWatchdogRequired) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) || errors.Is(err, gitengine.ErrResourceRevisionConflict) {
+			if s.stagedObserver != nil {
+				s.stagedObserver.OnStaleHead(batchID)
+			}
 			return nil, false, connect.NewError(connect.CodeAborted, err)
+		}
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnAbortGitCommitFailure(batchID)
 		}
 		return nil, false, connect.NewError(connect.CodeInternal, err)
 	}
@@ -1419,9 +1557,26 @@ func (s *services) applyTransactionCore(
 		timing.ReconcileMs = 1
 	}
 
+	pendingRec.PreBatchRevID = preHead
+	pendingRec.CommitRevID = rev.Id
+
+	s.store.CommitBatchReservation(batchRes)
 	for _, op := range mergedOps {
 		s.applyOpToStore(op, rev)
 	}
+	committed = true
+
+	if s.stagedObserver != nil {
+		s.stagedObserver.OnCommitBatchUnderLease(batchID, rev.Id, mergedOps)
+	}
+	if s.simulateCrashBeforeWatchdog != nil && s.simulateCrashBeforeWatchdog.Load() {
+		if s.stagedObserver != nil {
+			s.stagedObserver.OnPostCommitCrashBeforeWatchdog(batchID)
+		}
+	} else if s.batchWatchdog != nil {
+		_ = s.batchWatchdog.RegisterCommittedBatch(pendingRec, batchRes)
+	}
+
 	s.publishTopologyForExtraOps(mergedOps)
 	s.store.RecordActivity(ev)
 	s.notifyPostCommit(ctx, rev.Id, primaryTenant, committedPaths)
@@ -1434,6 +1589,66 @@ func (s *services) applyTransactionCore(
 		},
 		Activity: ev,
 	}, true, nil
+}
+
+func (s *services) collectBatchIPClaims(ops []*arkv1.TransactionOperation) ([]cache.IPClaim, []cache.IPClaim) {
+	var newClaims []cache.IPClaim
+	var oldRetained []cache.IPClaim
+	for _, op := range ops {
+		if op == nil {
+			continue
+		}
+		tenant := adapters.NormalizeTenant(op.TenantId)
+		spec := map[string]any{}
+		if op.Spec != nil {
+			spec = op.Spec.AsMap()
+		}
+		switch op.Kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+			ownerID := op.TargetName
+			if existing, ok := s.store.GetWorkload(tenant, op.TargetName); ok {
+				ownerID = existing.Id
+				if existing.Spec != nil {
+					for _, nic := range existing.Spec.Nics {
+						if nic.IpAddress != "" {
+							oldRetained = append(oldRetained, cache.IPClaim{IP: nic.IpAddress, OwnerID: ownerID})
+						}
+						if nic.FloatingIp != "" {
+							oldRetained = append(oldRetained, cache.IPClaim{IP: nic.FloatingIp, OwnerID: ownerID})
+						}
+					}
+				}
+			}
+			if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				continue
+			}
+			if rawNics, ok := spec["nics"].([]any); ok {
+				for _, item := range rawNics {
+					if m, ok := item.(map[string]any); ok {
+						if ip := strFromMap(m, "ip_address"); ip != "" {
+							newClaims = append(newClaims, cache.IPClaim{IP: ip, OwnerID: ownerID})
+						}
+						if fip := strFromMap(m, "floating_ip"); fip != "" {
+							newClaims = append(newClaims, cache.IPClaim{IP: fip, OwnerID: ownerID})
+						}
+					}
+				}
+			}
+		case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+			wid := strFromMap(spec, "workload_id")
+			fip := strFromMap(spec, "floating_ip")
+			if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				if fip != "" && wid != "" {
+					oldRetained = append(oldRetained, cache.IPClaim{IP: fip, OwnerID: wid})
+				}
+				continue
+			}
+			if fip != "" && wid != "" {
+				newClaims = append(newClaims, cache.IPClaim{IP: fip, OwnerID: wid})
+			}
+		}
+	}
+	return newClaims, oldRetained
 }
 
 func (s *services) publishTopologyForExtraOps(ops []*arkv1.TransactionOperation) {
@@ -1496,7 +1711,6 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 		if existing, ok := s.store.GetWorkload(tenant, op.TargetName); ok {
 			w.Id = existing.Id
 			w.CreatedAt = existing.CreatedAt
-			s.store.ReleaseIPsByOwner(existing.Id)
 		}
 		if w.Spec != nil {
 			for _, nic := range w.Spec.Nics {
@@ -1771,17 +1985,6 @@ func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1
 	}
 }
 
-func strFromMap(m map[string]any, key string) string {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
-}
-
 func (s *services) resolvePartialAndPreconditions(ops []*arkv1.TransactionOperation) ([]*arkv1.TransactionOperation, error) {
 	resolved := make([]*arkv1.TransactionOperation, len(ops))
 	for i, op := range ops {
@@ -1828,6 +2031,75 @@ func (s *services) resolvePartialAndPreconditions(ops []*arkv1.TransactionOperat
 		resolved[i] = cloned
 	}
 	return resolved, nil
+}
+
+func newRuntimeBatchID(prefix string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "-" + hex.EncodeToString(b[:])
+}
+
+func extractClaimIPList(claims []cache.IPClaim) []string {
+	var out []string
+	for _, c := range claims {
+		if c.IP != "" {
+			out = append(out, c.IP)
+		}
+	}
+	return out
+}
+
+func firstStringOrEmpty(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func firstStringOrNone(vals []string) string {
+	if len(vals) == 0 || vals[0] == "" {
+		return "None"
+	}
+	return vals[0]
+}
+
+func extractManifestIPs(raw []byte) []string {
+	doc, err := adapters.ParseManifest(raw)
+	if err != nil || doc == nil || doc.Spec == nil {
+		return nil
+	}
+	return extractSpecIPs(doc.Spec)
+}
+
+func extractSpecIPs(spec map[string]any) []string {
+	if spec == nil {
+		return nil
+	}
+	var out []string
+	if rawNics, ok := spec["nics"].([]any); ok {
+		for _, item := range rawNics {
+			if m, ok := item.(map[string]any); ok {
+				if ip := strFromMap(m, "ip_address"); ip != "" {
+					out = append(out, ip)
+				}
+				if fip := strFromMap(m, "floating_ip"); fip != "" {
+					out = append(out, fip)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func strFromMap(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
 }
 
 func intFromMap(m map[string]any, key string) int64 {
