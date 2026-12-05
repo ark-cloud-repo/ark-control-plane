@@ -73,6 +73,7 @@ func main() {
 	publicJoinURL := flag.String("public-join-url", "", "public URL of ark-control-plane for node join")
 	clusterSecretsFile := flag.String("cluster-secrets-file", "", "path to persisted cluster secrets file")
 	jevMCPURL := flag.String("jev-mcp-url", "", "URL of ai-jev-mcp JSON-RPC server")
+	jevMCPToken := flag.String("jev-mcp-token", "", "bearer token for ai-jev-mcp")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
@@ -104,6 +105,7 @@ func main() {
 	applyEnvFallback(clusterEndpoint, "ARK_CLUSTER_ENDPOINT")
 	applyEnvFallback(publicJoinURL, "ARK_PUBLIC_JOIN_URL")
 	applyEnvFallback(jevMCPURL, "ARK_JEV_MCP_URL")
+	applyEnvFallback(jevMCPToken, "ARK_JEV_MCP_TOKEN")
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
@@ -282,7 +284,7 @@ func main() {
 	if kubeClient != nil && k8sCfg != nil {
 		packetTracer = nettrace.NewKubeOVNTracer(store, nettrace.NewK8sPodExecutor(kubeClient, k8sCfg))
 	}
-	jevClient := jevbridge.NewClient(*jevMCPURL)
+	jevClient := jevbridge.NewClientWithToken(*jevMCPURL, *jevMCPToken)
 
 	opts := server.ServerOptions{
 		AllowedOrigins:    origins,

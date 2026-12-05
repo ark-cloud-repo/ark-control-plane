@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -37,6 +38,9 @@ func (s *services) ExecuteCherryPickRestore(
 	ctx context.Context,
 	req *connect.Request[arkv1.ExecuteCherryPickRestoreRequest],
 ) (*connect.Response[arkv1.ExecuteCherryPickRestoreResponse], error) {
+	if strings.TrimSpace(req.Msg.ExpectedHeadRevisionId) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("expected_head_revision_id is required"))
+	}
 	impact, resKind, op, rawBytes, err := s.evaluateCherryPick(
 		ctx,
 		req.Msg.TenantId,

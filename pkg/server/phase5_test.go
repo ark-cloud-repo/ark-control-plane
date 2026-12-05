@@ -198,6 +198,54 @@ func TestPhase5StagedTransactionTopologicalAndConflictSafety(t *testing.T) {
 	if owner, taken := store.HasIP("10.20.1.211"); taken {
 		t.Fatalf("expected free IP 10.20.1.211 unlocked after abort, held by %s", owner)
 	}
+
+	deleteAPI := &arkv1.TransactionOperation{
+		OperationId: "op-del-api",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "prod-core",
+		TargetName:  "api-gateway-01",
+	}
+	stealIP := &arkv1.TransactionOperation{
+		OperationId: "op-steal-ip",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "prod-core",
+		TargetName:  "vm-steal-ip",
+		Spec: makeStruct(t, map[string]any{
+			"id": "vm-steal-ip", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04", "node_name": "ark-node-01",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.10"}},
+		}),
+	}
+	sameBatchVal, err := txClient.ValidateTransaction(ctx, connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Disallow same-batch IP reuse",
+		Operations: []*arkv1.TransactionOperation{deleteAPI, stealIP},
+	}))
+	if err != nil {
+		t.Fatalf("ValidateTransaction same-batch IP reuse: %v", err)
+	}
+	if sameBatchVal.Msg.Valid {
+		t.Fatalf("expected Valid=false on same-batch IP reuse, got %+v", sameBatchVal.Msg)
+	}
+	foundSameBatchConflict := false
+	for _, r := range sameBatchVal.Msg.Results {
+		if !r.Passed && r.ErrorCode == "IP_CONFLICT" {
+			foundSameBatchConflict = true
+			break
+		}
+	}
+	if !foundSameBatchConflict {
+		t.Fatalf("expected IP_CONFLICT result on same-batch IP reuse, got %+v", sameBatchVal.Msg.Results)
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Commit same-batch IP reuse must abort",
+		Operations:             []*arkv1.TransactionOperation{deleteAPI, stealIP},
+		ExpectedHeadRevisionId: sameBatchVal.Msg.HeadRevisionId,
+	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected CodeAlreadyExists on same-batch IP reuse, got %v", err)
+	}
 }
 
 func TestPhase5PatchBayTraceRewireAndWatchTopology(t *testing.T) {
@@ -312,6 +360,96 @@ func TestPhase5PatchBayTraceRewireAndWatchTopology(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for WatchTopology update push after NIC rewire")
+	}
+
+	staleRev := updatedWL.GetRevision().GetId()
+	if staleRev == "" {
+		t.Fatal("expected non-empty revision id after immediate rewire")
+	}
+	stagedBack, err := netClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
+		TenantId:       "prod-core",
+		WorkloadId:     "redis-cache",
+		NicName:        "eth0",
+		TargetSubnetId: "subnet-app",
+		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		DryRunOnly:     true,
+	}))
+	if err != nil {
+		t.Fatalf("RewireWorkloadNic staged back: %v", err)
+	}
+	if stagedBack.Msg.StagedOperation == nil || !stagedBack.Msg.StagedOperation.PartialNicRewire || stagedBack.Msg.StagedOperation.ExpectedResourceRevisionId != staleRev {
+		t.Fatalf("expected PartialNicRewire=true and ExpectedResourceRevisionId=%q, got %+v", staleRev, stagedBack.Msg.StagedOperation)
+	}
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	scaleSpec := map[string]any{
+		"id":         "redis-cache",
+		"vcpu":       3,
+		"memory_mib": updatedWL.Spec.MemoryMib,
+		"image_ref":  updatedWL.Spec.ImageRef,
+		"node_name":  updatedWL.NodeName,
+		"nics": []any{
+			map[string]any{
+				"nic_name":   "eth0",
+				"subnet_id":  updatedWL.Spec.Nics[0].SubnetId,
+				"ip_address": updatedWL.Spec.Nics[0].IpAddress,
+			},
+		},
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Concurrent vcpu scale before staged rewire commits",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-scale-redis",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "redis-cache",
+				Spec:        makeStruct(t, scaleSpec),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("commit scale redis-cache: %v", err)
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Stale staged NIC rewire must abort",
+		Operations: []*arkv1.TransactionOperation{stagedBack.Msg.StagedOperation},
+	})); err == nil || connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected CodeAborted on stale ExpectedResourceRevisionId, got %v", err)
+	}
+
+	scaledWL, _ := store.GetWorkload("prod-core", "redis-cache")
+	partialRewireOp := &arkv1.TransactionOperation{
+		OperationId:                "op-partial-rewire-redis",
+		Action:                     arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		Kind:                       arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:                   "prod-core",
+		TargetName:                 "redis-cache",
+		ExpectedResourceRevisionId: scaledWL.GetRevision().GetId(),
+		PartialNicRewire:           true,
+		Spec: makeStruct(t, map[string]any{
+			"subnet_id": "subnet-app",
+			"nics": []any{
+				map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.77"},
+			},
+		}),
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Partial NIC rewire preserves concurrent vcpu and image_ref",
+		Operations: []*arkv1.TransactionOperation{partialRewireOp},
+	})); err != nil {
+		t.Fatalf("CommitTransaction partial NIC rewire: %v", err)
+	}
+	afterPartialWL, _ := store.GetWorkload("prod-core", "redis-cache")
+	if afterPartialWL.Spec.Vcpu != 3 || afterPartialWL.Spec.ImageRef != updatedWL.Spec.ImageRef {
+		t.Fatalf("partial NIC rewire clobbered fields: vcpu=%d image=%q", afterPartialWL.Spec.Vcpu, afterPartialWL.Spec.ImageRef)
+	}
+	if len(afterPartialWL.Spec.Nics) == 0 || afterPartialWL.Spec.Nics[0].SubnetId != "subnet-app" || afterPartialWL.Spec.Nics[0].IpAddress != "10.20.1.77" {
+		t.Fatalf("partial NIC rewire did not update NIC: %+v", afterPartialWL.Spec.Nics)
 	}
 }
 
@@ -481,6 +619,16 @@ func TestPhase5TimeMachineSnapshotAndCherryPickRestore(t *testing.T) {
 	if conflictSim.Msg.Impact.SafeDryRunPassed || conflictSim.Msg.Impact.ConflictCode != "IP_CONFLICT" {
 		t.Fatalf("expected IP_CONFLICT, got %+v", conflictSim.Msg.Impact)
 	}
+
+	if _, err := actClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "prod-core",
+		SourceRevisionId:       revBefore,
+		ResourceKind:           "virtual-machine",
+		TargetName:             "vm-cp-keep",
+		ExpectedHeadRevisionId: "",
+	})); err == nil || connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument when ExpectedHeadRevisionId is empty, got %v", err)
+	}
 }
 
 func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
@@ -488,6 +636,10 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 	responseKind := "RESOURCE_KIND_VIRTUAL_MACHINE"
 
 	mockMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer jev-secret-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		var rpcReq struct {
 			Method string `json:"method"`
 			Params struct {
@@ -515,7 +667,7 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 					"comment":       "AI suggested",
 					"auto_commit":   true,
 					"engine_source": "DECISION_ENGINE_SOURCE_GEMINI",
-					"model_id":      "gemini-2.5-flash",
+					"model_id":      "gemini-3.5-flash-lite",
 					"operations": []map[string]any{
 						{
 							"operation_id": "op-gemini-1",
@@ -551,8 +703,8 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 	}))
 	defer mockMCP.Close()
 
-	ts, _, eng := newPhase5Harness(t, func(o *ServerOptions) {
-		o.JevBridge = jevbridge.NewClient(mockMCP.URL)
+	ts, store, eng := newPhase5Harness(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClientWithToken(mockMCP.URL, "jev-secret-token")
 	})
 	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
 
@@ -574,10 +726,13 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 	if !resp.Msg.GhostPreview.GetStagedOnly() || resp.Msg.GhostPreview.GetAutoCommit() || !resp.Msg.GhostPreview.GetRequiresConfirmation() {
 		t.Fatalf("safety lock failed on GhostPreview: %+v", resp.Msg.GhostPreview)
 	}
+	if resp.Msg.GhostPreview.GetGhostDraftId() == "" || resp.Msg.GhostPreview.GetOperationsDigest() == "" || resp.Msg.GhostPreview.GetHeadRevisionId() != headBefore {
+		t.Fatalf("expected server-issued GhostDraftId/OperationsDigest/HeadRevisionId=%q, got %+v", headBefore, resp.Msg.GhostPreview)
+	}
 	if len(resp.Msg.Operations) != 1 || resp.Msg.Operations[0].TenantId != "prod-core" {
 		t.Fatalf("tenant overwrite failed: %+v", resp.Msg.Operations)
 	}
-	if resp.Msg.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_GEMINI || resp.Msg.ModelId != "gemini-2.5-flash" {
+	if resp.Msg.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_GEMINI || resp.Msg.ModelId != "gemini-3.5-flash-lite" {
 		t.Fatalf("unexpected engine metadata: source=%v model=%q", resp.Msg.EngineSource, resp.Msg.ModelId)
 	}
 	if !resp.Msg.GetValidation().GetValid() {
@@ -588,6 +743,61 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 		t.Fatalf("CompileIntent must not commit to Git: head %s -> %s", headBefore, headAfter)
 	}
 
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Reject unconfirmed ghost draft",
+		Operations:             resp.Msg.Operations,
+		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         false,
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition when GhostConfirmed=false, got %v", err)
+	}
+
+	tamperedOp := &arkv1.TransactionOperation{
+		OperationId: resp.Msg.Operations[0].OperationId,
+		Action:      resp.Msg.Operations[0].Action,
+		Kind:        resp.Msg.Operations[0].Kind,
+		TenantId:    resp.Msg.Operations[0].TenantId,
+		TargetName:  "jev-tampered",
+		Spec:        resp.Msg.Operations[0].Spec,
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Reject tampered ghost draft operations",
+		Operations:             []*arkv1.TransactionOperation{tamperedOp},
+		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         true,
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition on tampered Ghost operations, got %v", err)
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Confirm valid Ghost draft",
+		Operations:             resp.Msg.Operations,
+		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         true,
+	})); err != nil {
+		t.Fatalf("expected valid confirmed Ghost draft commit to succeed: %v", err)
+	}
+	if _, ok := store.GetWorkload("prod-core", "jev-api"); !ok {
+		t.Fatal("expected jev-api in store after confirmed Ghost commit")
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Reject Ghost draft replay",
+		Operations:             resp.Msg.Operations,
+		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         true,
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition on Ghost draft replay, got %v", err)
+	}
+
 	responseKind = "RESOURCE_KIND_PLUGIN"
 	if _, err := txClient.CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
 		TenantId: "prod-core",
@@ -596,7 +806,7 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 		t.Fatalf("expected CodeInvalidArgument for PLUGIN kind, got %v", err)
 	}
 
-	offlineTS, _, offlineEng := newPhase5Harness(t, func(o *ServerOptions) {
+	offlineTS, offlineStore, offlineEng := newPhase5Harness(t, func(o *ServerOptions) {
 		o.JevBridge = jevbridge.NewClient("")
 	})
 	offlineClient := arkv1connect.NewTransactionServiceClient(offlineTS.Client(), offlineTS.URL)
@@ -618,6 +828,60 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 	if len(koResp.Msg.Operations) != 1 || koResp.Msg.Operations[0].TargetName != "vm-ko-01" {
 		t.Fatalf("expected target vm-ko-01, got %+v", koResp.Msg.Operations)
 	}
+
+	enSubResp, err := offlineClient.CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "Create VM app-01 in subnet subnet-db",
+	}))
+	if err != nil {
+		t.Fatalf("CompileIntent EN subnet ref: %v", err)
+	}
+	if !enSubResp.Msg.GetValidation().GetValid() || len(enSubResp.Msg.Operations) != 1 || enSubResp.Msg.Operations[0].TargetName != "app-01" {
+		t.Fatalf("unexpected EN subnet ref compile result: %+v", enSubResp.Msg)
+	}
+	if nics, ok := enSubResp.Msg.Operations[0].Spec.AsMap()["nics"].([]any); !ok || len(nics) == 0 {
+		t.Fatalf("expected NICs in app-01 spec, got %+v", enSubResp.Msg.Operations[0].Spec.AsMap())
+	} else if firstNic, ok := nics[0].(map[string]any); !ok || firstNic["subnet_id"] != "subnet-db" {
+		t.Fatalf("expected subnet-db on app-01 NIC, got %+v", firstNic)
+	}
+
+	koSubResp, err := offlineClient.CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "서브넷 subnet-db에 VM app-02 생성",
+	}))
+	if err != nil {
+		t.Fatalf("CompileIntent KO subnet ref: %v", err)
+	}
+	if !koSubResp.Msg.GetValidation().GetValid() || len(koSubResp.Msg.Operations) != 1 || koSubResp.Msg.Operations[0].TargetName != "app-02" {
+		t.Fatalf("unexpected KO subnet ref compile result: %+v", koSubResp.Msg)
+	}
+	if nics, ok := koSubResp.Msg.Operations[0].Spec.AsMap()["nics"].([]any); !ok || len(nics) == 0 {
+		t.Fatalf("expected NICs in app-02 spec, got %+v", koSubResp.Msg.Operations[0].Spec.AsMap())
+	} else if firstNic, ok := nics[0].(map[string]any); !ok || firstNic["subnet_id"] != "subnet-db" {
+		t.Fatalf("expected subnet-db on app-02 NIC, got %+v", firstNic)
+	}
+
+	seededAPI, _ := offlineStore.GetWorkload("prod-core", "api-gateway-01")
+	updateResp, err := offlineClient.CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "resize vm api-gateway-01 to 6 vcpu",
+	}))
+	if err != nil {
+		t.Fatalf("CompileIntent safe UPDATE: %v", err)
+	}
+	if !updateResp.Msg.GetValidation().GetValid() || len(updateResp.Msg.Operations) != 1 || updateResp.Msg.Operations[0].Action != arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+		t.Fatalf("unexpected UPDATE compile result: %+v", updateResp.Msg)
+	}
+	uSpec := updateResp.Msg.Operations[0].Spec.AsMap()
+	if int(uSpec["vcpu"].(float64)) != 6 || uSpec["image_ref"] != seededAPI.Spec.ImageRef || uint64(uSpec["memory_mib"].(float64)) != seededAPI.Spec.MemoryMib {
+		t.Fatalf("UPDATE did not preserve seeded fields: %+v (seeded image=%q mem=%d)", uSpec, seededAPI.Spec.ImageRef, seededAPI.Spec.MemoryMib)
+	}
+	if nics, ok := uSpec["nics"].([]any); !ok || len(nics) == 0 {
+		t.Fatalf("UPDATE wiped seeded NICs: %+v", uSpec)
+	} else if firstNic, ok := nics[0].(map[string]any); !ok || firstNic["subnet_id"] != "subnet-app" || firstNic["ip_address"] != "10.20.1.10" {
+		t.Fatalf("UPDATE did not preserve seeded NIC: %+v", firstNic)
+	}
+
 	offlineHeadAfter, _ := offlineEng.HeadRevision()
 	if offlineHeadAfter != offlineHeadBefore {
 		t.Fatalf("offline CompileIntent must not commit to Git: %s -> %s", offlineHeadBefore, offlineHeadAfter)

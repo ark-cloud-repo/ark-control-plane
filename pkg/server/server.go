@@ -136,6 +136,7 @@ func (s *Server) buildHandler() http.Handler {
 		postCommitHook: s.opts.PostCommitHook,
 		tracer:         tracer,
 		jevBridge:      jev,
+		ghostDrafts:    newGhostDraftStore(),
 	}
 
 	p1, h1 := arkv1connect.NewWorkloadServiceHandler(svc)

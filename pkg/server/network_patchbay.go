@@ -89,12 +89,14 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 	}
 
 	op := &arkv1.TransactionOperation{
-		OperationId: fmt.Sprintf("op-rewire-%s-%s", cloned.Name, nicName),
-		Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
-		Kind:        resKind,
-		TenantId:    tenant,
-		TargetName:  cloned.Name,
-		Spec:        specStruct,
+		OperationId:                fmt.Sprintf("op-rewire-%s-%s", cloned.Name, nicName),
+		Action:                     arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		Kind:                       resKind,
+		TenantId:                   tenant,
+		TargetName:                 cloned.Name,
+		Spec:                       specStruct,
+		ExpectedResourceRevisionId: existing.GetRevision().GetId(),
+		PartialNicRewire:           true,
 	}
 
 	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, []*arkv1.TransactionOperation{op})

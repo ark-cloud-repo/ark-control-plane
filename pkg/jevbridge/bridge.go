@@ -25,6 +25,7 @@ var (
 	ErrEmptyPrompt       = errors.New("intent prompt is required")
 	ErrBlockedResource   = errors.New("resource kind is blocked from AI intent compilation")
 	ErrTooManyOperations = errors.New("intent exceeds max 16 operations")
+	ErrInvalidIntent     = errors.New("invalid intent reference or update target")
 	reDNS1123            = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	reNamed              = regexp.MustCompile(`(?i)\b(?:named|called|name)\s+([a-z0-9][a-z0-9-]{0,62})`)
 	reTarget             = regexp.MustCompile(`(?i)\b(?:vm|virtual\s*machine|pod|vpc|subnet|volume|disk|floating\s*ip|fip)\s+([a-z0-9][a-z0-9-]{0,62})`)
@@ -36,6 +37,10 @@ var (
 	reSizeGiB            = regexp.MustCompile(`(?i)\b(\d+)\s*(?:gb|gib)\b`)
 	reVLAN               = regexp.MustCompile(`(?i)\bvlan\s*(\d{1,4})\b`)
 	reSplitConj          = regexp.MustCompile(`(?i)\s*(?:;|&&|\bthen\b|\band\b|,|\s+그리고\s+|\s+하고\s+)\s*`)
+	reSubnetRefEN        = regexp.MustCompile(`(?i)\b(?:in|on|under|into|to|within|using)\s+(?:the\s+)?subnet\s+([a-z0-9][a-z0-9-]{0,62})\b`)
+	reSubnetRefKO        = regexp.MustCompile(`(?i)서브넷\s+([a-z0-9][a-z0-9-]{0,62})\s*(?:에|에서|으로|로)|([a-z0-9][a-z0-9-]{0,62})\s*서브넷\s*(?:에|에서|으로|로)`)
+	reVPCRefEN           = regexp.MustCompile(`(?i)\b(?:in|on|under|into|to|within)\s+(?:the\s+)?vpc\s+([a-z0-9][a-z0-9-]{0,62})\b`)
+	reVPCRefKO           = regexp.MustCompile(`(?i)vpc\s+([a-z0-9][a-z0-9-]{0,62})\s*(?:에|에서|으로|로)|([a-z0-9][a-z0-9-]{0,62})\s*vpc\s*(?:에|에서|으로|로)`)
 )
 
 const (
@@ -59,13 +64,26 @@ type SubnetContext struct {
 	NextFreeIP string `json:"next_free_ip,omitempty"`
 }
 
+type NICContext struct {
+	NICName    string `json:"nic_name"`
+	SubnetID   string `json:"subnet_id"`
+	IPAddress  string `json:"ip_address,omitempty"`
+	VLANID     uint32 `json:"vlan_id,omitempty"`
+	FloatingIP string `json:"floating_ip,omitempty"`
+}
+
 type WorkloadContext struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	SubnetID  string `json:"subnet_id,omitempty"`
-	IPAddress string `json:"ip_address,omitempty"`
-	Status    string `json:"status,omitempty"`
+	ID        string       `json:"id"`
+	Name      string       `json:"name"`
+	Kind      string       `json:"kind"`
+	VCPU      int          `json:"vcpu,omitempty"`
+	MemoryMiB int          `json:"memory_mib,omitempty"`
+	ImageRef  string       `json:"image_ref,omitempty"`
+	NodeName  string       `json:"node_name,omitempty"`
+	SubnetID  string       `json:"subnet_id,omitempty"`
+	IPAddress string       `json:"ip_address,omitempty"`
+	NICs      []NICContext `json:"nics,omitempty"`
+	Status    string       `json:"status,omitempty"`
 }
 
 type StoragePoolContext struct {
@@ -94,6 +112,7 @@ type CompileResult struct {
 
 type Client struct {
 	endpoint   string
+	authToken  string
 	httpClient *http.Client
 }
 
@@ -164,13 +183,26 @@ type mcpGhostState struct {
 	} `json:"resource_diffs"`
 }
 
+type batchRefs struct {
+	vpcs        []VPCContext
+	subnets     []SubnetContext
+	lastVPC     string
+	lastSubnet  string
+	lastSubCIDR string
+}
+
 func NewClient(endpoint string) *Client {
+	return NewClientWithToken(endpoint, "")
+}
+
+func NewClientWithToken(endpoint, token string) *Client {
 	trimmed := strings.TrimSpace(endpoint)
 	if trimmed != "" && !strings.HasSuffix(trimmed, "/mcp") {
 		trimmed = strings.TrimRight(trimmed, "/") + "/mcp"
 	}
 	return &Client{
 		endpoint:   trimmed,
+		authToken:  strings.TrimSpace(token),
 		httpClient: &http.Client{Timeout: defaultTimeout},
 	}
 }
@@ -214,19 +246,32 @@ func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
 		})
 	}
 	for _, w := range store.ListWorkloads(normTenant, arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED, "") {
-		var subID, ipAddr string
-		if w.Spec != nil && len(w.Spec.Nics) > 0 {
-			subID = w.Spec.Nics[0].SubnetId
-			ipAddr = w.Spec.Nics[0].IpAddress
+		wCtx := WorkloadContext{
+			ID:       w.Id,
+			Name:     w.Name,
+			Kind:     w.Kind.String(),
+			NodeName: w.NodeName,
+			Status:   w.Status.String(),
 		}
-		tctx.Workloads = append(tctx.Workloads, WorkloadContext{
-			ID:        w.Id,
-			Name:      w.Name,
-			Kind:      w.Kind.String(),
-			SubnetID:  subID,
-			IPAddress: ipAddr,
-			Status:    w.Status.String(),
-		})
+		if w.Spec != nil {
+			wCtx.VCPU = int(w.Spec.Vcpu)
+			wCtx.MemoryMiB = int(w.Spec.MemoryMib)
+			wCtx.ImageRef = w.Spec.ImageRef
+			if len(w.Spec.Nics) > 0 {
+				wCtx.SubnetID = w.Spec.Nics[0].SubnetId
+				wCtx.IPAddress = w.Spec.Nics[0].IpAddress
+			}
+			for _, n := range w.Spec.Nics {
+				wCtx.NICs = append(wCtx.NICs, NICContext{
+					NICName:    n.NicName,
+					SubnetID:   n.SubnetId,
+					IPAddress:  n.IpAddress,
+					VLANID:     n.VlanId,
+					FloatingIP: n.FloatingIp,
+				})
+			}
+		}
+		tctx.Workloads = append(tctx.Workloads, wCtx)
 	}
 	for _, p := range store.ListStoragePools() {
 		tctx.StoragePools = append(tctx.StoragePools, StoragePoolContext{
@@ -289,6 +334,9 @@ func (c *Client) callMCP(
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if c.authToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
@@ -428,15 +476,18 @@ func compileDeterministic(
 		if wl.IPAddress != "" {
 			usedIPs[wl.IPAddress] = true
 		}
+		for _, nic := range wl.NICs {
+			if nic.IPAddress != "" {
+				usedIPs[nic.IPAddress] = true
+			}
+		}
 	}
 
-	batchVPC := ""
-	batchSubnet := ""
-	batchSubnetCIDR := ""
+	refs := &batchRefs{}
 	ops := make([]*arkv1.TransactionOperation, 0, len(clauses))
 
 	for idx, clause := range clauses {
-		op, err := compileClause(idx+1, clause, tenant, tctx, &batchVPC, &batchSubnet, &batchSubnetCIDR, usedIPs)
+		op, err := compileClause(idx+1, clause, tenant, tctx, refs, usedIPs)
 		if err != nil {
 			return nil, err
 		}
@@ -457,6 +508,38 @@ func compileDeterministic(
 		"",
 		fallbackReason,
 	), nil
+}
+
+func extractExplicitRefs(clause string) (string, string, string) {
+	stripped := clause
+	var subnetRef string
+	var vpcRef string
+
+	if m := reSubnetRefEN.FindStringSubmatch(stripped); len(m) == 2 {
+		subnetRef = strings.ToLower(strings.TrimSpace(m[1]))
+		stripped = strings.Replace(stripped, m[0], " ", 1)
+	} else if m := reSubnetRefKO.FindStringSubmatch(stripped); len(m) == 3 {
+		if m[1] != "" {
+			subnetRef = strings.ToLower(strings.TrimSpace(m[1]))
+		} else {
+			subnetRef = strings.ToLower(strings.TrimSpace(m[2]))
+		}
+		stripped = strings.Replace(stripped, m[0], " ", 1)
+	}
+
+	if m := reVPCRefEN.FindStringSubmatch(stripped); len(m) == 2 {
+		vpcRef = strings.ToLower(strings.TrimSpace(m[1]))
+		stripped = strings.Replace(stripped, m[0], " ", 1)
+	} else if m := reVPCRefKO.FindStringSubmatch(stripped); len(m) == 3 {
+		if m[1] != "" {
+			vpcRef = strings.ToLower(strings.TrimSpace(m[1]))
+		} else {
+			vpcRef = strings.ToLower(strings.TrimSpace(m[2]))
+		}
+		stripped = strings.Replace(stripped, m[0], " ", 1)
+	}
+
+	return strings.TrimSpace(stripped), vpcRef, subnetRef
 }
 
 func buildCompileResult(
@@ -604,101 +687,104 @@ func compileClause(
 	clause string,
 	tenant string,
 	tctx *TenantContext,
-	batchVPC *string,
-	batchSubnet *string,
-	batchSubnetCIDR *string,
+	refs *batchRefs,
 	usedIPs map[string]bool,
 ) (*arkv1.TransactionOperation, error) {
-	lower := strings.ToLower(clause)
+	stripped, vpcRef, subnetRef := extractExplicitRefs(clause)
+	lower := strings.ToLower(stripped)
 	action := detectAction(lower)
 	kind := detectKind(lower)
-	target := extractTargetName(clause, kind, idx)
+	target := extractTargetName(stripped, kind, idx)
 
 	spec := map[string]any{"id": target}
-	switch kind {
-	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
-		cidr := pickCIDR(clause, "10.60.0.0/16")
-		*batchVPC = target
-		spec["cidr_block"] = cidr
-		spec["router_name"] = "ovn-cluster-router"
-		spec["mtu"] = int64(1400)
-	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
-		cidr := pickCIDR(clause, "10.60.1.0/24")
-		gw := gatewayFromCIDR(cidr)
-		vpcID := pickVPC(tctx, *batchVPC)
-		*batchSubnet = target
-		*batchSubnetCIDR = cidr
-		if gw != "" {
-			usedIPs[gw] = true
+	if action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+		var err error
+		spec, err = buildUpdateSpec(stripped, strings.ToLower(clause), kind, target, subnetRef, tctx, refs, usedIPs)
+		if err != nil {
+			return nil, err
 		}
-		spec["vpc_id"] = vpcID
-		spec["cidr_block"] = cidr
-		spec["gateway_ip"] = gw
-		spec["vlan_id"] = parseVLAN(clause, 100+uint32(idx))
-		spec["nat_outgoing"] = true
-	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
-		vcpu, memMiB, sizeGiB := parseComputeSizing(clause)
-		subID, subCIDR := pickSubnet(tctx, *batchSubnet, *batchSubnetCIDR)
-		ipAddr := pickClauseIP(clause)
-		if ipAddr == "" {
-			if subID == *batchSubnet && subCIDR != "" {
-				ipAddr = allocateFreeIP(subCIDR, usedIPs)
-			} else if tctx != nil {
-				for _, s := range tctx.Subnets {
-					if s.ID == subID && s.NextFreeIP != "" && !usedIPs[s.NextFreeIP] {
-						ipAddr = s.NextFreeIP
-						break
-					}
-				}
-				if ipAddr == "" {
-					ipAddr = allocateFreeIP(subCIDR, usedIPs)
-				}
+	} else if action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		switch kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+			cidr := pickCIDR(stripped, "10.60.0.0/16")
+			refs.vpcs = append(refs.vpcs, VPCContext{ID: target, Name: target, CIDRBlock: cidr})
+			refs.lastVPC = target
+			spec["cidr_block"] = cidr
+			spec["router_name"] = "ovn-cluster-router"
+			spec["mtu"] = int64(1400)
+		case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+			cidr := pickCIDR(stripped, "10.60.1.0/24")
+			gw := gatewayFromCIDR(cidr)
+			vpcID, err := resolveVPC(tctx, refs, vpcRef)
+			if err != nil {
+				return nil, err
 			}
-		}
-		if ipAddr != "" {
-			usedIPs[ipAddr] = true
-		}
-		imageRef := "ubuntu:24.04"
-		if kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
-			imageRef = "nginx:1.27"
-		}
-		if strings.Contains(lower, "debian") {
-			imageRef = "debian:12"
-		} else if strings.Contains(lower, "alpine") {
-			imageRef = "alpine:3.20"
-		}
-		spec["vcpu"] = vcpu
-		spec["memory_mib"] = memMiB
-		spec["image_ref"] = imageRef
-		spec["node_name"] = "ark-node-01"
-		spec["nics"] = []any{
-			map[string]any{
-				"nic_name":   "eth0",
-				"subnet_id":  subID,
-				"ip_address": ipAddr,
-			},
-		}
-		spec["volumes"] = []any{
-			map[string]any{
-				"volume_id":    target + "-root",
-				"storage_pool": defaultPoolName(tctx),
-				"size_gib":     sizeGiB,
-				"mount_path":   "/",
-				"bootable":     true,
-			},
-		}
-	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
-		_, _, sizeGiB := parseComputeSizing(clause)
-		spec["size_gib"] = sizeGiB
-		spec["pool_name"] = defaultPoolName(tctx)
-		spec["access_mode"] = "ReadWriteOnce"
-	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
-		spec["nic_name"] = "eth0"
-		spec["workload_id"] = target
-		if ip := pickClauseIP(clause); ip != "" {
-			spec["floating_ip"] = ip
-		} else {
-			spec["floating_ip"] = "203.0.113.50"
+			refs.subnets = append(refs.subnets, SubnetContext{ID: target, Name: target, VPCID: vpcID, CIDRBlock: cidr})
+			refs.lastSubnet = target
+			refs.lastSubCIDR = cidr
+			if gw != "" {
+				usedIPs[gw] = true
+			}
+			spec["vpc_id"] = vpcID
+			spec["cidr_block"] = cidr
+			spec["gateway_ip"] = gw
+			spec["vlan_id"] = parseVLAN(stripped, 100+uint32(idx))
+			spec["nat_outgoing"] = !strings.Contains(strings.ToLower(clause), "private")
+		case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+			vcpu, memMiB, sizeGiB := parseComputeSizing(stripped)
+			subID, subCIDR, err := resolveSubnet(tctx, refs, subnetRef)
+			if err != nil {
+				return nil, err
+			}
+			ipAddr := pickClauseIP(stripped)
+			if ipAddr == "" {
+				ipAddr = allocateFreeIP(subCIDR, usedIPs)
+			}
+			if ipAddr != "" {
+				usedIPs[ipAddr] = true
+			}
+			imageRef := "ubuntu:24.04"
+			if kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
+				imageRef = "nginx:1.27"
+			}
+			if strings.Contains(lower, "debian") {
+				imageRef = "debian:12"
+			} else if strings.Contains(lower, "alpine") {
+				imageRef = "alpine:3.20"
+			}
+			spec["vcpu"] = vcpu
+			spec["memory_mib"] = memMiB
+			spec["image_ref"] = imageRef
+			spec["node_name"] = "ark-node-01"
+			spec["nics"] = []any{
+				map[string]any{
+					"nic_name":   "eth0",
+					"subnet_id":  subID,
+					"ip_address": ipAddr,
+				},
+			}
+			spec["volumes"] = []any{
+				map[string]any{
+					"volume_id":    target + "-root",
+					"storage_pool": defaultPoolName(tctx),
+					"size_gib":     sizeGiB,
+					"mount_path":   "/",
+					"bootable":     true,
+				},
+			}
+		case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
+			_, _, sizeGiB := parseComputeSizing(stripped)
+			spec["size_gib"] = sizeGiB
+			spec["pool_name"] = defaultPoolName(tctx)
+			spec["access_mode"] = "ReadWriteOnce"
+		case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+			spec["nic_name"] = "eth0"
+			spec["workload_id"] = target
+			if ip := pickClauseIP(stripped); ip != "" {
+				spec["floating_ip"] = ip
+			} else {
+				spec["floating_ip"] = "203.0.113.50"
+			}
 		}
 	}
 
@@ -714,6 +800,120 @@ func compileClause(
 		TargetName:  target,
 		Spec:        specStruct,
 	}, nil
+}
+
+func buildUpdateSpec(
+	clause string,
+	fullLower string,
+	kind arkv1.ResourceKind,
+	target string,
+	subnetRef string,
+	tctx *TenantContext,
+	refs *batchRefs,
+	usedIPs map[string]bool,
+) (map[string]any, error) {
+	spec := map[string]any{"id": target}
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+		wl := findWorkloadContext(tctx, target)
+		if wl == nil || wl.VCPU <= 0 || wl.MemoryMiB <= 0 || strings.TrimSpace(wl.ImageRef) == "" {
+			return nil, fmt.Errorf("%w: workload %q not found in tenant context for safe update", ErrInvalidIntent, target)
+		}
+		vcpu := int64(wl.VCPU)
+		memMiB := int64(wl.MemoryMiB)
+		if m := reVCPU.FindStringSubmatch(clause); len(m) == 2 {
+			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 128 {
+				vcpu = parsed
+			}
+		}
+		if m := reMemGiB.FindStringSubmatch(clause); len(m) == 2 {
+			if parsed, err := strconv.ParseInt(m[1], 10, 64); err == nil && parsed > 0 && parsed <= 512 {
+				memMiB = parsed * 1024
+			}
+		}
+		nodeName := wl.NodeName
+		if nodeName == "" {
+			nodeName = "ark-node-01"
+		}
+		spec["vcpu"] = vcpu
+		spec["memory_mib"] = memMiB
+		spec["image_ref"] = wl.ImageRef
+		spec["node_name"] = nodeName
+
+		if subnetRef != "" {
+			subID, subCIDR, err := resolveSubnet(tctx, refs, subnetRef)
+			if err != nil {
+				return nil, err
+			}
+			ipAddr := pickClauseIP(clause)
+			if ipAddr == "" {
+				ipAddr = allocateFreeIP(subCIDR, usedIPs)
+			}
+			if ipAddr != "" {
+				usedIPs[ipAddr] = true
+			}
+			spec["nics"] = []any{map[string]any{"nic_name": "eth0", "subnet_id": subID, "ip_address": ipAddr}}
+		} else if len(wl.NICs) > 0 {
+			nics := make([]any, 0, len(wl.NICs))
+			for _, n := range wl.NICs {
+				entry := map[string]any{"nic_name": n.NICName, "subnet_id": n.SubnetID}
+				if n.IPAddress != "" {
+					entry["ip_address"] = n.IPAddress
+				}
+				if n.VLANID > 0 {
+					entry["vlan_id"] = int64(n.VLANID)
+				}
+				if n.FloatingIP != "" {
+					entry["floating_ip"] = n.FloatingIP
+				}
+				nics = append(nics, entry)
+			}
+			spec["nics"] = nics
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		sub := findSubnetContext(tctx, target)
+		if sub == nil {
+			return nil, fmt.Errorf("%w: subnet %q not found in tenant context for update", ErrInvalidIntent, target)
+		}
+		spec["vpc_id"] = sub.VPCID
+		spec["cidr_block"] = pickCIDR(clause, sub.CIDRBlock)
+		if sub.GatewayIP != "" {
+			spec["gateway_ip"] = sub.GatewayIP
+		}
+		spec["vlan_id"] = parseVLAN(clause, sub.VLANID)
+		spec["nat_outgoing"] = !strings.Contains(fullLower, "private")
+	case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
+		_, _, sizeGiB := parseComputeSizing(clause)
+		spec["size_gib"] = sizeGiB
+		spec["pool_name"] = defaultPoolName(tctx)
+	}
+	return spec, nil
+}
+
+func findWorkloadContext(tctx *TenantContext, target string) *WorkloadContext {
+	if tctx == nil {
+		return nil
+	}
+	for i := range tctx.Workloads {
+		w := &tctx.Workloads[i]
+		if strings.EqualFold(w.ID, target) || strings.EqualFold(w.Name, target) {
+			return w
+		}
+	}
+	return nil
+}
+
+func findSubnetContext(tctx *TenantContext, target string) *SubnetContext {
+	if tctx == nil {
+		return nil
+	}
+	for i := range tctx.Subnets {
+		s := &tctx.Subnets[i]
+		if strings.EqualFold(s.ID, target) || strings.EqualFold(s.Name, target) {
+			return s
+		}
+	}
+	return nil
 }
 
 func parseAction(raw string) (arkv1.OperationAction, error) {
@@ -760,12 +960,12 @@ func detectAction(lower string) arkv1.OperationAction {
 
 func detectKind(lower string) arkv1.ResourceKind {
 	switch {
+	case containsAny(lower, "floating ip", "floating-ip", "fip", "유동 ip"):
+		return arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP
 	case containsAny(lower, "subnet", "서브넷"):
 		return arkv1.ResourceKind_RESOURCE_KIND_SUBNET
 	case containsAny(lower, "vpc", "virtual network", "가상망"):
 		return arkv1.ResourceKind_RESOURCE_KIND_VPC
-	case containsAny(lower, "floating ip", "floating-ip", "fip", "유동 ip"):
-		return arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP
 	case containsAny(lower, "volume", "disk", "pvc", "볼륨", "디스크"):
 		return arkv1.ResourceKind_RESOURCE_KIND_VOLUME
 	case containsAny(lower, "pod", "container", "파드", "컨테이너"):
@@ -842,24 +1042,58 @@ func parseComputeSizing(clause string) (int64, int64, int64) {
 	return vcpu, memMiB, sizeGiB
 }
 
-func pickVPC(tctx *TenantContext, batchVPC string) string {
-	if batchVPC != "" {
-		return batchVPC
+func resolveVPC(tctx *TenantContext, refs *batchRefs, vpcRef string) (string, error) {
+	if vpcRef != "" {
+		if refs != nil {
+			for _, v := range refs.vpcs {
+				if strings.EqualFold(v.ID, vpcRef) || strings.EqualFold(v.Name, vpcRef) {
+					return v.ID, nil
+				}
+			}
+		}
+		if tctx != nil {
+			for _, v := range tctx.VPCs {
+				if strings.EqualFold(v.ID, vpcRef) || strings.EqualFold(v.Name, vpcRef) {
+					return v.ID, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("%w: referenced vpc %q not found", ErrInvalidIntent, vpcRef)
+	}
+	if refs != nil && refs.lastVPC != "" {
+		return refs.lastVPC, nil
 	}
 	if tctx != nil && len(tctx.VPCs) > 0 {
-		return tctx.VPCs[0].ID
+		return tctx.VPCs[0].ID, nil
 	}
-	return "vpc-main"
+	return "vpc-main", nil
 }
 
-func pickSubnet(tctx *TenantContext, batchSubnet, batchCIDR string) (string, string) {
-	if batchSubnet != "" {
-		return batchSubnet, batchCIDR
+func resolveSubnet(tctx *TenantContext, refs *batchRefs, subnetRef string) (string, string, error) {
+	if subnetRef != "" {
+		if refs != nil {
+			for _, s := range refs.subnets {
+				if strings.EqualFold(s.ID, subnetRef) || strings.EqualFold(s.Name, subnetRef) {
+					return s.ID, s.CIDRBlock, nil
+				}
+			}
+		}
+		if tctx != nil {
+			for _, s := range tctx.Subnets {
+				if strings.EqualFold(s.ID, subnetRef) || strings.EqualFold(s.Name, subnetRef) {
+					return s.ID, s.CIDRBlock, nil
+				}
+			}
+		}
+		return "", "", fmt.Errorf("%w: referenced subnet %q not found", ErrInvalidIntent, subnetRef)
+	}
+	if refs != nil && refs.lastSubnet != "" {
+		return refs.lastSubnet, refs.lastSubCIDR, nil
 	}
 	if tctx != nil && len(tctx.Subnets) > 0 {
-		return tctx.Subnets[0].ID, tctx.Subnets[0].CIDRBlock
+		return tctx.Subnets[0].ID, tctx.Subnets[0].CIDRBlock, nil
 	}
-	return "subnet-app", "10.20.1.0/24"
+	return "subnet-app", "10.20.1.0/24", nil
 }
 
 func defaultPoolName(tctx *TenantContext) string {

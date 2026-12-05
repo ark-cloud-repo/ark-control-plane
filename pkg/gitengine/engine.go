@@ -176,6 +176,30 @@ func (e *Engine) CommitBundle(
 	actions []*arkv1.ActionItem,
 	ops []BundleOp,
 ) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	return e.CommitBundleWithExpectedHead(
+		ctx,
+		actor,
+		sourceIP,
+		tenantID,
+		"",
+		title,
+		status,
+		failureReason,
+		timing,
+		actions,
+		ops,
+	)
+}
+
+func (e *Engine) CommitBundleWithExpectedHead(
+	ctx context.Context,
+	actor, sourceIP, tenantID, expectedHeadRevID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	actions []*arkv1.ActionItem,
+	ops []BundleOp,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
 	if err := e.lease.Acquire(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -187,6 +211,14 @@ func (e *Engine) CommitBundle(
 	files := map[string][]byte{}
 	var parents []plumbing.Hash
 	head, err := e.repo.Head()
+	if strings.TrimSpace(expectedHeadRevID) != "" {
+		if errors.Is(err, plumbing.ErrReferenceNotFound) || (err == nil && head.Hash().String() != expectedHeadRevID) {
+			return nil, nil, ErrStaleHeadRevision
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if err == nil {
 		headCommit, cErr := e.repo.CommitObject(head.Hash())
 		if cErr != nil {

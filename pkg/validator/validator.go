@@ -214,6 +214,11 @@ func (v *Validator) preflightWorkload(
 	} else if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && !exists && !ov.workloads[nameKey] {
 		return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("workload %s not found", op.TargetName))
 	}
+	if expRev := strings.TrimSpace(op.ExpectedResourceRevisionId); expRev != "" && existing != nil {
+		if curRev := existing.GetRevision().GetId(); curRev != expRev {
+			return failResult(op.OperationId, "preflight", "expected_resource_revision_id", "RESOURCE_STALE", fmt.Sprintf("workload %s modified concurrently (expected rev %s, current %s)", op.TargetName, expRev, curRev))
+		}
+	}
 
 	reqVCPU := uint32(intVal(spec["vcpu"]))
 	reqMem := uint64(intVal(spec["memory_mib"]))
@@ -257,7 +262,7 @@ func (v *Validator) preflightWorkload(
 				if err := v.validateIPInSubnetWithOverlay(tenant, subnetID, ipStr, ov); err != nil {
 					return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_OUT_OF_CIDR", err.Error())
 				}
-				if lockedBy, taken := v.store.HasIP(ipStr); taken && !ov.releasedIPs[ipStr] && lockedBy != ownerID && lockedBy != op.TargetName {
+				if lockedBy, taken := v.store.HasIP(ipStr); taken && lockedBy != ownerID && lockedBy != op.TargetName {
 					return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_CONFLICT", fmt.Sprintf("IP %s is already allocated to %s", ipStr, lockedBy))
 				}
 				if stagedBy, taken := ov.stagedIPs[ipStr]; taken && stagedBy != ownerID {
@@ -266,7 +271,7 @@ func (v *Validator) preflightWorkload(
 				ov.stagedIPs[ipStr] = ownerID
 			}
 			if fip := strVal(nicMap["floating_ip"]); fip != "" {
-				if lockedBy, taken := v.store.HasIP(fip); taken && !ov.releasedIPs[fip] && lockedBy != ownerID && lockedBy != op.TargetName {
+				if lockedBy, taken := v.store.HasIP(fip); taken && lockedBy != ownerID && lockedBy != op.TargetName {
 					return failResult(op.OperationId, "preflight", "spec.nics.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s is already allocated to %s", fip, lockedBy))
 				}
 				if stagedBy, taken := ov.stagedIPs[fip]; taken && stagedBy != ownerID {
@@ -418,7 +423,7 @@ func (v *Validator) preflightFloatingIP(
 		return passResult(op.OperationId)
 	}
 	workloadID := strVal(spec["workload_id"])
-	if lockedBy, taken := v.store.HasIP(fip); taken && !ov.releasedIPs[fip] && lockedBy != workloadID {
+	if lockedBy, taken := v.store.HasIP(fip); taken && lockedBy != workloadID {
 		return failResult(op.OperationId, "preflight", "spec.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s already allocated to %s", fip, lockedBy))
 	}
 	if stagedBy, taken := ov.stagedIPs[fip]; taken && stagedBy != workloadID {

@@ -31,7 +31,8 @@ func (s *services) CompileIntent(
 	if err != nil {
 		if errors.Is(err, jevbridge.ErrEmptyPrompt) ||
 			errors.Is(err, jevbridge.ErrBlockedResource) ||
-			errors.Is(err, jevbridge.ErrTooManyOperations) {
+			errors.Is(err, jevbridge.ErrTooManyOperations) ||
+			errors.Is(err, jevbridge.ErrInvalidIntent) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 		return nil, connect.NewError(connect.CodeInternal, err)
@@ -61,6 +62,13 @@ func (s *services) CompileIntent(
 	preview.StagedOnly = true
 	preview.AutoCommit = false
 	preview.RequiresConfirmation = true
+	preview.HeadRevisionId = headRev
+	if s.ghostDrafts != nil {
+		if draftID, digest, regErr := s.ghostDrafts.Register(tenant, headRev, compiled.Operations, valid); regErr == nil {
+			preview.GhostDraftId = draftID
+			preview.OperationsDigest = digest
+		}
+	}
 
 	return connect.NewResponse(&arkv1.CompileIntentResponse{
 		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_STAGED,

@@ -19,11 +19,16 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type services struct {
+	arkv1connect.UnimplementedNetworkServiceHandler
+	arkv1connect.UnimplementedActivityServiceHandler
+	arkv1connect.UnimplementedTransactionServiceHandler
 	store          *cache.Store
 	engine         *gitengine.Engine
 	validator      *validator.Validator
@@ -33,6 +38,7 @@ type services struct {
 	postCommitHook PostCommitHook
 	tracer         nettrace.PacketTracer
 	jevBridge      *jevbridge.Client
+	ghostDrafts    *ghostDraftStore
 }
 
 func (s *services) notifyPostCommit(ctx context.Context, revID, tenantID string, paths []string) {
@@ -1016,6 +1022,14 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 }
 
 func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[arkv1.CommitTransactionRequest]) (*connect.Response[arkv1.CommitTransactionResponse], error) {
+	if draftID := strings.TrimSpace(req.Msg.GhostDraftId); draftID != "" {
+		if s.ghostDrafts == nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("ghost draft registry unavailable"))
+		}
+		if err := s.ghostDrafts.VerifyAndConsume(draftID, req.Msg.GhostConfirmed, strings.TrimSpace(req.Msg.ExpectedHeadRevisionId), req.Msg.Operations); err != nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+	}
 	resp, err := s.applyTransactionWithHead(ctx, req.Msg.Mode, req.Msg.Comment, req.Msg.Operations, req.Msg.ExpectedHeadRevisionId)
 	if err != nil {
 		return nil, err
@@ -1052,7 +1066,11 @@ func (s *services) applyTransactionWithHead(
 		}
 	}
 
-	orderedOps := validator.TopologicalSortOps(ops)
+	preparedOps, err := s.resolvePartialAndPreconditions(ops)
+	if err != nil {
+		return nil, err
+	}
+	orderedOps := validator.TopologicalSortOps(preparedOps)
 	valid, timing, results, _ := s.validator.ValidateOperationsOrdered(ctx, orderedOps)
 	if !valid {
 		for _, r := range results {
@@ -1060,6 +1078,8 @@ func (s *services) applyTransactionWithHead(
 				code := connect.CodeInvalidArgument
 				if r.ErrorCode == "IP_CONFLICT" || r.ErrorCode == "DUPLICATE_NAME" || r.ErrorCode == "VLAN_COLLISION" {
 					code = connect.CodeAlreadyExists
+				} else if r.ErrorCode == "RESOURCE_STALE" {
+					code = connect.CodeAborted
 				}
 				return nil, connect.NewError(code, fmt.Errorf("%s: %s", r.ErrorCode, r.ErrorMessage))
 			}
@@ -1122,11 +1142,12 @@ func (s *services) applyTransactionWithHead(
 	}
 	id := auth.FromContext(ctx)
 	reconcileStart := time.Now()
-	ev, rev, err := s.engine.CommitBundle(
+	ev, rev, err := s.engine.CommitBundleWithExpectedHead(
 		ctx,
 		id.Actor,
 		sourceIPFromContext(ctx),
 		primaryTenant,
+		expectedHeadRev,
 		title,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
 		"",
@@ -1135,6 +1156,9 @@ func (s *services) applyTransactionWithHead(
 		bundleOps,
 	)
 	if err != nil {
+		if errors.Is(err, gitengine.ErrStaleHeadRevision) {
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	timing.ReconcileMs = uint32(time.Since(reconcileStart).Milliseconds())
@@ -1551,6 +1575,77 @@ func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1
 		Summary:    summary,
 		StateLabel: "Applied",
 	}
+}
+
+func (s *services) resolvePartialAndPreconditions(ops []*arkv1.TransactionOperation) ([]*arkv1.TransactionOperation, error) {
+	resolved := make([]*arkv1.TransactionOperation, len(ops))
+	for i, op := range ops {
+		if op == nil {
+			continue
+		}
+		cloned := proto.Clone(op).(*arkv1.TransactionOperation)
+		tenant := adapters.NormalizeTenant(cloned.TenantId)
+		if (cloned.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || cloned.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD) &&
+			cloned.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+			existing, ok := s.store.GetWorkload(tenant, cloned.TargetName)
+			if expRev := strings.TrimSpace(cloned.ExpectedResourceRevisionId); expRev != "" && ok {
+				if curRev := existing.GetRevision().GetId(); curRev != expRev {
+					return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("RESOURCE_STALE: workload %s modified concurrently (expected %s, current %s)", cloned.TargetName, expRev, curRev))
+				}
+			}
+			if cloned.PartialNicRewire && ok {
+				patch := map[string]any{}
+				if cloned.Spec != nil {
+					patch = cloned.Spec.AsMap()
+				}
+				merged := mergePartialNICSpec(existing, patch)
+				if st, err := structpb.NewStruct(merged); err == nil {
+					cloned.Spec = st
+				}
+			}
+		}
+		resolved[i] = cloned
+	}
+	return resolved, nil
+}
+
+func mergePartialNICSpec(existing *arkv1.Workload, patch map[string]any) map[string]any {
+	base := workloadSpecToMap(existing.Name, existing.NodeName, existing.Spec)
+	if vpcID := strFromMap(patch, "vpc_id"); vpcID != "" {
+		base["vpc_id"] = vpcID
+	}
+	if subID := strFromMap(patch, "subnet_id"); subID != "" {
+		base["subnet_id"] = subID
+	}
+	patchNICs, ok := patch["nics"].([]any)
+	if !ok || len(patchNICs) == 0 {
+		return base
+	}
+	existingNICs, _ := base["nics"].([]any)
+	for _, rawPatchNIC := range patchNICs {
+		pm, ok := rawPatchNIC.(map[string]any)
+		if !ok {
+			continue
+		}
+		nicName := strFromMap(pm, "nic_name")
+		if nicName == "" {
+			nicName = "eth0"
+		}
+		pm["nic_name"] = nicName
+		replaced := false
+		for idx, rawExisting := range existingNICs {
+			if em, ok := rawExisting.(map[string]any); ok && strFromMap(em, "nic_name") == nicName {
+				existingNICs[idx] = pm
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			existingNICs = append(existingNICs, pm)
+		}
+	}
+	base["nics"] = existingNICs
+	return base
 }
 
 func strFromMap(m map[string]any, key string) string {
