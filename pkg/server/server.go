@@ -54,6 +54,7 @@ type ServerOptions struct {
 	BatchWatchdog               *watchdog.BatchWatchdog
 	DisableBatchWatchdog        bool
 	StagedObserver              StagedTraceObserver
+	CherryPickObserver          CherryPickTraceObserver
 	SimulateCrashBeforeWatchdog bool
 }
 
@@ -169,6 +170,7 @@ func (s *Server) buildHandler() http.Handler {
 		ghostDrafts:                 s.ghostDrafts,
 		batchWatchdog:               s.batchWatchdog,
 		stagedObserver:              s.opts.StagedObserver,
+		cpObserver:                  s.opts.CherryPickObserver,
 		simulateCrashBeforeWatchdog: s.simulateCrashBeforeWatchdog,
 	}
 
@@ -190,8 +192,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p8, h8)
 	p9, h9 := arkv1connect.NewPatchBayServiceHandler(svc)
 	mux.Handle(p9, h9)
-	p10, h10 := arkv1connect.NewIntentServiceHandler(svc)
+	p10, h10 := arkv1connect.NewTimeMachineServiceHandler(svc)
 	mux.Handle(p10, h10)
+	p11, h11 := arkv1connect.NewIntentServiceHandler(svc)
+	mux.Handle(p11, h11)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))
