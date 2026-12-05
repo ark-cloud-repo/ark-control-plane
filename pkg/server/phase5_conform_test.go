@@ -8,13 +8,16 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"sync"
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
@@ -22,6 +25,7 @@ import (
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func runServerEverystateConform(t *testing.T, cfgPath, tlaPath, tracePath string) {
@@ -93,6 +97,83 @@ func extractOpIPForTrace(op *arkv1.TransactionOperation) string {
 	return "None"
 }
 
+func opSpecForTrace(op *arkv1.TransactionOperation) int {
+	if op == nil || op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		return 0
+	}
+	if op.Spec != nil {
+		spec := op.Spec.AsMap()
+		if v, ok := spec["vcpu"].(float64); ok && v >= 4 {
+			return 2
+		}
+		if v, ok := spec["vcpu"].(int); ok && v >= 4 {
+			return 2
+		}
+		if v, ok := spec["vcpu"].(int64); ok && v >= 4 {
+			return 2
+		}
+	}
+	return 1
+}
+
+func makeVMUnstructured(tenant, name, statusStr string, vcpu int64, liveIPs []string) *unstructured.Unstructured {
+	ifaces := make([]any, 0, len(liveIPs))
+	specNics := make([]any, 0, len(liveIPs))
+	for _, ip := range liveIPs {
+		ifaces = append(ifaces, map[string]any{"ipAddress": ip})
+		specNics = append(specNics, map[string]any{
+			"nic_name":   "eth0",
+			"subnet_id":  "subnet-app",
+			"ip_address": ip,
+		})
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachine",
+		"metadata": map[string]any{
+			"name":        name,
+			"namespace":   adapters.NormalizeTenant(tenant),
+			"annotations": map[string]any{"ark.cloud/tenant": adapters.NormalizeTenant(tenant)},
+		},
+		"spec": map[string]any{
+			"vcpu":       vcpu,
+			"memory_mib": int64(2048),
+			"image_ref":  "ubuntu:24.04",
+			"nics":       specNics,
+		},
+		"status": map[string]any{
+			"printableStatus": statusStr,
+			"interfaces":      ifaces,
+		},
+	}}
+}
+
+func makeFluxKustomizationUnstructured(appliedRev, attemptedRev string, ready, stalled bool, reason string) *unstructured.Unstructured {
+	readyStatus := "False"
+	if ready {
+		readyStatus = "True"
+	}
+	conds := []any{
+		map[string]any{"type": "Ready", "status": readyStatus, "reason": reason},
+	}
+	if stalled {
+		conds = append(conds, map[string]any{"type": "Stalled", "status": "True", "reason": reason})
+	}
+	statusObj := map[string]any{"conditions": conds}
+	if appliedRev != "" {
+		statusObj["lastAppliedRevision"] = appliedRev
+	}
+	if attemptedRev != "" {
+		statusObj["lastAttemptedRevision"] = attemptedRev
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+		"kind":       "Kustomization",
+		"metadata":   map[string]any{"name": "ark-tenants", "namespace": "flux-system"},
+		"status":     statusObj,
+	}}
+}
+
 type stagedRPCTraceBridge struct {
 	t             *testing.T
 	rec           *trace.Recorder
@@ -103,6 +184,7 @@ type stagedRPCTraceBridge struct {
 	lockRemaining map[string]map[string]bool
 	activeGhostTx string
 	lastBatchID   string
+	lastRevID     string
 	nextRev       int
 	revMap        map[string]int
 	commitCount   int
@@ -110,6 +192,7 @@ type stagedRPCTraceBridge struct {
 	txOrigin      map[string]string
 	txMode        map[string]string
 	txActor       map[string]string
+	txTenant      map[string]string
 	txSourceG     map[string]string
 	ghostDraft    map[string]string
 	ghostConf     map[string]bool
@@ -121,6 +204,8 @@ type stagedRPCTraceBridge struct {
 	liveIP        map[string]string
 	desiredIP     map[string]string
 	commSpec      map[string]int
+	resLastRev    map[string]int
+	txReqSpec     map[string]map[string]int
 }
 
 func newStagedRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, seedHead string) *stagedRPCTraceBridge {
@@ -136,6 +221,7 @@ func newStagedRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Sto
 		txOrigin:      map[string]string{"tx1": "None", "tx2": "None"},
 		txMode:        map[string]string{"tx1": "NONE", "tx2": "NONE"},
 		txActor:       map[string]string{"tx1": "None", "tx2": "None"},
+		txTenant:      map[string]string{"tx1": "None", "tx2": "None"},
 		txSourceG:     map[string]string{"tx1": "None", "tx2": "None"},
 		ghostDraft:    map[string]string{"tx1": "None", "tx2": "None"},
 		ghostConf:     map[string]bool{"tx1": false, "tx2": false},
@@ -147,17 +233,23 @@ func newStagedRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Sto
 		liveIP:        map[string]string{"r1": "None", "r2": "None"},
 		desiredIP:     map[string]string{"r1": "None", "r2": "None"},
 		commSpec:      map[string]int{"r1": 0, "r2": 0},
+		resLastRev:    map[string]int{"r1": 0, "r2": 0},
+		txReqSpec: map[string]map[string]int{
+			"tx1": {"r1": 0, "r2": 0},
+			"tx2": {"r1": 0, "r2": 0},
+		},
 	}
 	b.record("", nil, map[string]any{
-		"txPhase":      cloneStrMap(b.txPhase),
-		"ghostStatus":  "None",
-		"gitLease":     "Free",
-		"ipLock":       b.liveIPLocks(),
-		"clusterState": cloneStrMap(b.clusterState),
-		"liveIP":       cloneStrMap(b.liveIP),
-		"desiredIP":    cloneStrMap(b.desiredIP),
-		"treeRev":      0,
-		"commitCount":  0,
+		"txPhase":         cloneStrMap(b.txPhase),
+		"ghostStatus":     "None",
+		"gitLease":        "Free",
+		"ipLock":          b.liveIPLocks(),
+		"clusterState":    cloneStrMap(b.clusterState),
+		"liveIP":          cloneStrMap(b.liveIP),
+		"desiredIP":       cloneStrMap(b.desiredIP),
+		"resourceLastRev": cloneIntMap(b.resLastRev),
+		"treeRev":         0,
+		"commitCount":     0,
 	})
 	return b
 }
@@ -222,10 +314,11 @@ func (b *stagedRPCTraceBridge) txForBatchLocked(batchID string) string {
 	return "tx2"
 }
 
-func (b *stagedRPCTraceBridge) opsSummary(ops []*arkv1.TransactionOperation) ([]string, map[string]string, map[string]string) {
+func (b *stagedRPCTraceBridge) opsSummary(ops []*arkv1.TransactionOperation) ([]string, map[string]string, map[string]string, map[string]int) {
 	targets := make([]string, 0, len(ops))
 	opMap := map[string]string{"r1": "None", "r2": "None"}
 	ipMap := map[string]string{"r1": "None", "r2": "None"}
+	specMap := map[string]int{"r1": 0, "r2": 0}
 	seen := make(map[string]bool)
 	for _, op := range ops {
 		if op == nil {
@@ -238,8 +331,17 @@ func (b *stagedRPCTraceBridge) opsSummary(ops []*arkv1.TransactionOperation) ([]
 		}
 		opMap[r] = tlaOpKind(op.Action)
 		ipMap[r] = extractOpIPForTrace(op)
+		specMap[r] = opSpecForTrace(op)
 	}
-	return targets, opMap, ipMap
+	sort.Strings(targets)
+	return targets, opMap, ipMap, specMap
+}
+
+func (b *stagedRPCTraceBridge) txReqSpecSnapshot() map[string]map[string]int {
+	return map[string]map[string]int{
+		"tx1": cloneIntMap(b.txReqSpec["tx1"]),
+		"tx2": cloneIntMap(b.txReqSpec["tx2"]),
+	}
 }
 
 func (b *stagedRPCTraceBridge) OnCompileGhostIntent(_ string, _ string, _ string, _ string, ops []*arkv1.TransactionOperation) {
@@ -247,24 +349,29 @@ func (b *stagedRPCTraceBridge) OnCompileGhostIntent(_ string, _ string, _ string
 	defer b.mu.Unlock()
 	tx := "tx2"
 	b.activeGhostTx = tx
-	targets, opMap, ipMap := b.opsSummary(ops)
+	targets, opMap, ipMap, specMap := b.opsSummary(ops)
 	b.txOrigin[tx] = "JevGhost"
 	b.txMode[tx] = "STAGED"
 	b.txActor[tx] = "alice"
+	b.txTenant[tx] = "prod-core"
 	b.txPhase[tx] = "Drafting"
 	b.txSourceG[tx] = "gd1"
 	b.ghostDraft[tx] = "gd1"
 	b.txExpHead[tx] = -1
-	b.record("CompileJevGhostIntent", []any{tx, targets, opMap, ipMap}, map[string]any{
+	b.txReqSpec[tx] = cloneIntMap(specMap)
+	b.record("CompileJevGhostIntent", []any{tx, targets, opMap, ipMap, specMap}, map[string]any{
 		"txOrigin":          cloneStrMap(b.txOrigin),
 		"txMode":            cloneStrMap(b.txMode),
 		"txActor":           cloneStrMap(b.txActor),
+		"txTenant":          cloneStrMap(b.txTenant),
 		"txPhase":           cloneStrMap(b.txPhase),
 		"txSourceGhostID":   cloneStrMap(b.txSourceG),
 		"ghostDraftID":      cloneStrMap(b.ghostDraft),
 		"ghostStatus":       "Issued",
 		"ghostOwnerActor":   "alice",
 		"ghostDryRunPassed": false,
+		"ghostBoundReqSpec": cloneIntMap(specMap),
+		"txReqSpec":         b.txReqSpecSnapshot(),
 		"txExpectedHead":    cloneIntMap(b.txExpHead),
 	})
 }
@@ -288,12 +395,14 @@ func (b *stagedRPCTraceBridge) OnValidateGhostBlueprint(_ string, headRev string
 func (b *stagedRPCTraceBridge) recordClientEditCart(tx string, ops []*arkv1.TransactionOperation) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	targets, opMap, ipMap := b.opsSummary(ops)
+	targets, opMap, ipMap, specMap := b.opsSummary(ops)
 	b.ghostConf[tx] = false
 	b.txExpHead[tx] = -1
 	b.txEdited[tx] = true
-	b.record("EditDraftCart", []any{tx, targets, opMap, ipMap}, map[string]any{
+	b.txReqSpec[tx] = cloneIntMap(specMap)
+	b.record("EditDraftCart", []any{tx, targets, opMap, ipMap, specMap}, map[string]any{
 		"txSourceGhostID":   cloneStrMap(b.txSourceG),
+		"txReqSpec":         b.txReqSpecSnapshot(),
 		"ghostDryRunPassed": false,
 		"ghostConfirmed":    cloneBoolMap(b.ghostConf),
 		"ghostExpectedHead": -1,
@@ -305,10 +414,11 @@ func (b *stagedRPCTraceBridge) recordClientEditCart(tx string, ops []*arkv1.Tran
 func (b *stagedRPCTraceBridge) recordClientStageUserCart(tx string, ops []*arkv1.TransactionOperation) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	targets, opMap, ipMap := b.opsSummary(ops)
+	targets, opMap, ipMap, specMap := b.opsSummary(ops)
 	b.txOrigin[tx] = "UserStaged"
 	b.txMode[tx] = "STAGED"
 	b.txActor[tx] = "alice"
+	b.txTenant[tx] = "prod-core"
 	b.txPhase[tx] = "Drafting"
 	b.txSourceG[tx] = "None"
 	b.ghostDraft[tx] = "None"
@@ -317,16 +427,18 @@ func (b *stagedRPCTraceBridge) recordClientStageUserCart(tx string, ops []*arkv1
 	b.txCommitRev[tx] = 0
 	b.txRollback[tx] = 0
 	b.txEdited[tx] = false
-	b.record("StageUserCart", []any{tx, targets, opMap, ipMap}, map[string]any{
+	b.txReqSpec[tx] = cloneIntMap(specMap)
+	b.record("StageUserCart", []any{tx, targets, opMap, ipMap, specMap}, map[string]any{
 		"txOrigin":        cloneStrMap(b.txOrigin),
 		"txMode":          cloneStrMap(b.txMode),
 		"txActor":         cloneStrMap(b.txActor),
 		"txPhase":         cloneStrMap(b.txPhase),
-		"txTenant":        map[string]string{"tx1": "prod-core", "tx2": "prod-core"},
+		"txTenant":        cloneStrMap(b.txTenant),
 		"txSourceGhostID": cloneStrMap(b.txSourceG),
 		"ghostDraftID":    cloneStrMap(b.ghostDraft),
 		"ghostConfirmed":  cloneBoolMap(b.ghostConf),
 		"stagedValidated": map[string]bool{"tx1": false, "tx2": false},
+		"txReqSpec":       b.txReqSpecSnapshot(),
 		"txExpectedHead":  cloneIntMap(b.txExpHead),
 		"txCommitRev":     cloneIntMap(b.txCommitRev),
 		"txEdited":        cloneBoolMap(b.txEdited),
@@ -344,18 +456,20 @@ func (b *stagedRPCTraceBridge) recordClientValidateUserCart(tx string, headRev s
 	})
 }
 
-func (b *stagedRPCTraceBridge) OnRevalidateGhostDraft(_ string, headRev string, _ []*arkv1.TransactionOperation) {
+func (b *stagedRPCTraceBridge) OnRevalidateGhostDraft(_ string, headRev string, ops []*arkv1.TransactionOperation) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	tx := b.activeGhostTx
 	if tx == "" {
 		tx = "tx2"
 	}
+	_, _, _, specMap := b.opsSummary(ops)
 	h := b.revMap[headRev]
 	b.txExpHead[tx] = h
 	b.record("RevalidateGhostDraft", []any{tx}, map[string]any{
 		"ghostDryRunPassed": true,
 		"ghostExpectedHead": h,
+		"ghostBoundReqSpec": cloneIntMap(specMap),
 		"txExpectedHead":    cloneIntMap(b.txExpHead),
 	})
 }
@@ -400,16 +514,23 @@ func (b *stagedRPCTraceBridge) OnStartImmediateOp(batchID string, ops []*arkv1.T
 	r := tlaResourceID(ops[0].TargetName)
 	ip := extractOpIPForTrace(ops[0])
 	opKind := tlaOpKind(ops[0].Action)
+	sp := opSpecForTrace(ops[0])
 	b.txOrigin[tx] = "UserImmediate"
 	b.txMode[tx] = "IMMEDIATE"
 	b.txActor[tx] = "alice"
+	b.txTenant[tx] = "prod-core"
 	b.txPhase[tx] = "Locking"
 	b.txExpHead[tx] = b.revMap[headRev]
+	b.txReqSpec[tx] = map[string]int{"r1": 0, "r2": 0}
+	b.txReqSpec[tx][r] = sp
 	b.lockRemaining[tx] = map[string]bool{r: true}
-	b.record("StartImmediateSingleOp", []any{tx, r, opKind, ip}, map[string]any{
+	b.record("StartImmediateSingleOp", []any{tx, r, opKind, ip, sp}, map[string]any{
 		"txOrigin":       cloneStrMap(b.txOrigin),
 		"txMode":         cloneStrMap(b.txMode),
+		"txActor":        cloneStrMap(b.txActor),
+		"txTenant":       cloneStrMap(b.txTenant),
 		"txPhase":        cloneStrMap(b.txPhase),
+		"txReqSpec":      b.txReqSpecSnapshot(),
 		"txExpectedHead": cloneIntMap(b.txExpHead),
 	})
 }
@@ -493,6 +614,7 @@ func (b *stagedRPCTraceBridge) OnCommitBatchUnderLease(batchID, commitRevID stri
 	defer b.mu.Unlock()
 	tx := b.txForBatchLocked(batchID)
 	b.lastBatchID = batchID
+	b.lastRevID = commitRevID
 	b.nextRev++
 	b.revMap[commitRevID] = b.nextRev
 	b.commitCount++
@@ -503,31 +625,32 @@ func (b *stagedRPCTraceBridge) OnCommitBatchUnderLease(batchID, commitRevID stri
 			continue
 		}
 		r := tlaResourceID(op.TargetName)
+		b.resLastRev[r] = b.nextRev
+		b.commSpec[r] = opSpecForTrace(op)
 		switch op.Action {
 		case arkv1.OperationAction_OPERATION_ACTION_CREATE:
 			b.clusterState[r] = "Provisioning"
 			b.desiredIP[r] = extractOpIPForTrace(op)
-			b.commSpec[r]++
 		case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
 			b.clusterState[r] = "Running"
 			b.desiredIP[r] = extractOpIPForTrace(op)
-			b.commSpec[r]++
 		case arkv1.OperationAction_OPERATION_ACTION_DELETE:
 			b.clusterState[r] = "Deleting"
 			b.desiredIP[r] = "None"
-			b.commSpec[r] = 0
 		}
 	}
 	state := map[string]any{
-		"gitLease":     "Free",
-		"treeRev":      b.nextRev,
-		"commitCount":  b.commitCount,
-		"txCommitRev":  cloneIntMap(b.txCommitRev),
-		"txPhase":      cloneStrMap(b.txPhase),
-		"clusterState": cloneStrMap(b.clusterState),
-		"desiredIP":    cloneStrMap(b.desiredIP),
-		"liveIP":       cloneStrMap(b.liveIP),
-		"ipLock":       b.liveIPLocks(),
+		"gitLease":        "Free",
+		"treeRev":         b.nextRev,
+		"commitCount":     b.commitCount,
+		"txCommitRev":     cloneIntMap(b.txCommitRev),
+		"resourceLastRev": cloneIntMap(b.resLastRev),
+		"committedSpec":   cloneIntMap(b.commSpec),
+		"txPhase":         cloneStrMap(b.txPhase),
+		"clusterState":    cloneStrMap(b.clusterState),
+		"desiredIP":       cloneStrMap(b.desiredIP),
+		"liveIP":          cloneStrMap(b.liveIP),
+		"ipLock":          b.liveIPLocks(),
 	}
 	if b.ghostDraft[tx] == "gd1" {
 		state["ghostStatus"] = "Consumed"
@@ -576,7 +699,9 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.txPhase[tx] = "Degraded"
 			for _, m := range rec.Members {
-				b.clusterState[tlaResourceID(m.Name)] = "Degraded"
+				if m.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+					b.clusterState[tlaResourceID(m.Name)] = "Degraded"
+				}
 			}
 			b.record("BatchTransientDegraded", []any{tx}, map[string]any{
 				"txPhase":      cloneStrMap(b.txPhase),
@@ -586,12 +711,22 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 				"ipLock":       b.liveIPLocks(),
 			})
 		},
-		OnObserveCutover: func(rec watchdog.PendingBatchRecord, member watchdog.BatchMember, _ string) {
+		OnObserveCutover: func(rec watchdog.PendingBatchRecord, member watchdog.BatchMember, phase string) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			tx := b.txForBatchLocked(rec.BatchID)
 			r := tlaResourceID(member.Name)
-			if member.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			wasRollingBack := b.txPhase[tx] == "RollingBackRuntime"
+			b.txPhase[tx] = phase
+			if wasRollingBack {
+				if member.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+					b.clusterState[r] = "Deleted"
+					b.liveIP[r] = "None"
+				} else {
+					b.clusterState[r] = "Running"
+					b.liveIP[r] = b.desiredIP[r]
+				}
+			} else if member.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 				b.clusterState[r] = "Deleted"
 				b.liveIP[r] = "None"
 			} else {
@@ -599,6 +734,7 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 				b.liveIP[r] = b.desiredIP[r]
 			}
 			b.record("ObserveNicCutoverOrStop", []any{tx, r}, map[string]any{
+				"txPhase":      cloneStrMap(b.txPhase),
 				"clusterState": cloneStrMap(b.clusterState),
 				"liveIP":       cloneStrMap(b.liveIP),
 				"desiredIP":    cloneStrMap(b.desiredIP),
@@ -610,8 +746,22 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 			defer b.mu.Unlock()
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.txPhase[tx] = "Done"
+			b.txEdited[tx] = false
+			if b.ghostDraft[tx] == "None" {
+				b.txOrigin[tx] = "None"
+				b.txMode[tx] = "NONE"
+				b.txActor[tx] = "None"
+				b.txTenant[tx] = "None"
+				b.txReqSpec[tx] = map[string]int{"r1": 0, "r2": 0}
+			}
 			b.record("BatchReconcileSucceeds", []any{tx}, map[string]any{
 				"txPhase":       cloneStrMap(b.txPhase),
+				"txEdited":      cloneBoolMap(b.txEdited),
+				"txOrigin":      cloneStrMap(b.txOrigin),
+				"txMode":        cloneStrMap(b.txMode),
+				"txActor":       cloneStrMap(b.txActor),
+				"txTenant":      cloneStrMap(b.txTenant),
+				"txReqSpec":     b.txReqSpecSnapshot(),
 				"ipLock":        b.liveIPLocks(),
 				"committedSpec": cloneIntMap(b.commSpec),
 			})
@@ -625,36 +775,64 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 				"txPhase": cloneStrMap(b.txPhase),
 			})
 		},
-		OnRollbackComplete: func(rec watchdog.PendingBatchRecord, rollbackRev string, _ string) {
+		OnRollbackComplete: func(rec watchdog.PendingBatchRecord, rollbackRev string, phase string) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			tx := b.txForBatchLocked(rec.BatchID)
+			b.lastRevID = rollbackRev
 			b.nextRev++
 			b.revMap[rollbackRev] = b.nextRev
 			b.commitCount++
 			b.txRollback[tx] = b.nextRev
 			for _, m := range rec.Members {
 				r := tlaResourceID(m.Name)
-				if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+				b.resLastRev[r] = b.nextRev
+				switch m.Action {
+				case arkv1.OperationAction_OPERATION_ACTION_CREATE:
 					b.commSpec[r] = 0
 					b.desiredIP[r] = "None"
-					b.clusterState[r] = "Deleted"
-				} else {
+					if b.liveIP[r] == "None" {
+						b.clusterState[r] = "Absent"
+					} else {
+						b.clusterState[r] = "Deleting"
+					}
+				case arkv1.OperationAction_OPERATION_ACTION_DELETE:
 					b.commSpec[r] = 1
 					b.desiredIP[r] = tlaIPID(m.PriorIP)
-					b.clusterState[r] = "Running"
+					if b.liveIP[r] == "None" {
+						b.clusterState[r] = "Provisioning"
+					} else {
+						b.clusterState[r] = "Running"
+					}
+				default:
+					b.commSpec[r] = 1
+					b.desiredIP[r] = tlaIPID(m.PriorIP)
+					if b.clusterState[r] != "Degraded" {
+						b.clusterState[r] = "Running"
+					}
 				}
 			}
-			b.txPhase[tx] = "Reverted"
+			b.txPhase[tx] = phase
 			b.record("CompleteBatchRollback", []any{tx}, map[string]any{
 				"treeRev":           b.nextRev,
 				"commitCount":       b.commitCount,
 				"rollbackCommitRev": cloneIntMap(b.txRollback),
+				"resourceLastRev":   cloneIntMap(b.resLastRev),
 				"ipLock":            b.liveIPLocks(),
 				"desiredIP":         cloneStrMap(b.desiredIP),
 				"committedSpec":     cloneIntMap(b.commSpec),
 				"clusterState":      cloneStrMap(b.clusterState),
 				"txPhase":           cloneStrMap(b.txPhase),
+			})
+		},
+		OnRollbackConflict: func(rec watchdog.PendingBatchRecord, _ string) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			tx := b.txForBatchLocked(rec.BatchID)
+			b.txPhase[tx] = "RollbackConflict"
+			b.record("CompleteBatchRollback", []any{tx}, map[string]any{
+				"txPhase": cloneStrMap(b.txPhase),
+				"ipLock":  b.liveIPLocks(),
 			})
 		},
 	}
@@ -693,7 +871,7 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 							"patch_update": true,
 							"spec": map[string]any{
 								"id":   "vm-r1",
-								"vcpu": 2,
+								"vcpu": 4,
 							},
 						},
 					},
@@ -726,6 +904,8 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 	val1 := validator.NewValidator(store1, validator.StandaloneDryRunner{})
 	bw1 := watchdog.NewBatchWatchdog(store1, eng1, val1, nil)
 	bw1.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer1 := k8s.NewClusterSyncer(nil, store1, "")
+	syncer1.SetBatchObserver(bw1)
 	srv1 := NewServerWithOptions(store1, eng1, val1, upgrade.NewManager(store1, eng1, nil), nil, ServerOptions{
 		JevBridge:      jevbridge.NewClient(mockMCP.URL),
 		BatchWatchdog:  bw1,
@@ -755,16 +935,13 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 		},
 	})
 	createReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
-	if _, err := txClient1.CommitTransaction(ctx, createReq); err != nil {
+	c1Resp, err := txClient1.CommitTransaction(ctx, createReq)
+	if err != nil {
 		t.Fatalf("tx1 create vm-r1: %v", err)
 	}
-	tx1BatchID := bridge.lastBatchID
-	if err := bw1.ObserveNicCutoverOrStop(ctx, tx1BatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop tx1: %v", err)
-	}
-	if err := bw1.SettleBatchReconcileSucceeded(ctx, tx1BatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded tx1: %v", err)
-	}
+	c1Rev := c1Resp.Msg.Receipt.Revision.Id
+	syncer1.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
 
 	compReq := connect.NewRequest(&arkv1.CompileIntentRequest{
 		TenantId: "prod-core",
@@ -803,8 +980,8 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 	})
 	revalReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
 	revalResp, err := txClient1.ValidateTransaction(ctx, revalReq)
-	if err != nil {
-		t.Fatalf("ValidateTransaction revalidate: %v", err)
+	if err != nil || !revalResp.Msg.Valid {
+		t.Fatalf("ValidateTransaction revalidate = (%+v, %v)", revalResp, err)
 	}
 
 	eng1.InjectNextCommitError(errors.New("transient git commit write failure"))
@@ -831,9 +1008,11 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 		GhostConfirmed:         true,
 	})
 	retryReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
-	if _, err := txClient1.CommitTransaction(ctx, retryReq); err != nil {
+	retryResp, err := txClient1.CommitTransaction(ctx, retryReq)
+	if err != nil {
 		t.Fatalf("retry ghost commit failed: %v", err)
 	}
+	c2Rev := retryResp.Msg.Receipt.Revision.Id
 	tx2BatchID := bridge.lastBatchID
 
 	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
@@ -856,6 +1035,8 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 	bridge.store = store2
 	bridge.mu.Unlock()
 	bw2.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer2 := k8s.NewClusterSyncer(nil, store2, "")
+	syncer2.SetBatchObserver(bw2)
 
 	recovered, err := bw2.RecoverPendingBatches(ctx)
 	if err != nil || recovered != 1 {
@@ -868,8 +1049,9 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 		t.Fatal("expected new IP 10.20.1.72 locked after crash recovery")
 	}
 
-	if err := bw2.MarkBatchTransientDegraded(tx2BatchID); err != nil {
-		t.Fatalf("MarkBatchTransientDegraded: %v", err)
+	syncer2.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+c2Rev, false, false, "ReconciliationFailed"))
+	if _, phase, ok := bw2.ActiveBatch(tx2BatchID); !ok || phase != "Degraded" {
+		t.Fatalf("expected tx2 phase Degraded after transient Flux failure, got (%q, %v)", phase, ok)
 	}
 	if _, ok1 := store2.HasIP("10.20.1.71"); !ok1 {
 		t.Fatal("expected old IP 10.20.1.71 still locked during Degraded before cutover")
@@ -878,18 +1060,23 @@ func TestRealRPCStagedTransactionConformGhostRetryCrashDegraded(t *testing.T) {
 		t.Fatal("expected new IP 10.20.1.72 still locked during Degraded")
 	}
 
-	if err := bw2.ObserveNicCutoverOrStop(ctx, tx2BatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop tx2: %v", err)
-	}
-	if owner, stillTaken := store2.HasIP("10.20.1.71"); stillTaken {
-		t.Fatalf("expected old IP 10.20.1.71 released after observed cutover, held by %s", owner)
+	syncer2.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 4, []string{"10.20.1.72"}))
+	if owner, stillTaken := store2.HasIP("10.20.1.71"); !stillTaken || owner != "vm-r1" {
+		t.Fatalf("expected old IP 10.20.1.71 retained during Degraded until Done settle, got (%q, %v)", owner, stillTaken)
 	}
 	if _, ok2 := store2.HasIP("10.20.1.72"); !ok2 {
 		t.Fatal("expected new IP 10.20.1.72 kept locked after cutover")
 	}
 
-	if err := bw2.SettleBatchReconcileSucceeded(ctx, tx2BatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded tx2: %v", err)
+	syncer2.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c2Rev, "", true, false, "ReconciliationSucceeded"))
+	if _, phase, ok := bw2.ActiveBatch(tx2BatchID); !ok || phase != "Done" {
+		t.Fatalf("expected tx2 phase Done after Flux settle, got (%q, %v)", phase, ok)
+	}
+	if owner, stillTaken := store2.HasIP("10.20.1.71"); stillTaken {
+		t.Fatalf("expected old IP 10.20.1.71 released after settle to Done, held by %s", owner)
+	}
+	if _, ok2 := store2.HasIP("10.20.1.72"); !ok2 {
+		t.Fatal("expected new IP 10.20.1.72 retained after settle to Done")
 	}
 
 	_ = rec.Close()
@@ -928,6 +1115,8 @@ func TestRealRPCStagedTransactionConformScopedRollback(t *testing.T) {
 	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
 	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
 	bw.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
 	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
 		BatchWatchdog:  bw,
 		StagedObserver: bridge,
@@ -955,16 +1144,13 @@ func TestRealRPCStagedTransactionConformScopedRollback(t *testing.T) {
 		},
 	})
 	c1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
-	if _, err := txClient.CommitTransaction(ctx, c1Req); err != nil {
+	c1Resp, err := txClient.CommitTransaction(ctx, c1Req)
+	if err != nil {
 		t.Fatalf("commit baseline vm-r1: %v", err)
 	}
-	tx1BatchID := bridge.lastBatchID
-	if err := bw.ObserveNicCutoverOrStop(ctx, tx1BatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop tx1: %v", err)
-	}
-	if err := bw.SettleBatchReconcileSucceeded(ctx, tx1BatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded tx1: %v", err)
-	}
+	c1Rev := c1Resp.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
 
 	batchOps := []*arkv1.TransactionOperation{
 		{
@@ -1011,16 +1197,23 @@ func TestRealRPCStagedTransactionConformScopedRollback(t *testing.T) {
 		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
 	})
 	c2Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
-	if _, err := txClient.CommitTransaction(ctx, c2Req); err != nil {
+	c2Resp, err := txClient.CommitTransaction(ctx, c2Req)
+	if err != nil {
 		t.Fatalf("CommitTransaction tx2: %v", err)
 	}
+	c2Rev := c2Resp.Msg.Receipt.Revision.Id
 	tx2BatchID := bridge.lastBatchID
 
-	if err := bw.TriggerBatchFatalRollback(tx2BatchID); err != nil {
-		t.Fatalf("TriggerBatchFatalRollback: %v", err)
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+c2Rev, false, true, "ApplyFailed"))
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime before vm-r2 delete observed, got (%q, %v)", phase, ok)
 	}
-	if _, err := bw.CompleteRuntimeBatchRollback(ctx, tx2BatchID); err != nil {
-		t.Fatalf("CompleteRuntimeBatchRollback: %v", err)
+	if owner, taken := store.HasIP("10.20.1.72"); !taken || owner != "vm-r2" {
+		t.Fatalf("expected 10.20.1.72 kept locked during RollingBackRuntime, got (%q, %v)", owner, taken)
+	}
+	syncer.HandleVMDelete(makeVMUnstructured("prod-core", "vm-r2", "Stopped", 2, nil))
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Reverted" {
+		t.Fatalf("expected Reverted after vm-r2 delete observed, got (%q, %v)", phase, ok)
 	}
 
 	if _, existsR2 := store.GetWorkload("prod-core", "vm-r2"); existsR2 {
@@ -1045,6 +1238,173 @@ func TestRealRPCStagedTransactionConformScopedRollback(t *testing.T) {
 	}
 	if _, exists := treeFiles["tenants/prod-core/virtual-machine/api-gateway-01/manifest.yaml"]; !exists {
 		t.Fatal("expected unrelated api-gateway-01 untouched in Git tree")
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
+		"../../../ark-planning/specs/tla/StagedTransaction.tla",
+		tracePath,
+	)
+}
+
+func TestRealRPCStagedTransactionConformDegradedEscalatesToFatalRollback(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_staged_degraded_fatal.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+	bridge := newStagedRPCTraceBridge(t, rec, store, seedHead)
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	bw.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:  bw,
+		StagedObserver: bridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create baseline vm-r1",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-df-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	})
+	c1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	c1Resp, err := txClient.CommitTransaction(ctx, c1Req)
+	if err != nil {
+		t.Fatalf("commit baseline vm-r1: %v", err)
+	}
+	c1Rev := c1Resp.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
+
+	batchOps := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-df-del-r1",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-r1",
+		},
+		{
+			OperationId: "op-df-add-r2",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-r2",
+			Spec: makeStruct(t, map[string]any{
+				"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+				"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+			}),
+		},
+	}
+	bridge.recordClientStageUserCart("tx2", batchOps)
+	valReq := connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Validate delete+create batch",
+		Operations: batchOps,
+	})
+	valReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	valResp, err := txClient.ValidateTransaction(ctx, valReq)
+	if err != nil || !valResp.Msg.Valid {
+		t.Fatalf("ValidateTransaction tx2 = (%+v, %v)", valResp, err)
+	}
+	bridge.recordClientValidateUserCart("tx2", valResp.Msg.HeadRevisionId)
+
+	c2Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Commit delete+create batch",
+		Operations:             batchOps,
+		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
+	})
+	c2Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	c2Resp, err := txClient.CommitTransaction(ctx, c2Req)
+	if err != nil {
+		t.Fatalf("CommitTransaction tx2: %v", err)
+	}
+	c2Rev := c2Resp.Msg.Receipt.Revision.Id
+	tx2BatchID := bridge.lastBatchID
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+c2Rev, false, false, "ReconciliationFailed"))
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Degraded" {
+		t.Fatalf("expected Degraded after Flux failure, got (%q, %v)", phase, ok)
+	}
+
+	syncer.HandleVMDelete(makeVMUnstructured("prod-core", "vm-r1", "Stopped", 2, nil))
+	if owner, ok := store.HasIP("10.20.1.71"); !ok || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 kept locked during Degraded after vm-r1 stop observed, got (%q, %v)", owner, ok)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+c2Rev, false, true, "ApplyFailed"))
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime after fatal rollback from Degraded, got (%q, %v)", phase, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.71"); !ok || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 retained during RollingBackRuntime, got (%q, %v)", owner, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.72"); !ok || owner != "vm-r2" {
+		t.Fatalf("expected 10.20.1.72 retained during RollingBackRuntime until vm-r2 delete observed, got (%q, %v)", owner, ok)
+	}
+
+	syncer.HandleVMDelete(makeVMUnstructured("prod-core", "vm-r2", "Stopped", 2, nil))
+	if owner, stillTaken := store.HasIP("10.20.1.72"); stillTaken {
+		t.Fatalf("expected 10.20.1.72 released after vm-r2 delete observed, held by %s", owner)
+	}
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime until restored vm-r1 Running observed, got (%q, %v)", phase, ok)
+	}
+
+	syncer.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Reverted" {
+		t.Fatalf("expected Reverted after restored vm-r1 Running observed, got (%q, %v)", phase, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.71"); !ok || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 owned by restored vm-r1, got (%q, %v)", owner, ok)
+	}
+	treeFiles, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles: %v", err)
+	}
+	if _, exists := treeFiles["tenants/prod-core/virtual-machine/vm-r1/manifest.yaml"]; !exists {
+		t.Fatal("expected vm-r1 manifest restored in Git tree")
+	}
+	if _, exists := treeFiles["tenants/prod-core/virtual-machine/vm-r2/manifest.yaml"]; exists {
+		t.Fatal("expected vm-r2 manifest pruned in Git tree")
 	}
 
 	_ = rec.Close()
@@ -1278,12 +1638,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 	cpBridge := newCPRPCTraceBridge(t, rec, store1, seedHead)
 	val1 := validator.NewValidator(store1, validator.StandaloneDryRunner{})
 	bw1 := watchdog.NewBatchWatchdog(store1, eng1, val1, nil)
-	var latestBatchID string
-	bw1.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
-		OnRegister: func(rec watchdog.PendingBatchRecord) {
-			latestBatchID = rec.BatchID
-		},
-	})
+	syncer1 := k8s.NewClusterSyncer(nil, store1, "")
+	syncer1.SetBatchObserver(bw1)
 
 	srv1 := NewServerWithOptions(store1, eng1, val1, upgrade.NewManager(store1, eng1, nil), nil, ServerOptions{
 		BatchWatchdog:      bw1,
@@ -1317,12 +1673,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 		t.Fatalf("c1 create vm-r1: %v", err)
 	}
 	rev1 := c1.Msg.Receipt.Revision.Id
-	if err := bw1.ObserveNicCutoverOrStop(ctx, latestBatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop c1: %v", err)
-	}
-	if err := bw1.SettleBatchReconcileSucceeded(ctx, latestBatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded c1: %v", err)
-	}
+	syncer1.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
 	cpBridge.recordLiveCreate(rev1, "vm-r1", "10.20.1.71", 1)
 
 	c2, err := txClient1.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
@@ -1341,12 +1693,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("c2 delete vm-r1: %v", err)
 	}
-	if err := bw1.ObserveNicCutoverOrStop(ctx, latestBatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop c2: %v", err)
-	}
-	if err := bw1.SettleBatchReconcileSucceeded(ctx, latestBatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded c2: %v", err)
-	}
+	syncer1.HandleVMDelete(makeVMUnstructured("prod-core", "vm-r1", "Stopped", 2, nil))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c2.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 	cpBridge.recordLiveDelete(c2.Msg.Receipt.Revision.Id, "vm-r1")
 
 	c3, err := txClient1.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
@@ -1369,12 +1717,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("c3 recreate vm-r1: %v", err)
 	}
-	if err := bw1.ObserveNicCutoverOrStop(ctx, latestBatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop c3: %v", err)
-	}
-	if err := bw1.SettleBatchReconcileSucceeded(ctx, latestBatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded c3: %v", err)
-	}
+	syncer1.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 4, []string{"10.20.1.72"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c3.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 	cpBridge.recordLiveCreate(c3.Msg.Receipt.Revision.Id, "vm-r1", "10.20.1.72", 2)
 
 	snapResp, err := actClient1.GetRevisionSnapshot(ctx, connect.NewRequest(&arkv1.GetRevisionSnapshotRequest{
@@ -1396,16 +1740,17 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 	}
 
 	srv1.SetSimulateCrashBeforeWatchdog(true)
-	if _, err := tmClient1.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+	cpResp, err := tmClient1.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
 		TenantId:               "prod-core",
 		SourceRevisionId:       rev1,
 		ResourceKind:           "virtual-machine",
 		TargetName:             "vm-r1",
 		ExpectedHeadRevisionId: simResp.Msg.Impact.HeadRevisionId,
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("ExecuteCherryPickRestore: %v", err)
 	}
-	cpBatchID := cpBridge.lastBatchID
+	cpRev := cpResp.Msg.Receipt.Revision.Id
 
 	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
 	if err != nil {
@@ -1424,6 +1769,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
 	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
 	bw2.SetRuntimeHooks(cpBridge.recoverHooks(store2))
+	syncer2 := k8s.NewClusterSyncer(nil, store2, "")
+	syncer2.SetBatchObserver(bw2)
 
 	recovered, err := bw2.RecoverPendingBatches(ctx)
 	if err != nil || recovered != 1 {
@@ -1436,12 +1783,8 @@ func TestRealRPCCherryPickConformCrashRecovery(t *testing.T) {
 		t.Fatal("expected previous IP 10.20.1.72 dual-held until cutover settled")
 	}
 
-	if err := bw2.ObserveNicCutoverOrStop(ctx, cpBatchID, "vm-r1"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop cp: %v", err)
-	}
-	if err := bw2.SettleBatchReconcileSucceeded(ctx, cpBatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded cp: %v", err)
-	}
+	syncer2.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-r1", "Running", 2, []string{"10.20.1.71"}))
+	syncer2.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRev, "", true, false, "ReconciliationSucceeded"))
 	if owner, stillTaken := store2.HasIP("10.20.1.72"); stillTaken {
 		t.Fatalf("expected 10.20.1.72 released after cherry-pick settle, held by %s", owner)
 	}

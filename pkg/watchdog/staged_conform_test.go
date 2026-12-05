@@ -97,11 +97,23 @@ func TestStagedTransactionConformGhostAndScopedRollback(t *testing.T) {
 	if _, err := bw.CompleteBatchRollback(ctx, "tx1"); err != nil {
 		t.Fatalf("CompleteBatchRollback: %v", err)
 	}
+	if _, taken := store.HasIP("10.20.1.71"); !taken {
+		t.Fatal("expected 10.20.1.71 held during RollingBackRuntime until runtime stop observed")
+	}
+	if _, taken := store.HasIP("10.20.1.72"); !taken {
+		t.Fatal("expected 10.20.1.72 held during RollingBackRuntime until runtime stop observed")
+	}
+	if err := bw.ObserveRollbackStop("tx1", "r1"); err != nil {
+		t.Fatalf("ObserveRollbackStop r1: %v", err)
+	}
+	if err := bw.ObserveRollbackStop("tx1", "r2"); err != nil {
+		t.Fatalf("ObserveRollbackStop r2: %v", err)
+	}
 	if _, taken := store.HasIP("10.20.1.71"); taken {
-		t.Fatal("expected 10.20.1.71 released after batch rollback")
+		t.Fatal("expected 10.20.1.71 released after rollback runtime stop observed")
 	}
 	if _, taken := store.HasIP("10.20.1.72"); taken {
-		t.Fatal("expected 10.20.1.72 released after batch rollback")
+		t.Fatal("expected 10.20.1.72 released after rollback runtime stop observed")
 	}
 	files, err := eng.CurrentTreeFiles()
 	if err != nil {
@@ -135,26 +147,9 @@ func TestStagedTransactionConformConflictZeroLockLeak(t *testing.T) {
 		t.Fatalf("RecordInitialState: %v", err)
 	}
 
-	tx2Batch := TrackedBatch{
-		BatchID: "batch-tx2",
-		Members: []BatchMember{
-			{OperationID: "op-1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, Name: "r1", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, IP: "10.20.1.81"},
-		},
-	}
-	if err := bw.StageUserCart("tx2", tx2Batch); err != nil {
-		t.Fatalf("StageUserCart tx2: %v", err)
-	}
-	if err := bw.SubmitUserStagedCart("tx2"); err != nil {
-		t.Fatalf("SubmitUserStagedCart tx2: %v", err)
-	}
-	if err := bw.AcquireNextOpLock("tx2", "r1"); err != nil {
-		t.Fatalf("AcquireNextOpLock tx2 r1: %v", err)
-	}
-
 	tx1Batch := TrackedBatch{
 		BatchID: "batch-tx1",
 		Members: []BatchMember{
-			{OperationID: "op-2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, Name: "r2", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, IP: "10.20.1.82"},
 			{OperationID: "op-1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, Name: "r1", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, IP: "10.20.1.81"},
 		},
 	}
@@ -164,11 +159,28 @@ func TestStagedTransactionConformConflictZeroLockLeak(t *testing.T) {
 	if err := bw.SubmitUserStagedCart("tx1"); err != nil {
 		t.Fatalf("SubmitUserStagedCart tx1: %v", err)
 	}
-	if err := bw.AcquireNextOpLock("tx1", "r2"); err != nil {
-		t.Fatalf("AcquireNextOpLock tx1 r2: %v", err)
+	if err := bw.AcquireNextOpLock("tx1", "r1"); err != nil {
+		t.Fatalf("AcquireNextOpLock tx1 r1: %v", err)
 	}
-	if err := bw.AcquireNextOpLock("tx1", "r1"); err == nil {
-		t.Fatal("expected tx1 r1 conflict abort")
+
+	tx2Batch := TrackedBatch{
+		BatchID: "batch-tx2",
+		Members: []BatchMember{
+			{OperationID: "op-2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, Name: "r2", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, IP: "10.20.1.82"},
+			{OperationID: "op-1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, Name: "r1", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, IP: "10.20.1.81"},
+		},
+	}
+	if err := bw.StageUserCart("tx2", tx2Batch); err != nil {
+		t.Fatalf("StageUserCart tx2: %v", err)
+	}
+	if err := bw.SubmitUserStagedCart("tx2"); err != nil {
+		t.Fatalf("SubmitUserStagedCart tx2: %v", err)
+	}
+	if err := bw.AcquireNextOpLock("tx2", "r2"); err != nil {
+		t.Fatalf("AcquireNextOpLock tx2 r2: %v", err)
+	}
+	if err := bw.AcquireNextOpLock("tx2", "r1"); err == nil {
+		t.Fatal("expected tx2 r1 conflict abort")
 	}
 	if _, leaked := store.HasIP("10.20.1.82"); leaked {
 		t.Fatal("expected 10.20.1.82 released with zero leak on partial conflict abort")

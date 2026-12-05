@@ -3,6 +3,7 @@ package watchdog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -16,6 +17,37 @@ import (
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
+
+var ErrRollbackTargetDiverged = errors.New("rollback aborted: target resource modified after failed batch commit")
+
+type WorkloadObservation struct {
+	TenantID     string
+	Name         string
+	OwnerID      string
+	Kind         arkv1.ResourceKind
+	Status       arkv1.WorkloadStatus
+	StatusDetail string
+	LiveIPs      []string
+}
+
+type FluxReconcileObservation struct {
+	Name              string
+	Namespace         string
+	AppliedRevision   string
+	AttemptedRevision string
+	Ready             bool
+	Failed            bool
+	Fatal             bool
+	Reason            string
+	Message           string
+}
+
+type RuntimeEventObserver interface {
+	IsIPHeldByActiveBatch(ip string) bool
+	OnWorkloadObserved(ctx context.Context, obs WorkloadObservation)
+	OnWorkloadDeleted(ctx context.Context, tenantID, name, ownerID string, kind arkv1.ResourceKind)
+	OnFluxKustomizationObserved(ctx context.Context, obs FluxReconcileObservation)
+}
 
 type BatchMember struct {
 	OperationID     string                `json:"operation_id"`
@@ -52,6 +84,9 @@ type RuntimeBatchState struct {
 	Record      PendingBatchRecord
 	Phase       string
 	Reservation *cache.BatchReservation
+	FluxApplied bool
+	FluxRev     string
+	WasDegraded bool
 }
 
 type RuntimeBatchHooks struct {
@@ -62,6 +97,7 @@ type RuntimeBatchHooks struct {
 	OnSettle           func(rec PendingBatchRecord)
 	OnFatalTrigger     func(rec PendingBatchRecord)
 	OnRollbackComplete func(rec PendingBatchRecord, rollbackRev string, phase string)
+	OnRollbackConflict func(rec PendingBatchRecord, reason string)
 }
 
 type TrackedBatch struct {
@@ -90,6 +126,7 @@ type batchTxState struct {
 	Targets           map[string]bool
 	OpKind            map[string]string
 	ReqIP             map[string]string
+	ReqSpec           map[string]int
 	LockCursor        map[string]bool
 	ClaimedIPs        map[string]bool
 	PrevSpec          map[string]int
@@ -112,6 +149,7 @@ type BatchWatchdog struct {
 	liveIP           map[string]string
 	desiredIP        map[string]string
 	committed        map[string]int
+	resourceLastRev  map[string]int
 	gitLease         string
 	treeRev          int
 	commitCount      int
@@ -145,6 +183,7 @@ func NewBatchWatchdog(store *cache.Store, engine *gitengine.Engine, val *validat
 		liveIP:           map[string]string{"r1": "None", "r2": "None"},
 		desiredIP:        map[string]string{"r1": "None", "r2": "None"},
 		committed:        map[string]int{"r1": 0, "r2": 0},
+		resourceLastRev:  map[string]int{"r1": 0, "r2": 0},
 		gitLease:         "Free",
 		maxRevs:          5,
 		ghostStatus:      "None",
@@ -268,11 +307,7 @@ func (b *BatchWatchdog) MarkBatchTransientDegraded(batchID string) error {
 		return fmt.Errorf("pending batch %s in phase %s cannot become Degraded", batchID, st.Phase)
 	}
 	st.Phase = "Degraded"
-	for _, m := range st.Record.Members {
-		if m.ObservedCutover {
-			b.releaseMemberPriorIPsLocked(m)
-		}
-	}
+	st.WasDegraded = true
 	snapshot := clonePendingBatchRecord(st.Record)
 	hook := b.hooks.OnDegraded
 	b.mu.Unlock()
@@ -304,12 +339,13 @@ func (b *BatchWatchdog) ObserveNicCutoverOrStop(_ context.Context, batchID, targ
 		b.mu.Unlock()
 		return fmt.Errorf("member %s not found in batch %s", targetName, batchID)
 	}
+	if st.Phase != "RollingBackRuntime" && st.Record.Members[idx].ObservedCutover {
+		b.mu.Unlock()
+		return nil
+	}
 	st.Record.Members[idx].ObservedCutover = true
 	m := st.Record.Members[idx]
-	switch st.Phase {
-	case "Degraded":
-		b.releaseMemberPriorIPsLocked(m)
-	case "RollingBackRuntime":
+	if st.Phase == "RollingBackRuntime" {
 		if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE || m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
 			b.releaseMemberUnusedNewIPsLocked(m)
 		}
@@ -379,7 +415,7 @@ func (b *BatchWatchdog) TriggerBatchFatalRollback(batchID string) error {
 		b.mu.Unlock()
 		return fmt.Errorf("pending batch %s not found", batchID)
 	}
-	if st.Phase != "Monitoring" {
+	if st.Phase != "Monitoring" && st.Phase != "Degraded" {
 		b.mu.Unlock()
 		return fmt.Errorf("pending batch %s in phase %s cannot trigger fatal rollback", batchID, st.Phase)
 	}
@@ -459,7 +495,10 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 			"Provisioning failed; scoped forward rollback executed",
 			&arkv1.ValidationTiming{PreflightUs: 25, DryRunMs: 2, ReconcileMs: 2},
 			nil,
-			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			func(_ string, currentFiles map[string][]byte, lastRevForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
+				if vErr := verifyRollbackTargets(rec.Members, rec.CommitRevID, currentFiles, lastRevForPath); vErr != nil {
+					return nil, vErr
+				}
 				return &gitengine.LeaseCommitResult{
 					Ops:     bundleOps,
 					Actions: actions,
@@ -467,6 +506,19 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 			},
 		)
 		if err != nil {
+			if errors.Is(err, ErrRollbackTargetDiverged) {
+				b.mu.Lock()
+				var conflictSnapshot PendingBatchRecord
+				if cur := b.runtime[batchID]; cur != nil {
+					cur.Phase = "RollbackConflict"
+					conflictSnapshot = clonePendingBatchRecord(cur.Record)
+				}
+				conflictHook := b.hooks.OnRollbackConflict
+				b.mu.Unlock()
+				if conflictHook != nil {
+					conflictHook(conflictSnapshot, err.Error())
+				}
+			}
 			return "", err
 		}
 		rollbackRev = rev.Id
@@ -481,11 +533,18 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 	allConverged := true
 	for i := range st.Record.Members {
 		m := &st.Record.Members[i]
-		if !m.ObservedCutover {
-			b.releaseMemberUnusedNewIPsLocked(*m)
-		} else {
+		needsObs := false
+		switch m.Action {
+		case arkv1.OperationAction_OPERATION_ACTION_CREATE:
+			needsObs = true
+		case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
+			needsObs = hasUnusedNewIPs(*m) || st.WasDegraded
+		case arkv1.OperationAction_OPERATION_ACTION_DELETE:
+			needsObs = m.ObservedCutover
+		}
+		m.ObservedCutover = !needsObs
+		if needsObs {
 			allConverged = false
-			m.ObservedCutover = false
 		}
 		if m.Action != arkv1.OperationAction_OPERATION_ACTION_CREATE && b.store != nil {
 			owner := m.OwnerID
@@ -692,6 +751,338 @@ func memberPriorIPs(m BatchMember) []string {
 	return nil
 }
 
+func hasUnusedNewIPs(m BatchMember) bool {
+	priorSet := make(map[string]bool)
+	for _, ip := range memberPriorIPs(m) {
+		priorSet[ip] = true
+	}
+	for _, ip := range memberNewIPs(m) {
+		if ip != "" && !priorSet[ip] {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyRollbackTargets(members []BatchMember, expectedCommitRev string, currentFiles map[string][]byte, lastRevForPath func(string) string) error {
+	rev := strings.TrimSpace(expectedCommitRev)
+	if rev == "" {
+		return nil
+	}
+	for _, m := range members {
+		tenant := adapters.NormalizeTenant(m.TenantID)
+		p, err := adapters.ManifestPath(tenant, m.Kind, m.Name)
+		if err != nil {
+			return err
+		}
+		_, exists := currentFiles[p]
+		var pathRev string
+		if lastRevForPath != nil {
+			pathRev = lastRevForPath(p)
+		}
+		if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if exists || pathRev != rev {
+				return fmt.Errorf("%w: %s (expected %s, current %s)", ErrRollbackTargetDiverged, m.Name, rev, pathRev)
+			}
+			continue
+		}
+		if !exists || pathRev != rev {
+			return fmt.Errorf("%w: %s (expected %s, current %s)", ErrRollbackTargetDiverged, m.Name, rev, pathRev)
+		}
+	}
+	return nil
+}
+
+func (b *BatchWatchdog) IsIPHeldByActiveBatch(ip string) bool {
+	needle := strings.TrimSpace(ip)
+	if needle == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, st := range b.runtime {
+		if st == nil || st.Phase == "Done" || st.Phase == "Reverted" {
+			continue
+		}
+		for _, m := range st.Record.Members {
+			for _, nip := range memberNewIPs(m) {
+				if nip == needle {
+					return true
+				}
+			}
+			for _, pip := range memberPriorIPs(m) {
+				if pip == needle {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (b *BatchWatchdog) OnWorkloadObserved(ctx context.Context, obs WorkloadObservation) {
+	type cutoverAction struct {
+		batchID string
+		target  string
+	}
+	var cutovers []cutoverAction
+	var degradeIDs []string
+	var fatalIDs []string
+	var settleCandidates []string
+
+	b.mu.Lock()
+	for batchID, st := range b.runtime {
+		if st == nil {
+			continue
+		}
+		for _, m := range st.Record.Members {
+			if !matchesBatchMember(m, obs.TenantID, obs.Name, obs.OwnerID, obs.Kind) {
+				continue
+			}
+			switch st.Phase {
+			case "Monitoring", "Degraded":
+				if obs.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+					if isFatalWorkloadStatus(obs.StatusDetail) {
+						fatalIDs = append(fatalIDs, batchID)
+					} else if st.Phase == "Monitoring" {
+						degradeIDs = append(degradeIDs, batchID)
+					}
+					continue
+				}
+				if obs.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING && !m.ObservedCutover &&
+					(m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE || m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE) {
+					desired := memberNewIPs(m)
+					prior := memberPriorIPs(m)
+					if hasAllLiveIPs(obs.LiveIPs, desired) && hasNoRetiredPriorIPs(obs.LiveIPs, desired, prior) {
+						cutovers = append(cutovers, cutoverAction{batchID: batchID, target: m.Name})
+						settleCandidates = append(settleCandidates, batchID)
+					}
+				}
+			case "RollingBackRuntime":
+				if obs.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING && !m.ObservedCutover &&
+					(m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE || m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE) {
+					desired := memberPriorIPs(m)
+					retired := memberNewIPs(m)
+					if hasAllLiveIPs(obs.LiveIPs, desired) && hasNoRetiredPriorIPs(obs.LiveIPs, desired, retired) {
+						cutovers = append(cutovers, cutoverAction{batchID: batchID, target: m.Name})
+					}
+				}
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	for _, id := range degradeIDs {
+		_ = b.MarkBatchTransientDegraded(id)
+	}
+	for _, c := range cutovers {
+		_ = b.ObserveNicCutoverOrStop(ctx, c.batchID, c.target)
+	}
+	for _, id := range settleCandidates {
+		b.trySettleBatch(ctx, id)
+	}
+	for _, id := range fatalIDs {
+		b.triggerAndCompleteRollback(ctx, id)
+	}
+}
+
+func (b *BatchWatchdog) OnWorkloadDeleted(ctx context.Context, tenantID, name, ownerID string, kind arkv1.ResourceKind) {
+	type cutoverAction struct {
+		batchID string
+		target  string
+	}
+	var cutovers []cutoverAction
+	var settleCandidates []string
+
+	b.mu.Lock()
+	for batchID, st := range b.runtime {
+		if st == nil {
+			continue
+		}
+		for _, m := range st.Record.Members {
+			if m.ObservedCutover || !matchesBatchMember(m, tenantID, name, ownerID, kind) {
+				continue
+			}
+			switch st.Phase {
+			case "Monitoring", "Degraded":
+				if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+					cutovers = append(cutovers, cutoverAction{batchID: batchID, target: m.Name})
+					settleCandidates = append(settleCandidates, batchID)
+				}
+			case "RollingBackRuntime":
+				if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+					cutovers = append(cutovers, cutoverAction{batchID: batchID, target: m.Name})
+				}
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	for _, c := range cutovers {
+		_ = b.ObserveNicCutoverOrStop(ctx, c.batchID, c.target)
+	}
+	for _, id := range settleCandidates {
+		b.trySettleBatch(ctx, id)
+	}
+}
+
+func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs FluxReconcileObservation) {
+	var fatalIDs []string
+	var degradeIDs []string
+	var settleCandidates []string
+	appliedSHA := extractRevisionID(obs.AppliedRevision)
+
+	b.mu.Lock()
+	for batchID, st := range b.runtime {
+		if st == nil {
+			continue
+		}
+		if st.Phase != "Monitoring" && st.Phase != "Degraded" {
+			continue
+		}
+		commitRev := strings.TrimSpace(st.Record.CommitRevID)
+		if obs.Fatal && matchesBatchRevision(commitRev, obs.AttemptedRevision, obs.AppliedRevision) {
+			fatalIDs = append(fatalIDs, batchID)
+			continue
+		}
+		if obs.Failed && st.Phase == "Monitoring" && matchesBatchRevision(commitRev, obs.AttemptedRevision, obs.AppliedRevision) {
+			degradeIDs = append(degradeIDs, batchID)
+			continue
+		}
+		if obs.Ready && matchesBatchRevision(commitRev, obs.AppliedRevision) {
+			st.FluxApplied = true
+			st.FluxRev = appliedSHA
+			for i := range st.Record.Members {
+				k := st.Record.Members[i].Kind
+				if k != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && k != arkv1.ResourceKind_RESOURCE_KIND_POD {
+					st.Record.Members[i].ObservedCutover = true
+				}
+			}
+			settleCandidates = append(settleCandidates, batchID)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, id := range degradeIDs {
+		_ = b.MarkBatchTransientDegraded(id)
+	}
+	for _, id := range settleCandidates {
+		b.trySettleBatch(ctx, id)
+	}
+	for _, id := range fatalIDs {
+		b.triggerAndCompleteRollback(ctx, id)
+	}
+}
+
+func (b *BatchWatchdog) trySettleBatch(ctx context.Context, batchID string) {
+	b.mu.Lock()
+	st, ok := b.runtime[batchID]
+	canSettle := ok && st != nil && (st.Phase == "Monitoring" || st.Phase == "Degraded") && st.FluxApplied
+	if canSettle {
+		for _, m := range st.Record.Members {
+			if !m.ObservedCutover {
+				canSettle = false
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
+	if canSettle {
+		_ = b.SettleBatchReconcileSucceeded(ctx, batchID)
+	}
+}
+
+func (b *BatchWatchdog) triggerAndCompleteRollback(ctx context.Context, batchID string) {
+	if err := b.TriggerBatchFatalRollback(batchID); err == nil {
+		_, _ = b.CompleteRuntimeBatchRollback(ctx, batchID)
+	}
+}
+
+func matchesBatchMember(m BatchMember, tenantID, name, ownerID string, kind arkv1.ResourceKind) bool {
+	if tenantID != "" && adapters.NormalizeTenant(m.TenantID) != adapters.NormalizeTenant(tenantID) {
+		return false
+	}
+	if kind != arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED && m.Kind != kind {
+		return false
+	}
+	if m.Name != "" && m.Name == name {
+		return true
+	}
+	return m.OwnerID != "" && ownerID != "" && m.OwnerID == ownerID
+}
+
+func isFatalWorkloadStatus(detail string) bool {
+	d := strings.ToLower(strings.TrimSpace(detail))
+	switch d {
+	case "failed", "errimagepull", "createcontainerconfigerror", "invalidimagename":
+		return true
+	}
+	return strings.Contains(d, "fatal")
+}
+
+func hasAllLiveIPs(liveIPs, expected []string) bool {
+	if len(expected) == 0 {
+		return true
+	}
+	liveSet := make(map[string]bool, len(liveIPs))
+	for _, ip := range liveIPs {
+		if trimmed := strings.TrimSpace(ip); trimmed != "" {
+			liveSet[trimmed] = true
+		}
+	}
+	for _, ip := range expected {
+		if ip != "" && !liveSet[ip] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNoRetiredPriorIPs(liveIPs, desired, prior []string) bool {
+	if len(prior) == 0 {
+		return true
+	}
+	desiredSet := make(map[string]bool, len(desired))
+	for _, ip := range desired {
+		if ip != "" {
+			desiredSet[ip] = true
+		}
+	}
+	liveSet := make(map[string]bool, len(liveIPs))
+	for _, ip := range liveIPs {
+		if trimmed := strings.TrimSpace(ip); trimmed != "" {
+			liveSet[trimmed] = true
+		}
+	}
+	for _, ip := range prior {
+		if ip != "" && !desiredSet[ip] && liveSet[ip] {
+			return false
+		}
+	}
+	return true
+}
+
+func extractRevisionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.LastIndex(s, ":"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func matchesBatchRevision(commitRev string, candidates ...string) bool {
+	rev := strings.TrimSpace(commitRev)
+	if rev == "" {
+		return false
+	}
+	for _, cand := range candidates {
+		if extractRevisionID(cand) == rev {
+			return true
+		}
+	}
+	return false
+}
+
 func clonePendingBatchRecord(in PendingBatchRecord) PendingBatchRecord {
 	out := in
 	out.Members = make([]BatchMember, len(in.Members))
@@ -750,6 +1141,7 @@ func newIdleBatchTx() *batchTxState {
 		Targets:         make(map[string]bool),
 		OpKind:          map[string]string{"r1": "None", "r2": "None"},
 		ReqIP:           map[string]string{"r1": "None", "r2": "None"},
+		ReqSpec:         map[string]int{"r1": 0, "r2": 0},
 		LockCursor:      make(map[string]bool),
 		ClaimedIPs:      make(map[string]bool),
 		PrevSpec:        map[string]int{"r1": 0, "r2": 0},
@@ -806,6 +1198,7 @@ func (b *BatchWatchdog) stageBatch(txID, origin, actionName string, batch Tracke
 	tx.Targets = make(map[string]bool)
 	tx.OpKind = map[string]string{"r1": "None", "r2": "None"}
 	tx.ReqIP = map[string]string{"r1": "None", "r2": "None"}
+	tx.ReqSpec = map[string]int{"r1": 0, "r2": 0}
 	tx.LockCursor = make(map[string]bool)
 	tx.ClaimedIPs = make(map[string]bool)
 	tx.Batch = batch
@@ -814,16 +1207,23 @@ func (b *BatchWatchdog) stageBatch(txID, origin, actionName string, batch Tracke
 	for _, m := range batch.Members {
 		tx.Targets[m.Name] = true
 		targetList = append(targetList, m.Name)
-		if m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+		switch m.Action {
+		case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
 			tx.OpKind[m.Name] = "Update"
 			tx.ReqIP[m.Name] = traceIPLabel(m.IP)
-		} else {
+			tx.ReqSpec[m.Name] = 2
+		case arkv1.OperationAction_OPERATION_ACTION_DELETE:
+			tx.OpKind[m.Name] = "Delete"
+			tx.ReqIP[m.Name] = "None"
+			tx.ReqSpec[m.Name] = 0
+		default:
 			tx.OpKind[m.Name] = "Create"
 			tx.ReqIP[m.Name] = traceIPLabel(m.IP)
+			tx.ReqSpec[m.Name] = 1
 		}
 	}
 	sort.Strings(targetList)
-	return b.emitTraceLocked(actionName, []any{txID, targetList, cloneStringMap(tx.OpKind), cloneStringMap(tx.ReqIP)})
+	return b.emitTraceLocked(actionName, []any{txID, targetList, cloneStringMap(tx.OpKind), cloneStringMap(tx.ReqIP), cloneIntMap(tx.ReqSpec)})
 }
 
 func (b *BatchWatchdog) ValidateGhostBlueprint(ctx context.Context, txID string) error {
@@ -939,6 +1339,18 @@ func (b *BatchWatchdog) abortLockConflictLocked(txID string, tx *batchTxState, r
 	if tx.GhostDraftID == "gd1" && b.ghostStatus == "InFlight" {
 		b.ghostStatus = "Issued"
 	}
+	tx.Origin = "None"
+	tx.Mode = "NONE"
+	tx.Actor = "None"
+	tx.SourceGhostID = "None"
+	tx.GhostDraftID = "None"
+	tx.GhostConfirmed = false
+	tx.ExpectedHead = -1
+	tx.Edited = false
+	tx.Targets = make(map[string]bool)
+	tx.OpKind = map[string]string{"r1": "None", "r2": "None"}
+	tx.ReqIP = map[string]string{"r1": "None", "r2": "None"}
+	tx.ReqSpec = map[string]int{"r1": 0, "r2": 0}
 	tx.Phase = "Aborted"
 	if err := b.emitTraceLocked("AbortOnLockOrPreFlightConflict", []any{txID, resource}); err != nil {
 		return err
@@ -1053,10 +1465,14 @@ func (b *BatchWatchdog) CommitBatchAndReleaseGitLease(ctx context.Context, txID 
 	}
 	tx.Phase = "CommittedUnwatched"
 	for r := range tx.Targets {
-		b.committed[r]++
+		b.resourceLastRev[r] = b.treeRev
+		b.committed[r] = tx.ReqSpec[r]
 		if tx.OpKind[r] == "Create" {
 			b.clusterState[r] = "Provisioning"
 			b.desiredIP[r] = tx.ReqIP[r]
+		} else if tx.OpKind[r] == "Delete" {
+			b.clusterState[r] = "Deleting"
+			b.desiredIP[r] = "None"
 		} else if tx.OpKind[r] == "Update" && tx.ReqIP[r] != "None" {
 			b.desiredIP[r] = tx.ReqIP[r]
 		}
@@ -1091,7 +1507,7 @@ func (b *BatchWatchdog) BatchFatalFailureTriggersRevert(txID string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	tx := b.txs[txID]
-	if tx == nil || tx.Phase != "Monitoring" {
+	if tx == nil || (tx.Phase != "Monitoring" && tx.Phase != "Degraded") {
 		return fmt.Errorf("tx %s not monitoring", txID)
 	}
 	tx.Phase = "Restoring"
@@ -1105,6 +1521,15 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 	if tx == nil || tx.Phase != "Restoring" || b.gitLease != "Free" {
 		return "", fmt.Errorf("tx %s cannot complete batch rollback", txID)
 	}
+	for r := range tx.Targets {
+		if b.resourceLastRev[r] != tx.CommitRev {
+			tx.Phase = "RollbackConflict"
+			if err := b.emitTraceLocked("CompleteBatchRollback", []any{txID}); err != nil {
+				return "", err
+			}
+			return "", ErrRollbackTargetDiverged
+		}
+	}
 
 	var rollbackRev string
 	if b.engine != nil {
@@ -1116,7 +1541,7 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 			if m.TenantID != "" {
 				primaryTenant = adapters.NormalizeTenant(m.TenantID)
 			}
-			if m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+			if m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE || m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 				p, err := adapters.ManifestPath(primaryTenant, m.Kind, m.Name)
 				if err != nil {
 					return "", err
@@ -1140,9 +1565,6 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 				return "", err
 			}
 			bundleOps = append(bundleOps, gitengine.BundleOp{DeleteDir: dir})
-			if b.store != nil && m.IP != "" {
-				b.store.ReleaseIP(m.IP, m.Name)
-			}
 			actions = append(actions, &arkv1.ActionItem{
 				ActionType: arkv1.ActionType_ACTION_TYPE_AUTO_REVERT,
 				BadgeLabel: "AUTO REVERT",
@@ -1153,19 +1575,32 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 			})
 		}
 
-		ev, rev, err := b.engine.CommitBundle(
+		ev, rev, _, err := b.engine.CommitWithLeaseCheck(
 			ctx,
 			"watchdog@ark",
 			"127.0.0.1",
 			primaryTenant,
+			"",
 			"Batch auto-revert "+tx.Batch.BatchID,
 			arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED,
 			"Provisioning failed; scoped forward rollback executed",
 			&arkv1.ValidationTiming{PreflightUs: 25, DryRunMs: 2, ReconcileMs: 2},
-			actions,
-			bundleOps,
+			nil,
+			func(_ string, currentFiles map[string][]byte, lastRevForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
+				if vErr := verifyRollbackTargets(tx.Batch.Members, tx.Batch.CommitRevID, currentFiles, lastRevForPath); vErr != nil {
+					return nil, vErr
+				}
+				return &gitengine.LeaseCommitResult{
+					Ops:     bundleOps,
+					Actions: actions,
+				}, nil
+			},
 		)
 		if err != nil {
+			if errors.Is(err, ErrRollbackTargetDiverged) {
+				tx.Phase = "RollbackConflict"
+				_ = b.emitTraceLocked("CompleteBatchRollback", []any{txID})
+			}
 			return "", err
 		}
 		rollbackRev = rev.Id
@@ -1177,28 +1612,96 @@ func (b *BatchWatchdog) CompleteBatchRollback(ctx context.Context, txID string) 
 	b.treeRev++
 	b.commitCount++
 	tx.RollbackCommitRev = b.treeRev
-	tx.Phase = "Reverted"
-	for ipLabel := range tx.ClaimedIPs {
-		b.ipLock[ipLabel] = "Free"
-	}
-	tx.ClaimedIPs = make(map[string]bool)
+	allConverged := len(tx.ClaimedIPs) == 0
 	for r := range tx.Targets {
-		if tx.OpKind[r] == "Create" {
-			b.clusterState[r] = "Deleted"
+		b.resourceLastRev[r] = b.treeRev
+		switch tx.OpKind[r] {
+		case "Create":
 			b.committed[r] = 0
 			b.desiredIP[r] = "None"
-			b.liveIP[r] = "None"
-		} else {
-			b.clusterState[r] = "Running"
+			if b.liveIP[r] == "None" {
+				b.clusterState[r] = "Absent"
+			} else {
+				b.clusterState[r] = "Deleting"
+			}
+			if b.liveIP[r] != "None" || b.clusterState[r] != "Deleted" {
+				allConverged = false
+			}
+		case "Delete":
 			b.committed[r] = tx.PrevSpec[r]
 			b.desiredIP[r] = tx.PrevIP[r]
+			if b.liveIP[r] == "None" {
+				b.clusterState[r] = "Provisioning"
+			} else {
+				b.clusterState[r] = "Running"
+			}
+			if b.liveIP[r] != b.desiredIP[r] || b.clusterState[r] != "Running" {
+				allConverged = false
+			}
+		default:
+			b.committed[r] = tx.PrevSpec[r]
+			b.desiredIP[r] = tx.PrevIP[r]
+			if b.clusterState[r] != "Degraded" {
+				b.clusterState[r] = "Running"
+			}
+			if b.liveIP[r] != b.desiredIP[r] || b.clusterState[r] != "Running" {
+				allConverged = false
+			}
 		}
+	}
+	if allConverged {
+		tx.Phase = "Reverted"
+	} else {
+		tx.Phase = "RollingBackRuntime"
 	}
 
 	if err := b.emitTraceLocked("CompleteBatchRollback", []any{txID}); err != nil {
 		return "", err
 	}
 	return rollbackRev, nil
+}
+
+func (b *BatchWatchdog) ObserveRollbackStop(txID, resource string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tx := b.txs[txID]
+	if tx == nil || tx.Phase != "RollingBackRuntime" || !tx.Targets[resource] {
+		return fmt.Errorf("tx %s cannot observe rollback stop for %s", txID, resource)
+	}
+	if tx.OpKind[resource] == "Create" {
+		b.clusterState[resource] = "Deleted"
+	} else {
+		b.clusterState[resource] = "Running"
+	}
+	b.liveIP[resource] = b.desiredIP[resource]
+	ipLabel := tx.ReqIP[resource]
+	if (tx.OpKind[resource] == "Create" || tx.OpKind[resource] == "Update") &&
+		tx.ClaimedIPs[ipLabel] && ipLabel != b.desiredIP[resource] && b.ipLock[ipLabel] == resource {
+		delete(tx.ClaimedIPs, ipLabel)
+		b.ipLock[ipLabel] = "Free"
+		if b.store != nil {
+			if m, ok := findBatchMember(tx.Batch.Members, resource); ok && m.IP != "" {
+				b.store.ReleaseIP(m.IP, m.Name)
+			}
+		}
+	}
+	allDone := len(tx.ClaimedIPs) == 0
+	if allDone {
+		for x := range tx.Targets {
+			wantCluster := "Running"
+			if tx.OpKind[x] == "Create" {
+				wantCluster = "Deleted"
+			}
+			if b.liveIP[x] != b.desiredIP[x] || b.clusterState[x] != wantCluster {
+				allDone = false
+				break
+			}
+		}
+	}
+	if allDone {
+		tx.Phase = "Reverted"
+	}
+	return b.emitTraceLocked("ObserveNicCutoverOrStop", []any{txID, resource})
 }
 
 func (b *BatchWatchdog) ensureTraceStartedLocked() error {
@@ -1264,6 +1767,7 @@ func (b *BatchWatchdog) emitTraceLocked(action string, params []any) error {
 		"liveIP":              cloneStringMap(b.liveIP),
 		"desiredIP":           cloneStringMap(b.desiredIP),
 		"committedSpec":       cloneIntMap(b.committed),
+		"resourceLastRev":     cloneIntMap(b.resourceLastRev),
 		"treeRev":             b.treeRev,
 		"commitCount":         b.commitCount,
 	}

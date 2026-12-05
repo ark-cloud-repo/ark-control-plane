@@ -186,7 +186,23 @@ func (e *Engine) lastCommitForPathLocked(filePath string) string {
 	}
 	curEntry, err := curTree.FindEntry(cleanPath)
 	if err != nil {
-		return ""
+		for {
+			if len(cur.ParentHashes) == 0 {
+				return ""
+			}
+			parent, pErr := e.repo.CommitObject(cur.ParentHashes[0])
+			if pErr != nil {
+				return ""
+			}
+			pTree, ptErr := parent.Tree()
+			if ptErr != nil {
+				return ""
+			}
+			if _, peErr := pTree.FindEntry(cleanPath); peErr == nil {
+				return cur.Hash.String()
+			}
+			cur = parent
+		}
 	}
 	for {
 		if len(cur.ParentHashes) == 0 {

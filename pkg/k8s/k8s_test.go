@@ -21,6 +21,8 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -217,13 +219,14 @@ func TestK8sLeaseAcquireReleaseAndExpiredTakeover(t *testing.T) {
 func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 	scheme := runtime.NewScheme()
 	gvrToListKind := map[schema.GroupVersionResource]string{
-		gvrVM:           "VirtualMachineList",
-		gvrPod:          "PodList",
-		gvrVpc:          "VpcList",
-		gvrSubnet:       "SubnetList",
-		gvrPVC:          "PersistentVolumeClaimList",
-		gvrNode:         "NodeList",
-		gvrStorageClass: "StorageClassList",
+		gvrVM:                "VirtualMachineList",
+		gvrPod:               "PodList",
+		gvrVpc:               "VpcList",
+		gvrSubnet:            "SubnetList",
+		gvrPVC:               "PersistentVolumeClaimList",
+		gvrNode:              "NodeList",
+		gvrStorageClass:      "StorageClassList",
+		gvrFluxKustomization: "KustomizationList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
@@ -401,6 +404,284 @@ func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 		_, ok := store.GetStoragePool("nfs-nas")
 		return !ok
 	})
+}
+
+func TestInformerPodReplacementDeleteProtectsPendingBatchIPs(t *testing.T) {
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvrVM:                "VirtualMachineList",
+		gvrPod:               "PodList",
+		gvrVpc:               "VpcList",
+		gvrSubnet:            "SubnetList",
+		gvrPVC:               "PersistentVolumeClaimList",
+		gvrNode:              "NodeList",
+		gvrStorageClass:      "StorageClassList",
+		gvrFluxKustomization: "KustomizationList",
+	}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+	syncer.SetBatchObserver(bw)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := syncer.Start(runCtx); err != nil {
+		t.Fatalf("syncer Start: %v", err)
+	}
+
+	oldPod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "pod-r1", "namespace": "prod-core"},
+		"spec":       map[string]any{"nodeName": "node-01", "containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}}},
+		"status":     map[string]any{"phase": "Running", "podIP": "10.20.1.71"},
+	}}
+	if _, err := dynClient.Resource(gvrPod).Namespace("prod-core").Create(runCtx, oldPod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create pod-r1: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, ok := store.GetWorkload("prod-core", "pod-r1")
+		return ok
+	})
+	if err := store.ReserveIP("10.20.1.71", "pod-r1"); err != nil {
+		t.Fatalf("ReserveIP prior pod-r1: %v", err)
+	}
+
+	priorYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_POD, "prod-core", "pod-r1", map[string]any{
+		"id": "pod-r1", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest prior: %v", err)
+	}
+	newYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_POD, "prod-core", "pod-r1", map[string]any{
+		"id": "pod-r1", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest new: %v", err)
+	}
+	pPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_POD, "pod-r1")
+	_, rev, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Update pod-r1 IP", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{{Path: pPath, Content: newYAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle: %v", err)
+	}
+	batchRes, err := store.ReserveBatchIPs(
+		[]cache.IPClaim{{IP: "10.20.1.72", OwnerID: "pod-r1"}},
+		[]cache.IPClaim{{IP: "10.20.1.71", OwnerID: "pod-r1"}},
+	)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-pod-replace",
+		TenantID:    "prod-core",
+		CommitRevID: rev.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-pod-upd",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+				Name:        "pod-r1",
+				OwnerID:     "pod-r1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP:          "10.20.1.72",
+				PriorIP:     "10.20.1.71",
+				PriorYAML:   priorYAML,
+			},
+		},
+	}, batchRes); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+
+	if err := dynClient.Resource(gvrPod).Namespace("prod-core").Delete(runCtx, "pod-r1", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete pod-r1 during replacement: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, ok := store.GetWorkload("prod-core", "pod-r1")
+		return !ok
+	})
+	if owner, ok := store.HasIP("10.20.1.71"); !ok || owner != "pod-r1" {
+		t.Fatalf("expected prior IP 10.20.1.71 protected during pod replacement delete, got (%q, %v)", owner, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.72"); !ok || owner != "pod-r1" {
+		t.Fatalf("expected new IP 10.20.1.72 protected during pod replacement delete, got (%q, %v)", owner, ok)
+	}
+
+	newPod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "pod-r1", "namespace": "prod-core"},
+		"spec":       map[string]any{"nodeName": "node-01", "containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}}},
+		"status":     map[string]any{"phase": "Running", "podIP": "10.20.1.72"},
+	}}
+	if _, err := dynClient.Resource(gvrPod).Namespace("prod-core").Create(runCtx, newPod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create replacement pod-r1: %v", err)
+	}
+	ks := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+		"kind":       "Kustomization",
+		"metadata":   map[string]any{"name": "ark-tenants", "namespace": "flux-system"},
+		"status": map[string]any{
+			"lastAppliedRevision": "main@sha1:" + rev.Id,
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True", "reason": "ReconciliationSucceeded"},
+			},
+		},
+	}}
+	if _, err := dynClient.Resource(gvrFluxKustomization).Namespace("flux-system").Create(runCtx, ks, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create flux kustomization: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, _, active := bw.ActiveBatch("batch-pod-replace")
+		rec, phase, ok := bw.ActiveBatch("batch-pod-replace")
+		return active && ok && rec.BatchID == "batch-pod-replace" && phase == "Done"
+	})
+	if owner, stillTaken := store.HasIP("10.20.1.71"); stillTaken {
+		t.Fatalf("expected retired prior IP 10.20.1.71 freed after settle, held by %s", owner)
+	}
+	if owner, ok := store.HasIP("10.20.1.72"); !ok || owner != "pod-r1" {
+		t.Fatalf("expected new IP 10.20.1.72 retained by pod-r1, got (%q, %v)", owner, ok)
+	}
+}
+
+func TestInformerFluxDegradedToFatalRollbackAndDelayedDelete(t *testing.T) {
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvrVM:                "VirtualMachineList",
+		gvrPod:               "PodList",
+		gvrVpc:               "VpcList",
+		gvrSubnet:            "SubnetList",
+		gvrPVC:               "PersistentVolumeClaimList",
+		gvrNode:              "NodeList",
+		gvrStorageClass:      "StorageClassList",
+		gvrFluxKustomization: "KustomizationList",
+	}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+	syncer.SetBatchObserver(bw)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := syncer.Start(runCtx); err != nil {
+		t.Fatalf("syncer Start: %v", err)
+	}
+
+	vmYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-r2", map[string]any{
+		"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest vm-r2: %v", err)
+	}
+	vmPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-r2")
+	_, rev, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Create vm-r2", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{{Path: vmPath, Content: vmYAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle: %v", err)
+	}
+	batchRes, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.72", OwnerID: "vm-r2"}}, nil)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-vm-rollback",
+		TenantID:    "prod-core",
+		CommitRevID: rev.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-vm-create",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-r2",
+				OwnerID:     "vm-r2",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.20.1.72",
+			},
+		},
+	}, batchRes); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+
+	vmObj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachine",
+		"metadata":   map[string]any{"name": "vm-r2", "namespace": "prod-core"},
+		"spec":       map[string]any{"vcpu": int64(2), "memory_mib": int64(2048)},
+		"status":     map[string]any{"printableStatus": "Starting"},
+	}}
+	if _, err := dynClient.Resource(gvrVM).Namespace("prod-core").Create(runCtx, vmObj, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create vm-r2: %v", err)
+	}
+
+	ks := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+		"kind":       "Kustomization",
+		"metadata":   map[string]any{"name": "ark-tenants", "namespace": "flux-system"},
+		"status": map[string]any{
+			"lastAttemptedRevision": "main@sha1:" + rev.Id,
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "False", "reason": "ReconciliationFailed", "message": "transient error"},
+			},
+		},
+	}}
+	if _, err := dynClient.Resource(gvrFluxKustomization).Namespace("flux-system").Create(runCtx, ks, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create flux ks degraded: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-vm-rollback")
+		return ok && phase == "Degraded"
+	})
+
+	ksFatal := ks.DeepCopy()
+	ksFatal.Object["status"] = map[string]any{
+		"lastAttemptedRevision": "main@sha1:" + rev.Id,
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "ApplyFailed"},
+			map[string]any{"type": "Stalled", "status": "True", "reason": "ApplyFailed"},
+		},
+	}
+	if _, err := dynClient.Resource(gvrFluxKustomization).Namespace("flux-system").Update(runCtx, ksFatal, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update flux ks fatal: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-vm-rollback")
+		return ok && phase == "RollingBackRuntime"
+	})
+	if owner, ok := store.HasIP("10.20.1.72"); !ok || owner != "vm-r2" {
+		t.Fatalf("expected 10.20.1.72 locked in RollingBackRuntime until vm-r2 delete observed, got (%q, %v)", owner, ok)
+	}
+
+	if err := dynClient.Resource(gvrVM).Namespace("prod-core").Delete(runCtx, "vm-r2", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete vm-r2: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-vm-rollback")
+		return ok && phase == "Reverted"
+	})
+	if owner, stillTaken := store.HasIP("10.20.1.72"); stillTaken {
+		t.Fatalf("expected 10.20.1.72 freed after vm-r2 deletion observed in Reverted, held by %s", owner)
+	}
 }
 
 func TestSubresourceDialer(t *testing.T) {

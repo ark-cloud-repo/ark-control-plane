@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
@@ -616,13 +618,15 @@ func TestPhase5TimeMachineSnapshotAndCherryPickRestore(t *testing.T) {
 			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.91"}},
 		}),
 	}
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+	delResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 		Comment:    "Delete vm-cp-target",
 		Operations: []*arkv1.TransactionOperation{deleteTargetOp},
-	})); err != nil {
+	}))
+	if err != nil {
 		t.Fatalf("commit delete vm-cp-target: %v", err)
 	}
+	delRev := delResp.Msg.Receipt.Revision.Id
 	regMu.Lock()
 	delBatchID := lastBatchID
 	regMu.Unlock()
@@ -636,12 +640,10 @@ func TestPhase5TimeMachineSnapshotAndCherryPickRestore(t *testing.T) {
 	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
 		t.Fatalf("expected CodeAlreadyExists while delete batch cutover unobserved, got %v", err)
 	}
-	if err := srv.BatchWatchdog().ObserveNicCutoverOrStop(ctx, delBatchID, "vm-cp-target"); err != nil {
-		t.Fatalf("ObserveNicCutoverOrStop delete batch: %v", err)
-	}
-	if err := srv.BatchWatchdog().SettleBatchReconcileSucceeded(ctx, delBatchID); err != nil {
-		t.Fatalf("SettleBatchReconcileSucceeded delete batch: %v", err)
-	}
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(srv.BatchWatchdog())
+	syncer.HandleVMDelete(makeVMUnstructured("prod-core", "vm-cp-target", "Stopped", 1, nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+delRev, "", true, false, "ReconciliationSucceeded"))
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 		Comment:    "Claim IP via vm-ip-thief",
@@ -1719,5 +1721,175 @@ func TestPhase5InsideLeaseHeadConcurrencyAbort(t *testing.T) {
 	}
 	if owner, taken := store.HasIP("10.20.2.142"); taken {
 		t.Fatalf("expected 10.20.2.142 released after RewireWorkloadNic abort, held by %s", owner)
+	}
+}
+
+func TestRollbackRefusesToOverwriteSubsequentTargetCommit(t *testing.T) {
+	ctx := context.Background()
+	srv, ts, _, eng := newPhase5HarnessWithServer(t)
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-conflict",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-conf-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-conflict",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-conflict", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("commit vm-conflict: %v", err)
+	}
+	c1Rev := c1Resp.Msg.Receipt.Revision.Id
+	syncer := k8s.NewClusterSyncer(nil, srv.store, "")
+	syncer.SetBatchObserver(srv.BatchWatchdog())
+	syncer.HandleVMUpsert(makeVMUnstructured("prod-core", "vm-conflict", "Running", 2, []string{"10.20.1.151"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
+
+	var failedBatchID string
+	var hookMu sync.Mutex
+	srv.BatchWatchdog().SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+		OnRegister: func(rec watchdog.PendingBatchRecord) {
+			hookMu.Lock()
+			failedBatchID = rec.BatchID
+			hookMu.Unlock()
+		},
+	})
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Update vm-conflict to vcpu=4",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-conf-u1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-conflict",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-conflict", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("commit update vm-conflict: %v", err)
+	}
+
+	newerManifest, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-conflict", map[string]any{
+		"id": "vm-conflict", "vcpu": 8, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest newer: %v", err)
+	}
+	targetPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-conflict")
+	if _, _, err := eng.CommitBundle(ctx, "operator@ark", "127.0.0.1", "prod-core", "Out-of-band operator update vcpu=8", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: targetPath, Content: newerManifest},
+	}); err != nil {
+		t.Fatalf("CommitBundle out-of-band: %v", err)
+	}
+
+	if err := srv.BatchWatchdog().TriggerBatchFatalRollback(failedBatchID); err != nil {
+		t.Fatalf("TriggerBatchFatalRollback: %v", err)
+	}
+	if _, err := srv.BatchWatchdog().CompleteRuntimeBatchRollback(ctx, failedBatchID); !errors.Is(err, watchdog.ErrRollbackTargetDiverged) {
+		t.Fatalf("expected ErrRollbackTargetDiverged, got %v", err)
+	}
+	if _, phase, ok := srv.BatchWatchdog().ActiveBatch(failedBatchID); !ok || phase != "RollbackConflict" {
+		t.Fatalf("expected phase RollbackConflict, got (%q, %v)", phase, ok)
+	}
+	files, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles: %v", err)
+	}
+	parsed, err := adapters.ParseManifest(files[targetPath])
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if vcpu, _ := parsed.Spec["vcpu"].(int); vcpu != 8 {
+		if fv, _ := parsed.Spec["vcpu"].(float64); int(fv) != 8 {
+			t.Fatalf("expected subsequent vcpu=8 manifest preserved, got %+v", parsed.Spec["vcpu"])
+		}
+	}
+}
+
+func TestGhostDraftStorePrunesExpiredRecordsAndDigestsAfterRetention(t *testing.T) {
+	store := newGhostDraftStore()
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	now := base
+	store.SetNowFunc(func() time.Time { return now })
+
+	op1 := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-gc-1",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-gc-1",
+		},
+	}
+	op2 := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-gc-2",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-gc-2",
+		},
+	}
+
+	draft1, _, err := store.Register("alice@ark.io", "prod-core", "head-1", op1, true)
+	if err != nil {
+		t.Fatalf("Register draft1: %v", err)
+	}
+	if _, err := store.Revalidate(draft1, "alice@ark.io", "prod-core", "head-1", arkv1.TransactionMode_TRANSACTION_MODE_STAGED, op2, true); err != nil {
+		t.Fatalf("Revalidate draft1: %v", err)
+	}
+	if _, gated := store.RequiresGhostGate("prod-core", op1); gated {
+		t.Fatal("expected old digest key cleared from activeDigests after Revalidate")
+	}
+	if drafts, digests := store.Stats(); drafts != 1 || digests != 1 {
+		t.Fatalf("expected (1, 1) after Revalidate, got (%d, %d)", drafts, digests)
+	}
+
+	now = base.Add(16 * time.Minute)
+	if err := store.BeginCommit(draft1, "alice@ark.io", arkv1.TransactionMode_TRANSACTION_MODE_STAGED, true, "head-1", op2); !errors.Is(err, ErrGhostExpired) {
+		t.Fatalf("expected ErrGhostExpired at +16m, got %v", err)
+	}
+	if drafts, digests := store.Stats(); drafts != 1 || digests != 1 {
+		t.Fatalf("expected expired draft still retained within replay window at +16m, got (%d, %d)", drafts, digests)
+	}
+
+	now = base.Add(31 * time.Minute)
+	if drafts, digests := store.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("expected expired draft and digest index pruned at +31m, got (%d, %d)", drafts, digests)
+	}
+
+	draft2, _, err := store.Register("alice@ark.io", "prod-core", "head-1", op1, true)
+	if err != nil {
+		t.Fatalf("Register draft2: %v", err)
+	}
+	if err := store.BeginCommit(draft2, "alice@ark.io", arkv1.TransactionMode_TRANSACTION_MODE_STAGED, true, "head-1", op1); err != nil {
+		t.Fatalf("BeginCommit draft2: %v", err)
+	}
+	store.CompleteCommit(draft2)
+	if drafts, digests := store.Stats(); drafts != 1 || digests != 0 {
+		t.Fatalf("expected consumed draft retained for replay protection and digest cleared, got (%d, %d)", drafts, digests)
+	}
+	if err := store.BeginCommit(draft2, "alice@ark.io", arkv1.TransactionMode_TRANSACTION_MODE_STAGED, true, "head-1", op1); !errors.Is(err, ErrGhostConsumed) {
+		t.Fatalf("expected ErrGhostConsumed during retention window, got %v", err)
+	}
+	now = base.Add(47 * time.Minute)
+	if drafts, digests := store.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("expected consumed draft pruned after retention window, got (%d, %d)", drafts, digests)
 	}
 }

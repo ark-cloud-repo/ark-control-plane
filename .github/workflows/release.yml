@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ark-cloud-repo/ark-planning
-          ref: ${{ github.event_name == 'pull_request' && '42340de5dd0f1170db83c6e12a4c691fd2f0c893' || 'main' }}
+          ref: ${{ github.event_name == 'pull_request' && '74941c47b94b7e1301b589f8ef341057c021e62e' || 'main' }}
           path: ark-planning
 
       - name: Setup Go

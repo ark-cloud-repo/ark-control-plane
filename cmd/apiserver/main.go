@@ -216,11 +216,20 @@ func main() {
 		}
 	}
 
+	val := validator.NewValidator(store, dryRunner)
+	bw := watchdog.NewBatchWatchdog(store, engine, val, nil)
+	if recovered, recErr := bw.RecoverPendingBatches(rootCtx); recErr != nil {
+		log.Printf("recover pending batches: %v", recErr)
+	} else if recovered > 0 {
+		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
+	}
+
 	nodeIP := ""
 	if *mode == "kubernetes" {
 		syncer := k8s.NewClusterSyncerWithDiscovery(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll)
+		syncer.SetBatchObserver(bw)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
-		if err := syncer.Start(syncCtx); err != nil {
+		if err := syncer.StartWithSyncTimeout(rootCtx, syncCtx); err != nil {
 			syncCancel()
 			log.Fatalf("start cluster syncer: %v", err)
 		}
@@ -278,13 +287,6 @@ func main() {
 	joinMgr := clusterjoin.NewManager(resolvedEP, resolvedJoinURL, caFingerprint)
 
 	origins := splitCSV(*corsOrigins)
-	val := validator.NewValidator(store, dryRunner)
-	bw := watchdog.NewBatchWatchdog(store, engine, val, nil)
-	if recovered, recErr := bw.RecoverPendingBatches(rootCtx); recErr != nil {
-		log.Printf("recover pending batches: %v", recErr)
-	} else if recovered > 0 {
-		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
-	}
 	upg := upgrade.NewManager(store, engine, nil)
 	proxy := consoleproxy.NewProxyWithOrigins(consoleSecret, store, dialer, origins)
 	var packetTracer nettrace.PacketTracer = nettrace.NewStandaloneSimulator(store)

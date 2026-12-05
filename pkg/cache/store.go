@@ -121,9 +121,41 @@ func (s *Store) ReleaseObservedPriorIP(ownerID, ip string) {
 }
 
 func (s *Store) ReleaseObservedWorkloadIPs(ownerID, name string) {
-	s.ReleaseIPsByOwner(ownerID)
-	if name != "" && name != ownerID {
-		s.ReleaseIPsByOwner(name)
+	s.ReleaseUnprotectedWorkloadIPs(ownerID, name, nil)
+}
+
+func (s *Store) ReleaseUnprotectedWorkloadIPs(ownerID, name string, isProtected func(ip string) bool) {
+	if ownerID == "" && name == "" {
+		return
+	}
+	s.ipMu.Lock()
+	var candidates []string
+	for ip, lockedOwner := range s.ipLocks {
+		if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+			candidates = append(candidates, ip)
+		}
+	}
+	s.ipMu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+	var toDelete []string
+	for _, ip := range candidates {
+		if isProtected == nil || !isProtected(ip) {
+			toDelete = append(toDelete, ip)
+		}
+	}
+	if len(toDelete) == 0 {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	for _, ip := range toDelete {
+		if lockedOwner, ok := s.ipLocks[ip]; ok {
+			if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+				delete(s.ipLocks, ip)
+			}
+		}
 	}
 }
 

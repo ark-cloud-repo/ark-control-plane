@@ -17,7 +17,10 @@ import (
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 )
 
-const ghostDraftTTL = 15 * time.Minute
+const (
+	ghostDraftTTL        = 15 * time.Minute
+	ghostReplayRetention = 15 * time.Minute
+)
 
 type GhostDraftStatus string
 
@@ -52,7 +55,9 @@ type ghostDraftRecord struct {
 	HeadRevisionID   string
 	DryRunPassed     bool
 	ExpiresAt        time.Time
+	ConsumedAt       time.Time
 	Status           GhostDraftStatus
+	DigestKeys       map[string]struct{}
 }
 
 type GhostDraftStore struct {
@@ -128,6 +133,41 @@ func CanonicalOperationsDigest(ops []*arkv1.TransactionOperation) (string, error
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
+func (g *GhostDraftStore) pruneLocked(now time.Time) {
+	for k, rec := range g.drafts {
+		if rec.Status == GhostDraftIssued && now.After(rec.ExpiresAt) {
+			rec.Status = GhostDraftExpired
+		}
+		expiredPastRetention := rec.Status == GhostDraftExpired && !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt.Add(ghostReplayRetention))
+		consumedPastRetention := rec.Status == GhostDraftConsumed && !rec.ConsumedAt.IsZero() && now.After(rec.ConsumedAt.Add(ghostReplayRetention))
+		if expiredPastRetention || consumedPastRetention {
+			g.deleteDigestKeysLocked(rec)
+			delete(g.drafts, k)
+		}
+	}
+}
+
+func (g *GhostDraftStore) deleteDigestKeysLocked(rec *ghostDraftRecord) {
+	for dk := range rec.DigestKeys {
+		if g.activeDigests[dk] == rec.DraftID {
+			delete(g.activeDigests, dk)
+		}
+	}
+	rec.DigestKeys = nil
+	for dk, did := range g.activeDigests {
+		if did == rec.DraftID {
+			delete(g.activeDigests, dk)
+		}
+	}
+}
+
+func (g *GhostDraftStore) Stats() (int, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pruneLocked(g.nowFn())
+	return len(g.drafts), len(g.activeDigests)
+}
+
 func (g *GhostDraftStore) Register(
 	actor, tenant, headRev string,
 	ops []*arkv1.TransactionOperation,
@@ -148,18 +188,8 @@ func (g *GhostDraftStore) Register(
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.nowFn()
-	for k, rec := range g.drafts {
-		if rec.Status == GhostDraftConsumed {
-			for dk, did := range g.activeDigests {
-				if did == rec.DraftID || did == k {
-					delete(g.activeDigests, dk)
-				}
-			}
-			delete(g.drafts, k)
-		} else if now.After(rec.ExpiresAt) {
-			rec.Status = GhostDraftExpired
-		}
-	}
+	g.pruneLocked(now)
+	dk := ghostDigestKey(normTenant, digest)
 	g.drafts[id] = &ghostDraftRecord{
 		DraftID:          id,
 		TenantID:         normTenant,
@@ -169,8 +199,9 @@ func (g *GhostDraftStore) Register(
 		DryRunPassed:     dryRunPassed,
 		ExpiresAt:        now.Add(ghostDraftTTL),
 		Status:           GhostDraftIssued,
+		DigestKeys:       map[string]struct{}{dk: {}},
 	}
-	g.activeDigests[ghostDigestKey(normTenant, digest)] = id
+	g.activeDigests[dk] = id
 	return id, digest, nil
 }
 
@@ -195,11 +226,12 @@ func (g *GhostDraftStore) Revalidate(
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.nowFn()
+	g.pruneLocked(now)
 	rec, ok := g.drafts[draftID]
 	if !ok {
 		return "", fmt.Errorf("%w: %q", ErrGhostUnknown, draftID)
 	}
-	now := g.nowFn()
 	if rec.Status == GhostDraftExpired || now.After(rec.ExpiresAt) {
 		rec.Status = GhostDraftExpired
 		return "", fmt.Errorf("%w: %q", ErrGhostExpired, draftID)
@@ -216,10 +248,13 @@ func (g *GhostDraftStore) Revalidate(
 	if rec.TenantID != reqTenant {
 		return "", fmt.Errorf("%w: expected %s, got %s", ErrGhostWrongTenant, rec.TenantID, reqTenant)
 	}
+	g.deleteDigestKeysLocked(rec)
+	newKey := ghostDigestKey(rec.TenantID, newDigest)
 	rec.OperationsDigest = newDigest
 	rec.HeadRevisionID = headRev
 	rec.DryRunPassed = dryRunPassed
-	g.activeDigests[ghostDigestKey(rec.TenantID, newDigest)] = rec.DraftID
+	rec.DigestKeys = map[string]struct{}{newKey: {}}
+	g.activeDigests[newKey] = rec.DraftID
 	return newDigest, nil
 }
 
@@ -236,6 +271,7 @@ func (g *GhostDraftStore) RequiresGhostGate(tenant string, ops []*arkv1.Transact
 	normTenant, _ := singleGhostOpsTenant(ops, tenant)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.pruneLocked(g.nowFn())
 	id, ok := g.activeDigests[ghostDigestKey(normTenant, digest)]
 	return id, ok
 }
@@ -268,11 +304,12 @@ func (g *GhostDraftStore) BeginCommit(
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.nowFn()
+	g.pruneLocked(now)
 	rec, ok := g.drafts[draftID]
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrGhostUnknown, draftID)
 	}
-	now := g.nowFn()
 	if rec.Status == GhostDraftExpired || now.After(rec.ExpiresAt) {
 		rec.Status = GhostDraftExpired
 		return fmt.Errorf("%w: %q", ErrGhostExpired, draftID)
@@ -308,16 +345,15 @@ func (g *GhostDraftStore) CompleteCommit(draftID string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now := g.nowFn()
+	g.pruneLocked(now)
 	rec, ok := g.drafts[draftID]
 	if !ok {
 		return
 	}
 	rec.Status = GhostDraftConsumed
-	for dk, did := range g.activeDigests {
-		if did == rec.DraftID {
-			delete(g.activeDigests, dk)
-		}
-	}
+	rec.ConsumedAt = now
+	g.deleteDigestKeysLocked(rec)
 }
 
 func (g *GhostDraftStore) AbortCommit(draftID string) {
