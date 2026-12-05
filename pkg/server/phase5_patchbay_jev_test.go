@@ -1267,7 +1267,19 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 	updatedWL, _ := store.GetWorkload("prod-core", "vm-gpu-preserve")
 	curRev := updatedWL.GetRevision().GetId()
 
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+	noWatchdogSrv := NewServerWithOptions(
+		store,
+		eng,
+		validator.NewValidator(store, validator.StandaloneDryRunner{}),
+		upgrade.NewManager(store, eng, nil),
+		nil,
+		ServerOptions{DisableBatchWatchdog: true},
+	)
+	noWatchdogTS := httptest.NewServer(noWatchdogSrv.Handler())
+	t.Cleanup(noWatchdogTS.Close)
+	noWatchdogTxClient := arkv1connect.NewTransactionServiceClient(noWatchdogTS.Client(), noWatchdogTS.URL)
+
+	if _, err := noWatchdogTxClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 		Comment: "PatchUpdate changing NIC IP without BatchWatchdog",
 		Operations: []*arkv1.TransactionOperation{
@@ -1308,7 +1320,7 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 		t.Fatal("new IP 10.20.2.88 must not be reserved when PatchUpdate is blocked without Watchdog")
 	}
 
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+	if _, err := noWatchdogTxClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 		Comment: "Full-replacement UPDATE dropping NIC without BatchWatchdog",
 		Operations: []*arkv1.TransactionOperation{

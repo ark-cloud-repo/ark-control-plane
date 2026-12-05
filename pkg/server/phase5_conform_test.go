@@ -226,6 +226,7 @@ type stagedRPCTraceBridge struct {
 	txCommitRev   map[string]int
 	txRollback    map[string]int
 	txEdited      map[string]bool
+	stagedVal     map[string]bool
 	clusterState  map[string]string
 	liveIP        map[string]string
 	desiredIP     map[string]string
@@ -255,6 +256,7 @@ func newStagedRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Sto
 		txCommitRev:   map[string]int{"tx1": 0, "tx2": 0},
 		txRollback:    map[string]int{"tx1": 0, "tx2": 0},
 		txEdited:      map[string]bool{"tx1": false, "tx2": false},
+		stagedVal:     map[string]bool{"tx1": false, "tx2": false},
 		clusterState:  map[string]string{"r1": "Absent", "r2": "Absent"},
 		liveIP:        map[string]string{"r1": "None", "r2": "None"},
 		desiredIP:     map[string]string{"r1": "None", "r2": "None"},
@@ -425,6 +427,7 @@ func (b *stagedRPCTraceBridge) recordClientEditCart(tx string, ops []*arkv1.Tran
 	b.ghostConf[tx] = false
 	b.txExpHead[tx] = -1
 	b.txEdited[tx] = true
+	b.stagedVal[tx] = false
 	b.txReqSpec[tx] = cloneIntMap(specMap)
 	b.record("EditDraftCart", []any{tx, targets, opMap, ipMap, specMap}, map[string]any{
 		"txSourceGhostID":   cloneStrMap(b.txSourceG),
@@ -453,6 +456,7 @@ func (b *stagedRPCTraceBridge) recordClientStageUserCart(tx string, ops []*arkv1
 	b.txCommitRev[tx] = 0
 	b.txRollback[tx] = 0
 	b.txEdited[tx] = false
+	b.stagedVal[tx] = false
 	b.txReqSpec[tx] = cloneIntMap(specMap)
 	b.record("StageUserCart", []any{tx, targets, opMap, ipMap, specMap}, map[string]any{
 		"txOrigin":        cloneStrMap(b.txOrigin),
@@ -463,7 +467,7 @@ func (b *stagedRPCTraceBridge) recordClientStageUserCart(tx string, ops []*arkv1
 		"txSourceGhostID": cloneStrMap(b.txSourceG),
 		"ghostDraftID":    cloneStrMap(b.ghostDraft),
 		"ghostConfirmed":  cloneBoolMap(b.ghostConf),
-		"stagedValidated": map[string]bool{"tx1": false, "tx2": false},
+		"stagedValidated": cloneBoolMap(b.stagedVal),
 		"txReqSpec":       b.txReqSpecSnapshot(),
 		"txExpectedHead":  cloneIntMap(b.txExpHead),
 		"txCommitRev":     cloneIntMap(b.txCommitRev),
@@ -476,8 +480,9 @@ func (b *stagedRPCTraceBridge) recordClientValidateUserCart(tx string, headRev s
 	defer b.mu.Unlock()
 	h := b.revMap[headRev]
 	b.txExpHead[tx] = h
+	b.stagedVal[tx] = true
 	b.record("ValidateUserStagedCart", []any{tx}, map[string]any{
-		"stagedValidated": map[string]bool{"tx1": false, "tx2": true},
+		"stagedValidated": cloneBoolMap(b.stagedVal),
 		"txExpectedHead":  cloneIntMap(b.txExpHead),
 	})
 }
@@ -625,6 +630,7 @@ func (b *stagedRPCTraceBridge) OnAbortGitCommitFailure(batchID string) {
 	tx := b.txForBatchLocked(batchID)
 	delete(b.batchToTx, batchID)
 	b.ghostConf[tx] = false
+	b.stagedVal[tx] = false
 	b.txPhase[tx] = "Drafting"
 	b.record("AbortGitCommitFailure", []any{tx}, map[string]any{
 		"gitLease":       "Free",
@@ -712,6 +718,9 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 		OnRecover: func(rec watchdog.PendingBatchRecord) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if rec.Phase == "RollingBackRuntime" {
+				return
+			}
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.txPhase[tx] = "Monitoring"
 			b.record("PostCommitCrashRecover", []any{tx}, map[string]any{
@@ -773,6 +782,7 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.txPhase[tx] = "Done"
 			b.txEdited[tx] = false
+			b.stagedVal[tx] = false
 			if b.ghostDraft[tx] == "None" {
 				b.txOrigin[tx] = "None"
 				b.txMode[tx] = "NONE"
@@ -2450,6 +2460,495 @@ func TestRealRPCCherryPickConformRestartDuringRollingBackRuntime(t *testing.T) {
 		t,
 		"../../../ark-planning/specs/tla/CherryPickRestore.cfg",
 		"../../../ark-planning/specs/tla/CherryPickRestore.tla",
+		tracePath,
+	)
+}
+
+type blockingRollbackLease struct {
+	inner         *gitengine.MutexLease
+	mu            sync.Mutex
+	armBlockNext  bool
+	acquireCalled chan struct{}
+	unblockCh     chan struct{}
+}
+
+func newBlockingRollbackLease() *blockingRollbackLease {
+	return &blockingRollbackLease{
+		inner:         gitengine.NewMutexLease(),
+		acquireCalled: make(chan struct{}),
+		unblockCh:     make(chan struct{}),
+	}
+}
+
+func (l *blockingRollbackLease) ArmBlockNext() {
+	l.mu.Lock()
+	l.armBlockNext = true
+	l.mu.Unlock()
+}
+
+func (l *blockingRollbackLease) Acquire(ctx context.Context) error {
+	l.mu.Lock()
+	block := l.armBlockNext
+	if block {
+		l.armBlockNext = false
+	}
+	l.mu.Unlock()
+	if block {
+		close(l.acquireCalled)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-l.unblockCh:
+		}
+	}
+	return l.inner.Acquire(ctx)
+}
+
+func (l *blockingRollbackLease) Release(ctx context.Context) error {
+	return l.inner.Release(ctx)
+}
+
+func TestRealRPCStagedConformConcurrentRollbackEventsNoConflict(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_staged_concurrent_rollback.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	lease := newBlockingRollbackLease()
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), lease)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+	bridge := newStagedRPCTraceBridge(t, rec, store, seedHead)
+
+	var conflictMu sync.Mutex
+	var conflicts []string
+	hooks := bridge.watchdogHooks()
+	origConflict := hooks.OnRollbackConflict
+	hooks.OnRollbackConflict = func(rec watchdog.PendingBatchRecord, reason string) {
+		conflictMu.Lock()
+		conflicts = append(conflicts, reason)
+		conflictMu.Unlock()
+		if origConflict != nil {
+			origConflict(rec, reason)
+		}
+	}
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	bw.SetRuntimeHooks(hooks)
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:  bw,
+		StagedObserver: bridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	ops := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-conc-c1",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-r1",
+			Spec: makeStruct(t, map[string]any{
+				"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+				"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+			}),
+		},
+	}
+	bridge.recordClientStageUserCart("tx1", ops)
+	valReq := connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Validate concurrent rollback batch",
+		Operations: ops,
+	})
+	valReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	valResp, err := txClient.ValidateTransaction(ctx, valReq)
+	if err != nil || !valResp.Msg.Valid {
+		t.Fatalf("ValidateTransaction: (%+v, %v)", valResp, err)
+	}
+	bridge.recordClientValidateUserCart("tx1", valResp.Msg.HeadRevisionId)
+
+	cReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Commit concurrent rollback batch",
+		Operations:             ops,
+		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
+	})
+	cReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	cResp, err := txClient.CommitTransaction(ctx, cReq)
+	if err != nil {
+		t.Fatalf("CommitTransaction: %v", err)
+	}
+	cRev := cResp.Msg.Receipt.Revision.Id
+	batchID := bridge.lastBatchID
+
+	actsBefore, err := eng.ListActivities("prod-core", "", arkv1.ActionType_ACTION_TYPE_UNSPECIFIED, 20)
+	if err != nil {
+		t.Fatalf("ListActivities before rollback: %v", err)
+	}
+
+	lease.ArmBlockNext()
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+cRev, false, true, "ApplyFailed"))
+	}()
+
+	<-lease.acquireCalled
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-conc-1", "Failed", nil))
+	}()
+	go func() {
+		defer wg.Done()
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+cRev, false, true, "ApplyFailed"))
+	}()
+	wg.Wait()
+
+	if _, phase, ok := bw.ActiveBatch(batchID); !ok || phase != "Restoring" {
+		t.Fatalf("expected Restoring while rollback lease held, got (%q, %v)", phase, ok)
+	}
+
+	close(lease.unblockCh)
+	<-doneA
+
+	conflictMu.Lock()
+	if len(conflicts) != 0 {
+		conflictMu.Unlock()
+		t.Fatalf("unexpected rollback conflicts: %v", conflicts)
+	}
+	conflictMu.Unlock()
+
+	batchRec, phase, ok := bw.ActiveBatch(batchID)
+	if !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime after lease release, got (%q, %v)", phase, ok)
+	}
+	rollbackRev := batchRec.RollbackRevID
+	attempts, lastErr, hasRB := bw.RollbackStatus(batchID)
+	if !hasRB || rollbackRev == "" || attempts != 0 || lastErr != "" {
+		t.Fatalf("unexpected rollback status = (rev=%q, attempts=%d, err=%q, ok=%v)", rollbackRev, attempts, lastErr, hasRB)
+	}
+	headAfterRollback, err := eng.HeadRevision()
+	if err != nil || headAfterRollback != rollbackRev {
+		t.Fatalf("HeadRevision = (%q, %v), want %q", headAfterRollback, err, rollbackRev)
+	}
+	actsAfter, err := eng.ListActivities("prod-core", "", arkv1.ActionType_ACTION_TYPE_UNSPECIFIED, 20)
+	if err != nil {
+		t.Fatalf("ListActivities after rollback: %v", err)
+	}
+	if len(actsAfter) != len(actsBefore)+1 {
+		t.Fatalf("expected single rollback commit (%d -> %d), got %d", len(actsBefore), len(actsBefore)+1, len(actsAfter))
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rollbackRev, "", true, false, "ReconciliationSucceeded"))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-conc-1", "Failed", nil))
+	syncer.HandleVMDelete(makeVMCR("prod-core", "vm-r1", "Stopped", 2))
+
+	if _, phase, ok := bw.ActiveBatch(batchID); !ok || phase != "Reverted" {
+		t.Fatalf("expected Reverted after VMI exit and Flux rollback ready, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected IP 10.20.1.71 released, held by %s", owner)
+	}
+	unsettled, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(unsettled) != 0 {
+		t.Fatalf("ListUnsettledPendingBatches = (%d, %v), want (0, nil)", len(unsettled), err)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
+		"../../../ark-planning/specs/tla/StagedTransaction.tla",
+		tracePath,
+	)
+}
+
+func TestRealRPCStagedConformRollbackNeverCreatedTarget(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_staged_never_created.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+	bridge := newStagedRPCTraceBridge(t, rec, store, seedHead)
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	bw.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:  bw,
+		StagedObserver: bridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	ops := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-never-c1",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-r1",
+			Spec: makeStruct(t, map[string]any{
+				"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+				"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+			}),
+		},
+	}
+	bridge.recordClientStageUserCart("tx1", ops)
+	valReq := connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Validate never-created create batch",
+		Operations: ops,
+	})
+	valReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	valResp, err := txClient.ValidateTransaction(ctx, valReq)
+	if err != nil || !valResp.Msg.Valid {
+		t.Fatalf("ValidateTransaction: (%+v, %v)", valResp, err)
+	}
+	bridge.recordClientValidateUserCart("tx1", valResp.Msg.HeadRevisionId)
+
+	cReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Commit never-created create batch",
+		Operations:             ops,
+		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
+	})
+	cReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	cResp, err := txClient.CommitTransaction(ctx, cReq)
+	if err != nil {
+		t.Fatalf("CommitTransaction: %v", err)
+	}
+	cRev := cResp.Msg.Receipt.Revision.Id
+	batchID := bridge.lastBatchID
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+cRev, false, true, "ApplyFailed"))
+	batchRec, phase, ok := bw.ActiveBatch(batchID)
+	if !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime after fatal trigger, got (%q, %v)", phase, ok)
+	}
+	rollbackRev := batchRec.RollbackRevID
+	if rollbackRev == "" {
+		t.Fatal("expected rollback revision")
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected candidate IP 10.20.1.71 held before Flux Ready at rollbackRev, got (%q, %v)", owner, taken)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rollbackRev, "", true, false, "ReconciliationSucceeded"))
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected candidate IP 10.20.1.71 held before informer initial sync, got (%q, %v)", owner, taken)
+	}
+
+	syncer.HandleInitialSyncComplete(ctx)
+	if _, phase, ok := bw.ActiveBatch(batchID); !ok || phase != "Reverted" {
+		t.Fatalf("expected Reverted after Flux Ready and HandleInitialSyncComplete, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected candidate IP 10.20.1.71 freed after settle, held by %s", owner)
+	}
+	unsettled, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(unsettled) != 0 {
+		t.Fatalf("ListUnsettledPendingBatches = (%d, %v), want (0, nil)", len(unsettled), err)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
+		"../../../ark-planning/specs/tla/StagedTransaction.tla",
+		tracePath,
+	)
+}
+
+func TestRealRPCStagedConformRestartRollbackTargetDeletedOffline(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "state.git")
+	tracePath := filepath.Join(tmpDir, "rpc_staged_restart_offline_delete.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng1, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare eng1: %v", err)
+	}
+	store1 := cache.NewStore(true)
+	if err := store1.Seed(ctx, eng1); err != nil {
+		t.Fatalf("Seed eng1: %v", err)
+	}
+	seedHead, err := eng1.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision eng1: %v", err)
+	}
+	bridge := newStagedRPCTraceBridge(t, rec, store1, seedHead)
+
+	val1 := validator.NewValidator(store1, validator.StandaloneDryRunner{})
+	bw1 := watchdog.NewBatchWatchdog(store1, eng1, val1, nil)
+	bw1.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer1 := k8s.NewClusterSyncer(nil, store1, "")
+	syncer1.SetBatchObserver(bw1)
+	srv1 := NewServerWithOptions(store1, eng1, val1, upgrade.NewManager(store1, eng1, nil), nil, ServerOptions{
+		BatchWatchdog:  bw1,
+		StagedObserver: bridge,
+	})
+	ts1 := httptest.NewServer(srv1.Handler())
+	defer ts1.Close()
+
+	txClient1 := arkv1connect.NewTransactionServiceClient(ts1.Client(), ts1.URL)
+	ops := []*arkv1.TransactionOperation{
+		{
+			OperationId: "op-off-c1",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "prod-core",
+			TargetName:  "vm-r1",
+			Spec: makeStruct(t, map[string]any{
+				"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+				"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+			}),
+		},
+	}
+	bridge.recordClientStageUserCart("tx1", ops)
+	valReq := connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Validate create before offline rollback restart",
+		Operations: ops,
+	})
+	valReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	valResp, err := txClient1.ValidateTransaction(ctx, valReq)
+	if err != nil || !valResp.Msg.Valid {
+		t.Fatalf("ValidateTransaction: (%+v, %v)", valResp, err)
+	}
+	bridge.recordClientValidateUserCart("tx1", valResp.Msg.HeadRevisionId)
+
+	cReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Commit create before offline rollback restart",
+		Operations:             ops,
+		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
+	})
+	cReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	cResp, err := txClient1.CommitTransaction(ctx, cReq)
+	if err != nil {
+		t.Fatalf("CommitTransaction: %v", err)
+	}
+	cRev := cResp.Msg.Receipt.Revision.Id
+	batchID := bridge.lastBatchID
+
+	syncer1.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer1.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-off-1", "Running", []string{"10.20.1.71"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+cRev, false, true, "ApplyFailed"))
+	batchRec, phase, ok := bw1.ActiveBatch(batchID)
+	if !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime before restart, got (%q, %v)", phase, ok)
+	}
+	rollbackRev := batchRec.RollbackRevID
+	if rollbackRev == "" {
+		t.Fatal("expected rollback revision before restart")
+	}
+
+	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare eng2: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	files2, err := eng2.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles eng2: %v", err)
+	}
+	head2, err := eng2.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision eng2: %v", err)
+	}
+	store2.SyncFromGitTree(files2, &arkv1.RevisionRef{Id: head2})
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	bridge.mu.Lock()
+	bridge.store = store2
+	bridge.mu.Unlock()
+	bw2.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer2 := k8s.NewClusterSyncer(nil, store2, "")
+	syncer2.SetBatchObserver(bw2)
+
+	recovered, err := bw2.RecoverPendingBatches(ctx)
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverPendingBatches = (%d, %v), want (1, nil)", recovered, err)
+	}
+	if _, phase, ok := bw2.ActiveBatch(batchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime after restart recovery, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected candidate IP 10.20.1.71 held before informer sync and Flux Ready, got (%q, %v)", owner, taken)
+	}
+
+	syncer2.HandleInitialSyncComplete(ctx)
+	if _, phase, ok := bw2.ActiveBatch(batchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime before Flux Ready at rollbackRev, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected candidate IP 10.20.1.71 held before Flux Ready at rollbackRev, got (%q, %v)", owner, taken)
+	}
+
+	syncer2.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rollbackRev, "", true, false, "ReconciliationSucceeded"))
+	if _, phase, ok := bw2.ActiveBatch(batchID); !ok || phase != "Reverted" {
+		t.Fatalf("expected Reverted after informer sync and Flux rollback Ready, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected candidate IP 10.20.1.71 freed after offline delete rollback settle, held by %s", owner)
+	}
+	unsettled, err := eng2.ListUnsettledPendingBatches()
+	if err != nil || len(unsettled) != 0 {
+		t.Fatalf("ListUnsettledPendingBatches = (%d, %v), want (0, nil)", len(unsettled), err)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
+		"../../../ark-planning/specs/tla/StagedTransaction.tla",
 		tracePath,
 	)
 }

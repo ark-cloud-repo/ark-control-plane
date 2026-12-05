@@ -52,6 +52,7 @@ type ServerOptions struct {
 	PacketTracer                nettrace.PacketTracer
 	JevBridge                   *jevbridge.Client
 	BatchWatchdog               *watchdog.BatchWatchdog
+	DisableBatchWatchdog        bool
 	StagedObserver              StagedTraceObserver
 	CherryPickObserver          CherryPickTraceObserver
 	SimulateCrashBeforeWatchdog bool
@@ -89,7 +90,7 @@ func NewServerWithOptions(
 	opts ServerOptions,
 ) *Server {
 	bw := opts.BatchWatchdog
-	if bw == nil {
+	if bw == nil && !opts.DisableBatchWatchdog {
 		bw = watchdog.NewBatchWatchdog(store, engine, val, nil)
 	}
 	crashFlag := &atomic.Bool{}

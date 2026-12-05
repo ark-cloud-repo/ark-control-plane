@@ -49,6 +49,7 @@ type launcherPodEntry struct {
 
 type vmRuntimeState struct {
 	ownerID        string
+	vmPresent      bool
 	vmDeleted      bool
 	everHadRuntime bool
 	vmis           map[string]vmiLiveEntry
@@ -64,18 +65,31 @@ type ClusterSyncer struct {
 	fluxFactory      dynamicinformer.DynamicSharedInformerFactory
 	store            *cache.Store
 	synced           []k8scache.InformerSynced
+	vmSynced         k8scache.InformerSynced
+	vmiSynced        k8scache.InformerSynced
+	podSynced        k8scache.InformerSynced
+	syncOverrideSet  bool
+	vmSyncedManual   bool
+	vmiSyncedManual  bool
+	podSyncedManual  bool
 	mu               sync.Mutex
 	extraFactory     dynamicinformer.DynamicSharedInformerFactory
 	extraFluxFactory dynamicinformer.DynamicSharedInformerFactory
 	pendingCRDs      []string
 	batchObserver    watchdog.RuntimeEventObserver
 	vmRuntime        map[string]*vmRuntimeState
+	podRuntime       map[string]bool
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.batchObserver = obs
+	s.mu.Unlock()
+	if setter, ok := obs.(interface {
+		SetRuntimePresenceChecker(watchdog.RuntimePresenceChecker)
+	}); ok {
+		setter.SetRuntimePresenceChecker(s)
+	}
 }
 
 func (s *ClusterSyncer) getBatchObserver() watchdog.RuntimeEventObserver {
@@ -91,6 +105,7 @@ func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace st
 		fluxNamespace: DefaultFluxNamespace,
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
+		podRuntime:    make(map[string]bool),
 	}
 	if client == nil {
 		return s
@@ -136,6 +151,7 @@ func NewClusterSyncerWithFluxNamespace(
 		factory:       factory,
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
+		podRuntime:    make(map[string]bool),
 	}
 
 	s.registerCore(factory)
@@ -202,6 +218,14 @@ func (s *ClusterSyncer) register(
 	})
 	s.mu.Lock()
 	s.synced = append(s.synced, inf.HasSynced)
+	switch gvr {
+	case gvrVM:
+		s.vmSynced = inf.HasSynced
+	case gvrVMI:
+		s.vmiSynced = inf.HasSynced
+	case gvrPod:
+		s.podSynced = inf.HasSynced
+	}
 	s.mu.Unlock()
 }
 
@@ -223,10 +247,90 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		}
 		return fmt.Errorf("failed to sync cluster informers")
 	}
+	if obs := s.getBatchObserver(); obs != nil {
+		obs.OnRuntimeSyncComplete(runCtx)
+	}
 	if len(s.pendingCRDs) > 0 && s.disc != nil {
 		go s.watchPendingCRDs(runCtx)
 	}
 	return nil
+}
+
+func (s *ClusterSyncer) SetSyncedStateForTest(vmSynced, vmiSynced, podSynced bool) {
+	s.mu.Lock()
+	s.syncOverrideSet = true
+	s.vmSyncedManual = vmSynced
+	s.vmiSyncedManual = vmiSynced
+	s.podSyncedManual = podSynced
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) HandleInitialSyncComplete(ctx context.Context) {
+	s.SetSyncedStateForTest(true, true, true)
+	if obs := s.getBatchObserver(); obs != nil {
+		obs.OnRuntimeSyncComplete(ctx)
+	}
+}
+
+func (s *ClusterSyncer) HasSyncedForKind(kind arkv1.ResourceKind) bool {
+	s.mu.Lock()
+	override := s.syncOverrideSet
+	vmMan, vmiMan, podMan := s.vmSyncedManual, s.vmiSyncedManual, s.podSyncedManual
+	vmFn, vmiFn, podFn := s.vmSynced, s.vmiSynced, s.podSynced
+	hasClient := s.client != nil
+	s.mu.Unlock()
+
+	if override {
+		switch kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+			return vmMan && vmiMan && podMan
+		case arkv1.ResourceKind_RESOURCE_KIND_POD:
+			return podMan
+		default:
+			return true
+		}
+	}
+	if !hasClient {
+		return false
+	}
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+		return vmFn != nil && vmiFn != nil && podFn != nil && vmFn() && vmiFn() && podFn()
+	case arkv1.ResourceKind_RESOURCE_KIND_POD:
+		return podFn != nil && podFn()
+	default:
+		return true
+	}
+}
+
+func (s *ClusterSyncer) HasActiveWorkloadRuntime(tenantID, name string, kind arkv1.ResourceKind) bool {
+	tenant := defaultTenantIfEmpty(tenantID)
+	key := tenant + "/" + name
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+		rt := s.vmRuntime[key]
+		if rt == nil {
+			return false
+		}
+		return rt.vmPresent || len(rt.vmis) > 0 || len(rt.launcherPods) > 0
+	case arkv1.ResourceKind_RESOURCE_KIND_POD:
+		if s.podRuntime == nil {
+			return false
+		}
+		return s.podRuntime[key]
+	default:
+		return false
+	}
+}
+
+func defaultTenantIfEmpty(t string) string {
+	trimmed := strings.TrimSpace(t)
+	if trimmed == "" {
+		return cache.DefaultTenant
+	}
+	return trimmed
 }
 
 func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
@@ -251,8 +355,17 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					s.register(f, gvrVMI, s.onVMIUpsert, s.onVMIDelete)
 					s.mu.Lock()
 					s.extraFactory = f
+					vmFn := s.vmSynced
+					vmiFn := s.vmiSynced
 					s.mu.Unlock()
 					f.Start(ctx.Done())
+					go func() {
+						if k8scache.WaitForCacheSync(ctx.Done(), vmFn, vmiFn) {
+							if obs := s.getBatchObserver(); obs != nil {
+								obs.OnRuntimeSyncComplete(ctx)
+							}
+						}
+					}()
 				case "kubeovn.io/v1":
 					f := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.namespace, nil)
 					s.register(f, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
@@ -364,6 +477,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
 	rt.ownerID = id
+	rt.vmPresent = true
 	rt.vmDeleted = false
 	s.mu.Unlock()
 
@@ -408,8 +522,9 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
+	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
@@ -429,13 +544,21 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 			StatusDetail: "Failed",
 			LiveIPs:      aggIPs,
 		})
-		if !hasActiveVMI && !hasActivePods && vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		if !hasActiveVMI && !hasActivePods {
+			if vmDeleted {
+				s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+			} else if !vmPresent {
+				obs.OnRuntimeSyncComplete(context.Background())
+			}
 		}
 		return
 	}
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
-		s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+	if !hasActiveVMI && !hasActivePods {
+		if vmDeleted {
+			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		} else if !vmPresent && obs != nil {
+			obs.OnRuntimeSyncComplete(context.Background())
+		}
 		return
 	}
 	if hasActiveVMI && obs != nil {
@@ -464,8 +587,9 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 	}
 	delete(rt.vmis, vmiKey)
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
+	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
@@ -474,6 +598,8 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 	if !hasActiveVMI && !hasActivePods {
 		if vmDeleted {
 			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		} else if !vmPresent && obs != nil {
+			obs.OnRuntimeSyncComplete(context.Background())
 		}
 		return
 	}
@@ -541,6 +667,13 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	status, detail := mapPodStatus(phase)
+	s.mu.Lock()
+	if s.podRuntime == nil {
+		s.podRuntime = make(map[string]bool)
+	}
+	podKey := tenant + "/" + u.GetName()
+	s.podRuntime[podKey] = true
+	s.mu.Unlock()
 
 	nodeName, _, _ := unstructured.NestedString(u.Object, "spec", "nodeName")
 	if nodeName == "" {
@@ -629,8 +762,9 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
+	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
@@ -646,13 +780,21 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			StatusDetail: "Failed",
 			LiveIPs:      aggIPs,
 		})
-		if !hasActiveVMI && !hasActivePods && vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		if !hasActiveVMI && !hasActivePods {
+			if vmDeleted {
+				s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+			} else if !vmPresent {
+				obs.OnRuntimeSyncComplete(context.Background())
+			}
 		}
 		return
 	}
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
-		s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+	if !hasActiveVMI && !hasActivePods {
+		if vmDeleted {
+			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		} else if !vmPresent && obs != nil {
+			obs.OnRuntimeSyncComplete(context.Background())
+		}
 		return
 	}
 	if hasActiveVMI && obs != nil {
@@ -683,8 +825,9 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	}
 	delete(rt.launcherPods, podKey)
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && vmDeleted {
+	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
@@ -693,6 +836,8 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	if !hasActiveVMI && !hasActivePods {
 		if vmDeleted {
 			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		} else if !vmPresent && obs != nil {
+			obs.OnRuntimeSyncComplete(context.Background())
 		}
 		return
 	}
@@ -796,6 +941,7 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	if id != "" {
 		rt.ownerID = id
 	}
+	rt.vmPresent = false
 	rt.vmDeleted = true
 	hasActiveVMI, _, _, hasActivePods, _ := summarizeVMRuntimeLocked(rt)
 	everHad := rt.everHadRuntime
@@ -816,6 +962,11 @@ func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 		s.onLauncherPodDelete(u)
 		return
 	}
+	s.mu.Lock()
+	if s.podRuntime != nil {
+		delete(s.podRuntime, resourceTenant(u)+"/"+u.GetName())
+	}
+	s.mu.Unlock()
 	s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_POD)
 }
 
