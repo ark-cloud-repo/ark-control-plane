@@ -1767,6 +1767,38 @@ func (b *cpRPCTraceBridge) OnPostCommitCrashBeforeWatchdog(batchID string) {
 	})
 }
 
+func (b *cpRPCTraceBridge) liveHooks(targetStore *cache.Store) watchdog.RuntimeBatchHooks {
+	return watchdog.RuntimeBatchHooks{
+		OnRegister: func(rec watchdog.PendingBatchRecord) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.store = targetStore
+			b.lastBatchID = rec.BatchID
+			b.record("RegisterCherryPickWatchdog", nil, map[string]any{
+				"cpPhase": "Reconciling",
+				"ipLock":  b.liveIPLocks(),
+			})
+		},
+		OnSettle: func(_ watchdog.PendingBatchRecord) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			r := b.cpTarget
+			b.cpClaimedNewIP = "None"
+			b.liveState[r] = "Running"
+			b.liveIP[r] = b.cpDesiredIP
+			b.liveSpec[r] = b.cpDesiredSpec
+			b.record("ObserveCherryPickCutover", nil, map[string]any{
+				"cpPhase":        "Completed",
+				"cpClaimedNewIP": "None",
+				"liveState":      cloneStrMap(b.liveState),
+				"liveIP":         cloneStrMap(b.liveIP),
+				"liveSpec":       cloneIntMap(b.liveSpec),
+				"ipLock":         b.liveIPLocks(),
+			})
+		},
+	}
+}
+
 func (b *cpRPCTraceBridge) recoverHooks(targetStore *cache.Store) watchdog.RuntimeBatchHooks {
 	return watchdog.RuntimeBatchHooks{
 		OnRecover: func(rec watchdog.PendingBatchRecord) {
@@ -3255,6 +3287,227 @@ func TestRealRPCStagedConformOverlappingSameWorkloadLockConflict(t *testing.T) {
 		t,
 		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
 		"../../../ark-planning/specs/tla/StagedTransaction.tla",
+		tracePath,
+	)
+}
+
+func TestRealRPCCherryPickConformOverlappingRestoreConflictPreservesWinnerIP(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_cherrypick_overlap_conflict.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	lease := newBlockingRollbackLease()
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), lease)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+
+	cpBridge := newCPRPCTraceBridge(t, rec, store, seedHead)
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:      bw,
+		CherryPickObserver: cpBridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+	tmClient := arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL)
+
+	c1, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.71",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpov-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c1 create vm-r1: %v", err)
+	}
+	rev1 := c1.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpov-c1", "Running", []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev1, "vm-r1", "10.20.1.71", 1)
+
+	c2, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Delete vm-r1",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpov-d1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c2 delete vm-r1: %v", err)
+	}
+	syncer.HandleVMDelete(makeVMCR("prod-core", "vm-r1", "Stopped", 2))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpov-c1", "Succeeded", nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c2.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveDelete(c2.Msg.Receipt.Revision.Id, "vm-r1")
+
+	c3, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Recreate vm-r1 at 10.20.1.72",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpov-c3",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 4, "memory_mib": 4096, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c3 recreate vm-r1: %v", err)
+	}
+	rev3 := c3.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 4))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpov-c3", "Running", []string{"10.20.1.72"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev3, "vm-r1", "10.20.1.72", 2)
+
+	snapResp, err := actClient.GetRevisionSnapshot(ctx, connect.NewRequest(&arkv1.GetRevisionSnapshotRequest{
+		TenantId:   "prod-core",
+		RevisionId: rev1,
+	}))
+	if err != nil || snapResp.Msg.HeadRevisionId == "" {
+		t.Fatalf("GetRevisionSnapshot = (%+v, %v)", snapResp, err)
+	}
+	simResp, err := tmClient.SimulateCherryPickRestore(ctx, connect.NewRequest(&arkv1.SimulateCherryPickRestoreRequest{
+		TenantId:         "prod-core",
+		SourceRevisionId: rev1,
+		ResourceKind:     "virtual-machine",
+		TargetName:       "vm-r1",
+	}))
+	if err != nil || !simResp.Msg.Impact.GetSafeDryRunPassed() {
+		t.Fatalf("SimulateCherryPickRestore = (%+v, %v)", simResp, err)
+	}
+
+	bw.SetRuntimeHooks(cpBridge.liveHooks(store))
+
+	lease.ArmBlockNext()
+	type cpOut struct {
+		rev string
+		err error
+	}
+	cp1Ch := make(chan cpOut, 1)
+	go func() {
+		resp, cErr := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+			TenantId:               "prod-core",
+			SourceRevisionId:       rev1,
+			ResourceKind:           "virtual-machine",
+			TargetName:             "vm-r1",
+			ExpectedHeadRevisionId: simResp.Msg.Impact.HeadRevisionId,
+		}))
+		rev := ""
+		if resp != nil && resp.Msg.Receipt != nil && resp.Msg.Receipt.Revision != nil {
+			rev = resp.Msg.Receipt.Revision.Id
+		}
+		cp1Ch <- cpOut{rev: rev, err: cErr}
+	}()
+
+	<-lease.acquireCalled
+
+	if _, err := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "prod-core",
+		SourceRevisionId:       rev1,
+		ResourceKind:           "virtual-machine",
+		TargetName:             "vm-r1",
+		ExpectedHeadRevisionId: simResp.Msg.Impact.HeadRevisionId,
+	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected overlapping CP2 CodeAlreadyExists, got %v", err)
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 still reserved for vm-r1 after CP2 conflict, got (%q, %v)", owner, taken)
+	}
+
+	rivalReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Rival claiming 10.20.1.71 during CP1",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpov-rival",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r2",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	})
+	rivalReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, rivalReq); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected rival CodeAlreadyExists during CP1, got %v", err)
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 still reserved for vm-r1 after rival conflict, got (%q, %v)", owner, taken)
+	}
+
+	close(lease.unblockCh)
+	cpRes := <-cp1Ch
+	if cpRes.err != nil {
+		t.Fatalf("CP1 ExecuteCherryPickRestore: %v", cpRes.err)
+	}
+
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpov-restored", "Running", []string{"10.20.1.71"}))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpov-c3", "Succeeded", nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRes.rev, "", true, false, "ReconciliationSucceeded"))
+
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 locked to vm-r1 after cutover, got (%q, %v)", owner, taken)
+	}
+	if owner, stillTaken := store.HasIP("10.20.1.72"); stillTaken {
+		t.Fatalf("expected old IP 10.20.1.72 released after cutover, still held by %q", owner)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/CherryPickRestore.cfg",
+		"../../../ark-planning/specs/tla/CherryPickRestore.tla",
 		tracePath,
 	)
 }
