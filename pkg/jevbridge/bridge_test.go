@@ -164,3 +164,65 @@ func TestBridgeFallbackNICSelectionMatchesCompilerContract(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgeFallbackNICSameNameAsSubnetDisambiguation(t *testing.T) {
+	ctx := context.Background()
+	store := seedMultiNICTestStore(t)
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "wl-same-sub",
+		TenantId: "prod-core",
+		Name:     "vm-same-sub",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		NodeName: "ark-node-01",
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 2048,
+			ImageRef:  "ubuntu:24.04",
+			Nics: []*arkv1.NetworkAttachment{
+				{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.1.30"},
+				{NicName: "subnet-db", SubnetId: "subnet-app", IpAddress: "10.20.1.31"},
+			},
+		},
+		Revision: &arkv1.RevisionRef{Id: "rev-same"},
+	})
+
+	client := NewClient("")
+	for _, ambiguous := range []string{
+		"rewire vm vm-same-sub to subnet-db",
+		"rewire vm vm-same-sub to subnet subnet-db",
+		"vm-same-sub를 subnet-db로 변경",
+	} {
+		if _, err := client.Compile(ctx, store, "prod-core", ambiguous); !errors.Is(err, ErrInvalidIntent) {
+			t.Fatalf("expected ErrInvalidIntent for destination-only multi-NIC prompt %q, got %v", ambiguous, err)
+		}
+	}
+
+	explicitSame, err := client.Compile(ctx, store, "prod-core", "rewire vm vm-same-sub nic subnet-db to subnet-db")
+	if err != nil {
+		t.Fatalf("explicit nic subnet-db rewire failed: %v", err)
+	}
+	nics := extractOpNICs(t, explicitSame.Operations[0])
+	subByNIC := make(map[string]string, len(nics))
+	for _, item := range nics {
+		m := item.(map[string]any)
+		subByNIC[m["nic_name"].(string)] = m["subnet_id"].(string)
+	}
+	if subByNIC["eth0"] != "subnet-app" || subByNIC["subnet-db"] != "subnet-db" {
+		t.Fatalf("expected eth0=subnet-app and subnet-db=subnet-db, got %+v", subByNIC)
+	}
+
+	explicitToken, err := client.Compile(ctx, store, "prod-core", "rewire vm vm-same-sub subnet-db to subnet-db")
+	if err != nil {
+		t.Fatalf("explicit token subnet-db rewire failed: %v", err)
+	}
+	tokenNICs := extractOpNICs(t, explicitToken.Operations[0])
+	subByToken := make(map[string]string, len(tokenNICs))
+	for _, item := range tokenNICs {
+		m := item.(map[string]any)
+		subByToken[m["nic_name"].(string)] = m["subnet_id"].(string)
+	}
+	if subByToken["subnet-db"] != "subnet-db" {
+		t.Fatalf("expected subnet-db nic rewired to subnet-db, got %+v", subByToken)
+	}
+}

@@ -41,6 +41,9 @@ var (
 	reSubnetRefKO        = regexp.MustCompile(`(?i)서브넷\s+([a-z0-9][a-z0-9-]{0,62})\s*(?:에|에서|으로|로)|([a-z0-9][a-z0-9-]{0,62})\s*서브넷\s*(?:에|에서|으로|로)`)
 	reVPCRefEN           = regexp.MustCompile(`(?i)\b(?:in|on|under|into|to|within)\s+(?:the\s+)?vpc\s+([a-z0-9][a-z0-9-]{0,62})\b`)
 	reVPCRefKO           = regexp.MustCompile(`(?i)vpc\s+([a-z0-9][a-z0-9-]{0,62})\s*(?:에|에서|으로|로)|([a-z0-9][a-z0-9-]{0,62})\s*vpc\s*(?:에|에서|으로|로)`)
+	reSubnetKV           = regexp.MustCompile(`(?i)\b(?:subnet|vpc)\s*=\s*([a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)\b`)
+	reDestEN             = regexp.MustCompile(`(?i)\b(?:from|to|into|onto|in|on|under|within|using|toward|towards)\s+(?:the\s+)?(?:(?:subnet|vpc)\s+)?([a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)\b`)
+	reDestKO             = regexp.MustCompile(`(?i)([a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)(?:으로|로|에|에서)(?:\s|$|[.,;])`)
 	reNICName            = regexp.MustCompile(`(?i)\b(eth\d+|net\d+|ens\d+)\b`)
 	reNICKeyword         = regexp.MustCompile(`(?i)\b(?:nic|interface)\s+([a-z0-9][a-z0-9._-]*)\b`)
 )
@@ -917,10 +920,26 @@ func compileClause(
 	usedIPs map[string]bool,
 ) (*arkv1.TransactionOperation, error) {
 	stripped, vpcRef, subnetRef := extractExplicitRefs(clause)
+	if subnetRef == "" {
+		stripped, subnetRef = extractImplicitSubnetRef(stripped, tctx, refs)
+	}
 	lower := strings.ToLower(stripped)
 	action := detectAction(lower)
-	kind := detectKind(lower)
+	kindLower := strings.ToLower(reNICKeyword.ReplaceAllString(stripped, " nic "))
+	kind := detectKind(kindLower)
 	target := extractTargetName(stripped, kind, idx)
+	if (kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET || kind == arkv1.ResourceKind_RESOURCE_KIND_VPC) && action != arkv1.OperationAction_OPERATION_ACTION_CREATE && tctx != nil {
+		if wl := findWorkloadContext(tctx, target); wl != nil {
+			if (kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && findSubnetContext(tctx, target) == nil) ||
+				(kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && findVPCContext(tctx, target) == nil) {
+				if strings.Contains(strings.ToUpper(wl.Kind), "POD") {
+					kind = arkv1.ResourceKind_RESOURCE_KIND_POD
+				} else {
+					kind = arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+				}
+			}
+		}
+	}
 
 	spec := map[string]any{"id": target}
 	var expRev string
@@ -1088,7 +1107,13 @@ func buildUpdateSpec(
 			if ipAddr != "" {
 				usedIPs[ipAddr] = true
 			}
-			nicName, err := resolveUpdateNICName(clause, target, wl)
+			extraSubnets := []string{subnetRef, subID}
+			if refs != nil {
+				for _, s := range refs.subnets {
+					extraSubnets = append(extraSubnets, s.ID, s.Name)
+				}
+			}
+			nicName, err := resolveUpdateNICName(clause, target, wl, tctx, extraSubnets...)
 			if err != nil {
 				return nil, "", false, fmt.Errorf("%w: %v", ErrInvalidIntent, err)
 			}
@@ -1618,7 +1643,133 @@ func scopePromptClausesForWorkload(prompt, target string, wl *WorkloadContext) s
 	return strings.Join(matched, " ")
 }
 
-func extractExplicitPromptNICs(clause, target string, wl *WorkloadContext) ([]string, map[string]string, string, error) {
+func extractImplicitSubnetRef(clause string, tctx *TenantContext, refs *batchRefs) (string, string) {
+	known := make(map[string]string)
+	if refs != nil {
+		for _, s := range refs.subnets {
+			if s.Name != "" {
+				known[strings.ToLower(s.Name)] = s.ID
+			}
+			if s.ID != "" {
+				known[strings.ToLower(s.ID)] = s.ID
+			}
+		}
+	}
+	if tctx != nil {
+		for _, s := range tctx.Subnets {
+			if s.Name != "" {
+				known[strings.ToLower(s.Name)] = s.ID
+			}
+			if s.ID != "" {
+				known[strings.ToLower(s.ID)] = s.ID
+			}
+		}
+	}
+	if len(known) == 0 {
+		return clause, ""
+	}
+	rePrep := regexp.MustCompile(`(?i)\b(?:to|into|in|on|under)\s+(?:the\s+)?([a-z0-9][a-z0-9_-]*)\b`)
+	for _, m := range rePrep.FindAllStringSubmatch(clause, -1) {
+		if len(m) == 2 {
+			if id, ok := known[strings.ToLower(m[1])]; ok {
+				cleaned := strings.TrimSpace(strings.Replace(clause, m[0], " ", 1))
+				return cleaned, id
+			}
+		}
+	}
+	reKOPrep := regexp.MustCompile(`(?i)([a-z0-9](?:[a-z0-9_.-]*[a-z0-9])?)(?:으로|로)(?:\s|$|[.,;])`)
+	for _, m := range reKOPrep.FindAllStringSubmatch(clause, -1) {
+		if len(m) == 2 {
+			if id, ok := known[strings.ToLower(m[1])]; ok {
+				cleaned := strings.TrimSpace(strings.Replace(clause, m[0], " ", 1))
+				return cleaned, id
+			}
+		}
+	}
+	return clause, ""
+}
+
+func collectKnownNetworkRefs(tctx *TenantContext, extraSubnets []string) map[string]bool {
+	known := make(map[string]bool)
+	add := func(raw string) {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low != "" {
+			known[low] = true
+		}
+	}
+	for _, extra := range extraSubnets {
+		add(extra)
+	}
+	if tctx != nil {
+		for _, s := range tctx.Subnets {
+			add(s.ID)
+			add(s.Name)
+		}
+		for _, v := range tctx.VPCs {
+			add(v.ID)
+			add(v.Name)
+		}
+	}
+	return known
+}
+
+func precededByNICKeyword(s string, idx int) bool {
+	prefix := strings.ToLower(strings.TrimRight(s[:idx], " \t"))
+	return strings.HasSuffix(prefix, "nic") || strings.HasSuffix(prefix, "interface")
+}
+
+func stripDestinationSubnetPhrases(clause string, tctx *TenantContext, extraSubnets []string) string {
+	cur := clause
+	for {
+		next, vpcRef, subnetRef := extractExplicitRefs(cur)
+		if vpcRef == "" && subnetRef == "" {
+			break
+		}
+		cur = next
+	}
+	cur = reSubnetKV.ReplaceAllString(cur, " ")
+	known := collectKnownNetworkRefs(tctx, extraSubnets)
+	if len(known) > 0 {
+		for {
+			changed := false
+			locs := reDestEN.FindAllStringSubmatchIndex(cur, -1)
+			for i := len(locs) - 1; i >= 0; i-- {
+				m := locs[i]
+				if len(m) >= 4 && !precededByNICKeyword(cur, m[0]) {
+					ref := strings.ToLower(strings.TrimSpace(cur[m[2]:m[3]]))
+					if known[ref] {
+						cur = cur[:m[0]] + " " + cur[m[1]:]
+						changed = true
+					}
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		koLocs := reDestKO.FindAllStringSubmatchIndex(cur, -1)
+		for i := len(koLocs) - 1; i >= 0; i-- {
+			m := koLocs[i]
+			if len(m) >= 4 && !precededByNICKeyword(cur, m[0]) {
+				ref := strings.ToLower(strings.TrimSpace(cur[m[2]:m[3]]))
+				if known[ref] {
+					endIdx := m[1]
+					tail := ""
+					if endIdx > 0 {
+						last := cur[endIdx-1]
+						if last == ' ' || last == '\t' || last == '.' || last == ',' || last == ';' {
+							tail = cur[endIdx-1 : endIdx]
+						}
+					}
+					cur = cur[:m[0]] + " " + tail + cur[endIdx:]
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(cur)
+}
+
+func extractExplicitPromptNICs(clause, target string, wl *WorkloadContext, tctx *TenantContext, extraSubnets ...string) ([]string, map[string]string, string, error) {
 	if wl == nil || len(wl.NICs) == 0 {
 		return nil, nil, "", fmt.Errorf("cannot rewire subnet for %q: existing nics missing from tenant_context", target)
 	}
@@ -1640,6 +1791,7 @@ func extractExplicitPromptNICs(clause, target string, wl *WorkloadContext) ([]st
 	}
 
 	scoped := scopePromptClausesForWorkload(clause, target, wl)
+	scoped = stripDestinationSubnetPhrases(scoped, tctx, extraSubnets)
 	targetLow := strings.ToLower(strings.TrimSpace(target))
 	wlNameLow := strings.ToLower(strings.TrimSpace(wl.Name))
 	wlIDLow := strings.ToLower(strings.TrimSpace(wl.ID))
@@ -1690,8 +1842,8 @@ func extractExplicitPromptNICs(clause, target string, wl *WorkloadContext) ([]st
 	return canonicalRequested, knownNICs, onlyNIC, nil
 }
 
-func resolveUpdateNICName(clause, target string, wl *WorkloadContext) (string, error) {
-	explicit, knownNICs, onlyNIC, err := extractExplicitPromptNICs(clause, target, wl)
+func resolveUpdateNICName(clause, target string, wl *WorkloadContext, tctx *TenantContext, extraSubnets ...string) (string, error) {
+	explicit, knownNICs, onlyNIC, err := extractExplicitPromptNICs(clause, target, wl, tctx, extraSubnets...)
 	if err != nil {
 		return "", err
 	}
