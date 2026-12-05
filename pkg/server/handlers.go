@@ -1060,10 +1060,30 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	}), nil
 }
 
+var ErrWatchdogRequired = errors.New("WATCHDOG_REQUIRED: staged, ghost, partial-NIC, and multi-op mutating commits require BatchWatchdog runtime IP retention")
+
+func requiresBatchWatchdog(mode arkv1.TransactionMode, draftID string, ops []*arkv1.TransactionOperation) bool {
+	if mode == arkv1.TransactionMode_TRANSACTION_MODE_STAGED || strings.TrimSpace(draftID) != "" || len(ops) > 1 {
+		return true
+	}
+	for _, op := range ops {
+		if op == nil {
+			continue
+		}
+		if op.PartialNicRewire || strings.TrimSpace(op.SourceGhostDraftId) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[arkv1.CommitTransactionRequest]) (*connect.Response[arkv1.CommitTransactionResponse], error) {
 	draftID, err := resolveConsistentGhostDraftID(req.Msg.GhostDraftId, req.Msg.Operations)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	if requiresBatchWatchdog(req.Msg.Mode, draftID, req.Msg.Operations) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, ErrWatchdogRequired)
 	}
 	id := auth.FromContext(ctx)
 	reqTenant, _ := singleGhostOpsTenant(req.Msg.Operations, "")
