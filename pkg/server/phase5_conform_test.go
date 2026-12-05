@@ -1696,6 +1696,9 @@ func (b *cpRPCTraceBridge) recoverHooks(targetStore *cache.Store) watchdog.Runti
 			defer b.mu.Unlock()
 			b.store = targetStore
 			b.lastBatchID = rec.BatchID
+			if rec.Phase == "RollingBackRuntime" {
+				return
+			}
 			b.record("PostCommitCrashRecover", nil, map[string]any{
 				"cpPhase": "Reconciling",
 				"ipLock":  b.liveIPLocks(),
@@ -2194,6 +2197,252 @@ func TestRealRPCCherryPickConformDelayedRollbackCutover(t *testing.T) {
 		if fv, _ := parsed.Spec["vcpu"].(float64); int(fv) != 4 {
 			t.Fatalf("expected vm-r1 Git manifest restored to vcpu=4, got %+v", parsed.Spec["vcpu"])
 		}
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/CherryPickRestore.cfg",
+		"../../../ark-planning/specs/tla/CherryPickRestore.tla",
+		tracePath,
+	)
+}
+
+func TestRealRPCCherryPickConformRestartDuringRollingBackRuntime(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	repoDir := filepath.Join(tmpDir, "state.git")
+	tracePath := filepath.Join(tmpDir, "rpc_cherrypick_restart_rolling_back.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng1, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare eng1: %v", err)
+	}
+	store1 := cache.NewStore(true)
+	if err := store1.Seed(ctx, eng1); err != nil {
+		t.Fatalf("Seed store1: %v", err)
+	}
+	seedHead, err := eng1.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+
+	cpBridge := newCPRPCTraceBridge(t, rec, store1, seedHead)
+	val1 := validator.NewValidator(store1, validator.StandaloneDryRunner{})
+	bw1 := watchdog.NewBatchWatchdog(store1, eng1, val1, nil)
+	syncer1 := k8s.NewClusterSyncer(nil, store1, "")
+	syncer1.SetBatchObserver(bw1)
+
+	srv1 := NewServerWithOptions(store1, eng1, val1, upgrade.NewManager(store1, eng1, nil), nil, ServerOptions{
+		BatchWatchdog:      bw1,
+		CherryPickObserver: cpBridge,
+	})
+	ts1 := httptest.NewServer(srv1.Handler())
+	defer ts1.Close()
+
+	txClient1 := arkv1connect.NewTransactionServiceClient(ts1.Client(), ts1.URL)
+	actClient1 := arkv1connect.NewActivityServiceClient(ts1.Client(), ts1.URL)
+	tmClient1 := arkv1connect.NewTimeMachineServiceClient(ts1.Client(), ts1.URL)
+
+	c1, err := txClient1.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.71",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-rrb-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c1 create vm-r1: %v", err)
+	}
+	rev1 := c1.Msg.Receipt.Revision.Id
+	syncer1.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer1.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-c1", "Running", []string{"10.20.1.71"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev1, "vm-r1", "10.20.1.71", 1)
+
+	c2, err := txClient1.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Delete vm-r1",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-rrb-d1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c2 delete vm-r1: %v", err)
+	}
+	syncer1.HandleVMDelete(makeVMCR("prod-core", "vm-r1", "Stopped", 2))
+	syncer1.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-c1", "Succeeded", nil))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c2.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveDelete(c2.Msg.Receipt.Revision.Id, "vm-r1")
+
+	c3, err := txClient1.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Recreate vm-r1 at 10.20.1.72",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-rrb-c3",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 4, "memory_mib": 4096, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c3 recreate vm-r1: %v", err)
+	}
+	rev3 := c3.Msg.Receipt.Revision.Id
+	syncer1.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 4))
+	syncer1.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-c3", "Running", []string{"10.20.1.72"}))
+	syncer1.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev3, "vm-r1", "10.20.1.72", 2)
+
+	snapResp, err := actClient1.GetRevisionSnapshot(ctx, connect.NewRequest(&arkv1.GetRevisionSnapshotRequest{
+		TenantId:   "prod-core",
+		RevisionId: rev1,
+	}))
+	if err != nil || snapResp.Msg.HeadRevisionId == "" {
+		t.Fatalf("GetRevisionSnapshot = (%+v, %v)", snapResp, err)
+	}
+	simResp, err := tmClient1.SimulateCherryPickRestore(ctx, connect.NewRequest(&arkv1.SimulateCherryPickRestoreRequest{
+		TenantId:         "prod-core",
+		SourceRevisionId: rev1,
+		ResourceKind:     "virtual-machine",
+		TargetName:       "vm-r1",
+	}))
+	if err != nil || !simResp.Msg.Impact.GetSafeDryRunPassed() {
+		t.Fatalf("SimulateCherryPickRestore = (%+v, %v)", simResp, err)
+	}
+
+	srv1.SetSimulateCrashBeforeWatchdog(true)
+	cpResp, err := tmClient1.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "prod-core",
+		SourceRevisionId:       rev1,
+		ResourceKind:           "virtual-machine",
+		TargetName:             "vm-r1",
+		ExpectedHeadRevisionId: simResp.Msg.Impact.HeadRevisionId,
+	}))
+	if err != nil {
+		t.Fatalf("ExecuteCherryPickRestore: %v", err)
+	}
+	cpRev := cpResp.Msg.Receipt.Revision.Id
+
+	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare eng2: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	files2, err := eng2.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles eng2: %v", err)
+	}
+	head2, err := eng2.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision eng2: %v", err)
+	}
+	store2.SyncFromGitTree(files2, &arkv1.RevisionRef{Id: head2})
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	bw2.SetRuntimeHooks(cpBridge.recoverHooks(store2))
+	syncer2 := k8s.NewClusterSyncer(nil, store2, "")
+	syncer2.SetBatchObserver(bw2)
+
+	recovered, err := bw2.RecoverPendingBatches(ctx)
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverPendingBatches #2 = (%d, %v), want (1, nil)", recovered, err)
+	}
+	cpBatchID := cpBridge.lastBatchID
+
+	syncer2.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 4))
+	syncer2.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-c3", "Running", []string{"10.20.1.72"}))
+	syncer2.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-cp", "Running", []string{"10.20.1.71"}))
+	cpBridge.recordCandidateAttached("vm-r1", "10.20.1.71", 1)
+
+	syncer2.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "main@sha1:"+cpRev, false, true, "ApplyFailed"))
+	if _, phase, ok := bw2.ActiveBatch(cpBatchID); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime before restart, got (%q, %v)", phase, ok)
+	}
+
+	eng3, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare eng3: %v", err)
+	}
+	store3 := cache.NewStore(true)
+	files3, err := eng3.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles eng3: %v", err)
+	}
+	head3, err := eng3.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision eng3: %v", err)
+	}
+	store3.SyncFromGitTree(files3, &arkv1.RevisionRef{Id: head3})
+	val3 := validator.NewValidator(store3, validator.StandaloneDryRunner{})
+	bw3 := watchdog.NewBatchWatchdog(store3, eng3, val3, nil)
+	bw3.SetRuntimeHooks(cpBridge.recoverHooks(store3))
+	syncer3 := k8s.NewClusterSyncer(nil, store3, "")
+	syncer3.SetBatchObserver(bw3)
+
+	recovered3, err := bw3.RecoverPendingBatches(ctx)
+	if err != nil || recovered3 != 1 {
+		t.Fatalf("RecoverPendingBatches #3 during RollingBackRuntime = (%d, %v), want (1, nil)", recovered3, err)
+	}
+	rec3, phase3, ok := bw3.ActiveBatch(cpBatchID)
+	if !ok || phase3 != "RollingBackRuntime" || rec3.RollbackRevID == "" {
+		t.Fatalf("expected recovered phase=RollingBackRuntime with RollbackRevID, got (%+v, %q, %v)", rec3, phase3, ok)
+	}
+	if _, ok1 := store3.HasIP("10.20.1.71"); !ok1 {
+		t.Fatal("expected candidate IP 10.20.1.71 still locked after restart in RollingBackRuntime")
+	}
+	if _, ok2 := store3.HasIP("10.20.1.72"); !ok2 {
+		t.Fatal("expected restored IP 10.20.1.72 locked after restart in RollingBackRuntime")
+	}
+
+	syncer3.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 4))
+	syncer3.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-cp", "Running", []string{"10.20.1.71"}))
+	syncer3.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-c3", "Running", []string{"10.20.1.72"}))
+	if _, phaseSync, _ := bw3.ActiveBatch(cpBatchID); phaseSync != "RollingBackRuntime" {
+		t.Fatalf("expected phase RollingBackRuntime while candidate VMI active after restart, got %q", phaseSync)
+	}
+
+	syncer3.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-rrb-cp", "Succeeded", nil))
+	if _, phaseAfterDel, ok := bw3.ActiveBatch(cpBatchID); !ok || phaseAfterDel != "Reverted" {
+		t.Fatalf("expected Reverted after post-restart candidate VMI delete, got (%q, %v)", phaseAfterDel, ok)
+	}
+	if owner, stillTaken := store3.HasIP("10.20.1.71"); stillTaken {
+		t.Fatalf("expected candidate IP 10.20.1.71 freed after post-restart VMI delete, held by %s", owner)
+	}
+	if owner, ok2 := store3.HasIP("10.20.1.72"); !ok2 || owner != "vm-r1" {
+		t.Fatalf("expected restored IP 10.20.1.72 retained by vm-r1, got (%q, %v)", owner, ok2)
+	}
+	unsettled, err := eng3.ListUnsettledPendingBatches()
+	if err != nil || len(unsettled) != 0 {
+		t.Fatalf("expected 0 unsettled batches after post-restart convergence, got (%d, %v)", len(unsettled), err)
 	}
 
 	_ = rec.Close()

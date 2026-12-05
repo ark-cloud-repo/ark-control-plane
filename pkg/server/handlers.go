@@ -1105,7 +1105,7 @@ func (s *services) CommitTransaction(ctx context.Context, req *connect.Request[a
 	if err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	}
-	if requiresBatchWatchdog(req.Msg.Mode, draftID, req.Msg.Operations) {
+	if s.batchWatchdog == nil && requiresBatchWatchdog(req.Msg.Mode, draftID, req.Msg.Operations) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, ErrWatchdogRequired)
 	}
 	id := auth.FromContext(ctx)

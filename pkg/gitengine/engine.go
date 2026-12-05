@@ -1469,11 +1469,16 @@ func (e *Engine) ListUnsettledPendingBatches() ([]UnsettledPendingBatch, error) 
 	}
 	defer iter.Close()
 	var out []UnsettledPendingBatch
+	seen := make(map[string]bool)
 	err = iter.ForEach(func(c *object.Commit) error {
 		payload, ok := parseCommitTrailer(c)
 		if !ok || payload.PendingBatchID == "" || len(payload.PendingBatch) == 0 {
 			return nil
 		}
+		if seen[payload.PendingBatchID] {
+			return nil
+		}
+		seen[payload.PendingBatchID] = true
 		if _, refErr := e.repo.Storer.Reference(settledRefName(payload.PendingBatchID)); refErr == nil {
 			return nil
 		}

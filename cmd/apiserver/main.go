@@ -225,6 +225,7 @@ func main() {
 	val := validator.NewValidator(store, dryRunner)
 	bw := watchdog.NewBatchWatchdog(store, engine, val, nil)
 	bw.SetFluxTarget(*fluxNamespace, *fluxKustomizationName, "GitRepository", *fluxSourceName, "tenants")
+	bw.SetStandaloneAutoSettle(*mode != "kubernetes")
 	if recovered, recErr := bw.RecoverPendingBatches(rootCtx); recErr != nil {
 		log.Printf("recover pending batches: %v", recErr)
 	} else if recovered > 0 {

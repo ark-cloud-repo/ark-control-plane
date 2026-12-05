@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
@@ -91,17 +92,22 @@ type PendingBatchRecord struct {
 	SourceIP      string        `json:"source_ip,omitempty"`
 	PreBatchRevID string        `json:"pre_batch_rev_id,omitempty"`
 	CommitRevID   string        `json:"commit_rev_id,omitempty"`
+	RollbackRevID string        `json:"rollback_rev_id,omitempty"`
+	Phase         string        `json:"phase,omitempty"`
+	WasDegraded   bool          `json:"was_degraded,omitempty"`
 	IsCherryPick  bool          `json:"is_cherry_pick,omitempty"`
 	Members       []BatchMember `json:"members"`
 }
 
 type RuntimeBatchState struct {
-	Record      PendingBatchRecord
-	Phase       string
-	Reservation *cache.BatchReservation
-	FluxApplied bool
-	FluxRev     string
-	WasDegraded bool
+	Record           PendingBatchRecord
+	Phase            string
+	Reservation      *cache.BatchReservation
+	FluxApplied      bool
+	FluxRev          string
+	WasDegraded      bool
+	RollbackAttempts int
+	LastRollbackErr  string
 }
 
 type RuntimeBatchHooks struct {
@@ -151,32 +157,35 @@ type batchTxState struct {
 }
 
 type BatchWatchdog struct {
-	mu               sync.Mutex
-	store            *cache.Store
-	engine           *gitengine.Engine
-	validator        *validator.Validator
-	recorder         *trace.Recorder
-	fluxTarget       FluxTargetConfig
-	runtime          map[string]*RuntimeBatchState
-	hooks            RuntimeBatchHooks
-	txs              map[string]*batchTxState
-	ipLock           map[string]string
-	clusterState     map[string]string
-	liveIP           map[string]string
-	desiredIP        map[string]string
-	committed        map[string]int
-	resourceLastRev  map[string]int
-	gitLease         string
-	treeRev          int
-	commitCount      int
-	maxRevs          int
-	traceStarted     bool
-	ghostStatus      string
-	ghostOwner       string
-	ghostBoundTenant string
-	ghostHead        int
-	ghostDryRun      bool
-	ghostReject      bool
+	mu                   sync.Mutex
+	store                *cache.Store
+	engine               *gitengine.Engine
+	validator            *validator.Validator
+	recorder             *trace.Recorder
+	fluxTarget           FluxTargetConfig
+	runtime              map[string]*RuntimeBatchState
+	hooks                RuntimeBatchHooks
+	standaloneAutoSettle bool
+	maxRollbackRetries   int
+	rollbackRetryDelay   time.Duration
+	txs                  map[string]*batchTxState
+	ipLock               map[string]string
+	clusterState         map[string]string
+	liveIP               map[string]string
+	desiredIP            map[string]string
+	committed            map[string]int
+	resourceLastRev      map[string]int
+	gitLease             string
+	treeRev              int
+	commitCount          int
+	maxRevs              int
+	traceStarted         bool
+	ghostStatus          string
+	ghostOwner           string
+	ghostBoundTenant     string
+	ghostHead            int
+	ghostDryRun          bool
+	ghostReject          bool
 }
 
 func NewBatchWatchdog(store *cache.Store, engine *gitengine.Engine, val *validator.Validator, recorder *trace.Recorder) *BatchWatchdog {
@@ -196,9 +205,12 @@ func NewBatchWatchdog(store *cache.Store, engine *gitengine.Engine, val *validat
 			SourceName:        "ark-state-git",
 			Path:              "tenants",
 		},
-		runtime: make(map[string]*RuntimeBatchState),
-		txs:     txs,
-		ipLock:  map[string]string{"ip1": "Free", "ip2": "Free"},
+		runtime:              make(map[string]*RuntimeBatchState),
+		standaloneAutoSettle: false,
+		maxRollbackRetries:   3,
+		rollbackRetryDelay:   25 * time.Millisecond,
+		txs:                  txs,
+		ipLock:               map[string]string{"ip1": "Free", "ip2": "Free"},
 		clusterState: map[string]string{
 			"r1": "Absent",
 			"r2": "Absent",
@@ -242,20 +254,64 @@ func (b *BatchWatchdog) SetRuntimeHooks(hooks RuntimeBatchHooks) {
 	b.hooks = hooks
 }
 
+func (b *BatchWatchdog) SetStandaloneAutoSettle(enabled bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.standaloneAutoSettle = enabled
+}
+
+func (b *BatchWatchdog) SetRollbackRetryPolicy(maxAttempts int, delay time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if maxAttempts > 0 {
+		b.maxRollbackRetries = maxAttempts
+	}
+	if delay >= 0 {
+		b.rollbackRetryDelay = delay
+	}
+}
+
+func (b *BatchWatchdog) RollbackStatus(batchID string) (attempts int, lastErr string, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, exists := b.runtime[batchID]
+	if !exists || st == nil {
+		return 0, "", false
+	}
+	return st.RollbackAttempts, st.LastRollbackErr, true
+}
+
 func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cache.BatchReservation) error {
 	if strings.TrimSpace(rec.BatchID) == "" {
 		return fmt.Errorf("batch_id is required")
 	}
 	b.mu.Lock()
-	b.runtime[rec.BatchID] = &RuntimeBatchState{
-		Record:      clonePendingBatchRecord(rec),
-		Phase:       "Monitoring",
-		Reservation: res,
+	storedRec := clonePendingBatchRecord(rec)
+	if strings.TrimSpace(storedRec.Phase) == "" {
+		storedRec.Phase = "Monitoring"
 	}
+	standalone := b.standaloneAutoSettle
+	st := &RuntimeBatchState{
+		Record:      storedRec,
+		Phase:       storedRec.Phase,
+		Reservation: res,
+		WasDegraded: storedRec.WasDegraded,
+	}
+	if standalone && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
+		st.FluxApplied = true
+		st.FluxRev = storedRec.CommitRevID
+		for i := range st.Record.Members {
+			st.Record.Members[i].ObservedCutover = true
+		}
+	}
+	b.runtime[rec.BatchID] = st
 	hook := b.hooks.OnRegister
 	b.mu.Unlock()
 	if hook != nil {
 		hook(clonePendingBatchRecord(rec))
+	}
+	if standalone && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
+		return b.SettleBatchReconcileSucceeded(context.Background(), rec.BatchID)
 	}
 	return nil
 }
@@ -282,12 +338,26 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		if rec.BatchID == "" {
 			rec.BatchID = item.BatchID
 		}
-		if rec.CommitRevID == "" {
-			rec.CommitRevID = item.CommitRevID
-		}
 		if rec.PreBatchRevID == "" {
 			rec.PreBatchRevID = item.PreBatchRevID
 		}
+		phase := strings.TrimSpace(rec.Phase)
+		if phase == "" {
+			phase = "Monitoring"
+		}
+		if phase == "Reverted" {
+			_ = b.engine.MarkPendingBatchSettled(rec.BatchID)
+			continue
+		}
+		if phase == "RollingBackRuntime" {
+			if rec.RollbackRevID == "" {
+				rec.RollbackRevID = item.CommitRevID
+			}
+		} else if rec.CommitRevID == "" {
+			rec.CommitRevID = item.CommitRevID
+		}
+		rec.Phase = phase
+
 		var newClaims []cache.IPClaim
 		var priorClaims []cache.IPClaim
 		for _, m := range rec.Members {
@@ -295,14 +365,16 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 			if owner == "" {
 				owner = m.Name
 			}
-			for _, ip := range memberNewIPs(m) {
-				if ip != "" {
-					newClaims = append(newClaims, cache.IPClaim{IP: ip, OwnerID: owner})
-				}
-			}
 			for _, ip := range memberPriorIPs(m) {
 				if ip != "" {
 					priorClaims = append(priorClaims, cache.IPClaim{IP: ip, OwnerID: owner})
+				}
+			}
+			if phase != "RollingBackRuntime" || !m.ObservedCutover {
+				for _, ip := range memberNewIPs(m) {
+					if ip != "" {
+						newClaims = append(newClaims, cache.IPClaim{IP: ip, OwnerID: owner})
+					}
 				}
 			}
 		}
@@ -321,18 +393,43 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		}
 
 		b.mu.Lock()
+		added := false
+		standalone := b.standaloneAutoSettle
 		if _, exists := b.runtime[rec.BatchID]; !exists {
-			b.runtime[rec.BatchID] = &RuntimeBatchState{
+			st := &RuntimeBatchState{
 				Record:      clonePendingBatchRecord(rec),
-				Phase:       "Monitoring",
+				Phase:       phase,
 				Reservation: res,
+				WasDegraded: rec.WasDegraded,
 			}
+			if standalone && (phase == "Monitoring" || phase == "Degraded") {
+				st.FluxApplied = true
+				st.FluxRev = rec.CommitRevID
+				for i := range st.Record.Members {
+					st.Record.Members[i].ObservedCutover = true
+				}
+			}
+			b.runtime[rec.BatchID] = st
 			recovered = append(recovered, clonePendingBatchRecord(rec))
+			added = true
 		}
 		hook := b.hooks.OnRecover
 		b.mu.Unlock()
-		if hook != nil && len(recovered) > 0 {
+		if added && hook != nil {
 			hook(recovered[len(recovered)-1])
+		}
+		if added && standalone {
+			if phase == "Monitoring" || phase == "Degraded" {
+				if sErr := b.SettleBatchReconcileSucceeded(ctx, rec.BatchID); sErr != nil {
+					return len(recovered), sErr
+				}
+			} else if phase == "RollingBackRuntime" {
+				for _, m := range rec.Members {
+					if !m.ObservedCutover {
+						_ = b.ObserveNicCutoverOrStop(ctx, rec.BatchID, m.Name)
+					}
+				}
+			}
 		}
 	}
 	return len(recovered), nil
@@ -484,7 +581,34 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 		return "", fmt.Errorf("pending batch %s in phase %s cannot complete rollback", batchID, st.Phase)
 	}
 	rec := clonePendingBatchRecord(st.Record)
+	wasDegraded := st.WasDegraded
 	b.mu.Unlock()
+
+	rollbackRec := clonePendingBatchRecord(rec)
+	allConverged := true
+	for i := range rollbackRec.Members {
+		m := &rollbackRec.Members[i]
+		needsObs := false
+		switch m.Action {
+		case arkv1.OperationAction_OPERATION_ACTION_CREATE:
+			needsObs = true
+		case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
+			needsObs = hasUnusedNewIPs(*m) || wasDegraded
+		case arkv1.OperationAction_OPERATION_ACTION_DELETE:
+			needsObs = m.ObservedCutover
+		}
+		m.ObservedCutover = !needsObs
+		if needsObs {
+			allConverged = false
+		}
+	}
+	rollbackRec.WasDegraded = wasDegraded
+	if allConverged {
+		rollbackRec.Phase = "Reverted"
+	} else {
+		rollbackRec.Phase = "RollingBackRuntime"
+	}
+	rollbackPayload, _ := json.Marshal(rollbackRec)
 
 	primaryTenant := adapters.NormalizeTenant(rec.TenantID)
 	bundleOps := make([]gitengine.BundleOp, 0, len(rec.Members))
@@ -543,24 +667,29 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 					return nil, vErr
 				}
 				return &gitengine.LeaseCommitResult{
-					Ops:     bundleOps,
-					Actions: actions,
+					Ops:            bundleOps,
+					Actions:        actions,
+					PendingBatchID: rec.BatchID,
+					PendingBatch:   rollbackPayload,
 				}, nil
 			},
 		)
 		if err != nil {
-			if errors.Is(err, ErrRollbackTargetDiverged) {
-				b.mu.Lock()
-				var conflictSnapshot PendingBatchRecord
-				if cur := b.runtime[batchID]; cur != nil {
+			b.mu.Lock()
+			var conflictSnapshot PendingBatchRecord
+			isDiverged := errors.Is(err, ErrRollbackTargetDiverged)
+			if cur := b.runtime[batchID]; cur != nil {
+				cur.RollbackAttempts++
+				cur.LastRollbackErr = err.Error()
+				if isDiverged {
 					cur.Phase = "RollbackConflict"
 					conflictSnapshot = clonePendingBatchRecord(cur.Record)
 				}
-				conflictHook := b.hooks.OnRollbackConflict
-				b.mu.Unlock()
-				if conflictHook != nil {
-					conflictHook(conflictSnapshot, err.Error())
-				}
+			}
+			conflictHook := b.hooks.OnRollbackConflict
+			b.mu.Unlock()
+			if isDiverged && conflictHook != nil {
+				conflictHook(conflictSnapshot, err.Error())
 			}
 			return "", err
 		}
@@ -573,22 +702,11 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 
 	b.mu.Lock()
 	st = b.runtime[batchID]
-	allConverged := true
+	rollbackRec.RollbackRevID = rollbackRev
+	st.Record = clonePendingBatchRecord(rollbackRec)
+	st.Phase = rollbackRec.Phase
 	for i := range st.Record.Members {
 		m := &st.Record.Members[i]
-		needsObs := false
-		switch m.Action {
-		case arkv1.OperationAction_OPERATION_ACTION_CREATE:
-			needsObs = true
-		case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
-			needsObs = hasUnusedNewIPs(*m) || st.WasDegraded
-		case arkv1.OperationAction_OPERATION_ACTION_DELETE:
-			needsObs = m.ObservedCutover
-		}
-		m.ObservedCutover = !needsObs
-		if needsObs {
-			allConverged = false
-		}
 		if m.Action != arkv1.OperationAction_OPERATION_ACTION_CREATE && b.store != nil {
 			owner := m.OwnerID
 			if owner == "" {
@@ -598,11 +716,6 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 				_ = b.store.ReserveIP(ip, owner)
 			}
 		}
-	}
-	if allConverged {
-		st.Phase = "Reverted"
-	} else {
-		st.Phase = "RollingBackRuntime"
 	}
 	phase := st.Phase
 	snapshot := clonePendingBatchRecord(st.Record)
@@ -1042,6 +1155,7 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 		paths     []string
 	}
 	var candidates []batchCandidate
+	var retryRollbackIDs []string
 
 	b.mu.Lock()
 	target := b.fluxTarget
@@ -1049,8 +1163,16 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 		b.mu.Unlock()
 		return
 	}
+	maxRetries := b.maxRollbackRetries
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
 	for batchID, st := range b.runtime {
 		if st == nil {
+			continue
+		}
+		if st.Phase == "Restoring" && st.RollbackAttempts < maxRetries {
+			retryRollbackIDs = append(retryRollbackIDs, batchID)
 			continue
 		}
 		if st.Phase != "Monitoring" && st.Phase != "Degraded" {
@@ -1064,6 +1186,10 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 		})
 	}
 	b.mu.Unlock()
+
+	for _, id := range retryRollbackIDs {
+		b.triggerAndCompleteRollback(ctx, id)
+	}
 
 	if len(candidates) == 0 {
 		return
@@ -1139,8 +1265,53 @@ func (b *BatchWatchdog) trySettleBatch(ctx context.Context, batchID string) {
 }
 
 func (b *BatchWatchdog) triggerAndCompleteRollback(ctx context.Context, batchID string) {
-	if err := b.TriggerBatchFatalRollback(batchID); err == nil {
-		_, _ = b.CompleteRuntimeBatchRollback(ctx, batchID)
+	b.mu.Lock()
+	st, ok := b.runtime[batchID]
+	if !ok || st == nil {
+		b.mu.Unlock()
+		return
+	}
+	phase := st.Phase
+	maxRetries := b.maxRollbackRetries
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
+	retryDelay := b.rollbackRetryDelay
+	b.mu.Unlock()
+
+	if phase == "Monitoring" || phase == "Degraded" {
+		if err := b.TriggerBatchFatalRollback(batchID); err != nil {
+			return
+		}
+	} else if phase != "Restoring" {
+		return
+	}
+
+	for {
+		_, err := b.CompleteRuntimeBatchRollback(ctx, batchID)
+		if err == nil || errors.Is(err, ErrRollbackTargetDiverged) {
+			return
+		}
+		b.mu.Lock()
+		cur := b.runtime[batchID]
+		attempts := 0
+		if cur != nil {
+			attempts = cur.RollbackAttempts
+		}
+		stillRestoring := cur != nil && cur.Phase == "Restoring"
+		b.mu.Unlock()
+		if !stillRestoring || attempts >= maxRetries {
+			return
+		}
+		if retryDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryDelay):
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
 	}
 }
 

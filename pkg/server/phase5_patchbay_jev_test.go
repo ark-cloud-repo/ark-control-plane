@@ -137,30 +137,43 @@ func TestPhase5StagedTransactionTopologicalAndConflictSafety(t *testing.T) {
 		}
 	}
 
-	headBefore, err := eng.HeadRevision()
-	if err != nil {
-		t.Fatalf("HeadRevision before: %v", err)
+	staleErrResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Stale head commit",
+		Operations:             []*arkv1.TransactionOperation{vmOp, subOp, vpcOp},
+		ExpectedHeadRevisionId: "deadbeef",
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeAborted || staleErrResp != nil {
+		t.Fatalf("expected CodeAborted on stale head, got err=%v resp=%v", err, staleErrResp)
 	}
 
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+	commitResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
-		Comment:                "Staged commit must fail closed without Watchdog",
+		Comment:                "Commit staged VPC+Subnet+VM",
 		Operations:             []*arkv1.TransactionOperation{vmOp, subOp, vpcOp},
 		ExpectedHeadRevisionId: valResp.Msg.HeadRevisionId,
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on staged CommitTransaction, got %v", err)
+	}))
+	if err != nil {
+		t.Fatalf("CommitTransaction: %v", err)
 	}
-	if headAfter, _ := eng.HeadRevision(); headAfter != headBefore {
-		t.Fatalf("blocked staged commit mutated Git HEAD: %s -> %s", headBefore, headAfter)
+	if commitResp.Msg.GetReceipt().GetRevision().GetId() == "" {
+		t.Fatal("expected committed revision id")
 	}
-	if _, ok := store.GetVpc("prod-core", "vpc-staged-01"); ok {
-		t.Fatal("blocked staged commit created vpc-staged-01")
+	if _, ok := store.GetVpc("prod-core", "vpc-staged-01"); !ok {
+		t.Fatal("expected vpc-staged-01 in store")
 	}
-	if _, ok := store.GetSubnet("prod-core", "sub-staged-01"); ok {
-		t.Fatal("blocked staged commit created sub-staged-01")
+	if _, ok := store.GetSubnet("prod-core", "sub-staged-01"); !ok {
+		t.Fatal("expected sub-staged-01 in store")
 	}
-	if _, ok := store.GetWorkload("prod-core", "vm-staged-01"); ok {
-		t.Fatal("blocked staged commit created vm-staged-01")
+	if _, ok := store.GetWorkload("prod-core", "vm-staged-01"); !ok {
+		t.Fatal("expected vm-staged-01 in store")
+	}
+	treeFiles, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles: %v", err)
+	}
+	if _, ok := treeFiles["tenants/prod-core/virtual-machine/vm-staged-01/manifest.yaml"]; !ok {
+		t.Fatal("expected vm-staged-01 manifest in git tree")
 	}
 
 	freeOp := &arkv1.TransactionOperation{
@@ -186,14 +199,14 @@ func TestPhase5StagedTransactionTopologicalAndConflictSafety(t *testing.T) {
 		}),
 	}
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-		Comment:    "Multi-op immediate commit must fail closed without Watchdog",
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Should abort atomically",
 		Operations: []*arkv1.TransactionOperation{freeOp, conflictOp},
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition on multi-op CommitTransaction without Watchdog, got %v", err)
+	})); err == nil {
+		t.Fatal("expected conflict batch commit to fail")
 	}
 	if owner, taken := store.HasIP("10.20.1.211"); taken {
-		t.Fatalf("expected free IP 10.20.1.211 unlocked after gate rejection, held by %s", owner)
+		t.Fatalf("expected free IP 10.20.1.211 unlocked after abort, held by %s", owner)
 	}
 
 	deleteAPI := &arkv1.TransactionOperation{
@@ -237,11 +250,11 @@ func TestPhase5StagedTransactionTopologicalAndConflictSafety(t *testing.T) {
 	}
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
-		Comment:                "Commit same-batch IP reuse must fail closed without Watchdog",
+		Comment:                "Commit same-batch IP reuse must abort",
 		Operations:             []*arkv1.TransactionOperation{deleteAPI, stealIP},
 		ExpectedHeadRevisionId: sameBatchVal.Msg.HeadRevisionId,
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition without Watchdog, got %v", err)
+	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected CodeAlreadyExists on same-batch IP reuse, got %v", err)
 	}
 }
 
@@ -334,39 +347,70 @@ func TestPhase5PatchBayTraceRewireAndWatchTopology(t *testing.T) {
 		}
 	}()
 
-	origIP := beforeWL.Spec.Nics[0].IpAddress
-	if _, err := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
+	immediateRewire, err := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
 		TenantId:       "prod-core",
 		WorkloadId:     "redis-cache",
 		NicName:        "eth0",
 		TargetSubnetId: "subnet-db",
 		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on immediate RewireWorkloadNic, got %v", err)
+	}))
+	if err != nil {
+		t.Fatalf("RewireWorkloadNic immediate: %v", err)
 	}
-	afterBlockedWL, _ := store.GetWorkload("prod-core", "redis-cache")
-	if afterBlockedWL.Spec.Nics[0].SubnetId != origSubnet || afterBlockedWL.Spec.Nics[0].IpAddress != origIP {
-		t.Fatalf("blocked immediate rewire mutated redis-cache NIC: %+v", afterBlockedWL.Spec.Nics[0])
+	if immediateRewire.Msg.Receipt == nil || immediateRewire.Msg.AllocatedIp == "" {
+		t.Fatalf("expected Receipt and AllocatedIp, got %+v", immediateRewire.Msg)
+	}
+	updatedWL, _ := store.GetWorkload("prod-core", "redis-cache")
+	if updatedWL.Spec.Nics[0].SubnetId != "subnet-db" || updatedWL.Spec.Nics[0].IpAddress != immediateRewire.Msg.AllocatedIp {
+		t.Fatalf("workload NIC not updated after rewire: %+v", updatedWL.Spec.Nics[0])
+	}
+
+	select {
+	case pushed := <-topoUpdates:
+		if pushed == nil || len(pushed.Edges) == 0 {
+			t.Fatal("expected pushed topology with edges")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WatchTopology update push after NIC rewire")
+	}
+
+	staleRev := updatedWL.GetRevision().GetId()
+	if staleRev == "" {
+		t.Fatal("expected non-empty revision id after immediate rewire")
+	}
+	stagedBack, err := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
+		TenantId:       "prod-core",
+		WorkloadId:     "redis-cache",
+		NicName:        "eth0",
+		TargetSubnetId: "subnet-app",
+		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		DryRunOnly:     true,
+	}))
+	if err != nil {
+		t.Fatalf("RewireWorkloadNic staged back: %v", err)
+	}
+	if stagedBack.Msg.StagedOperation == nil || !stagedBack.Msg.StagedOperation.PartialNicRewire || stagedBack.Msg.StagedOperation.ExpectedResourceRevisionId != staleRev {
+		t.Fatalf("expected PartialNicRewire=true and ExpectedResourceRevisionId=%q, got %+v", staleRev, stagedBack.Msg.StagedOperation)
 	}
 
 	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
 	scaleSpec := map[string]any{
 		"id":         "redis-cache",
 		"vcpu":       3,
-		"memory_mib": beforeWL.Spec.MemoryMib,
-		"image_ref":  beforeWL.Spec.ImageRef,
-		"node_name":  beforeWL.NodeName,
+		"memory_mib": updatedWL.Spec.MemoryMib,
+		"image_ref":  updatedWL.Spec.ImageRef,
+		"node_name":  updatedWL.NodeName,
 		"nics": []any{
 			map[string]any{
 				"nic_name":   "eth0",
-				"subnet_id":  beforeWL.Spec.Nics[0].SubnetId,
-				"ip_address": beforeWL.Spec.Nics[0].IpAddress,
+				"subnet_id":  updatedWL.Spec.Nics[0].SubnetId,
+				"ip_address": updatedWL.Spec.Nics[0].IpAddress,
 			},
 		},
 	}
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-		Comment: "Concurrent vcpu scale",
+		Comment: "Concurrent vcpu scale before staged rewire commits",
 		Operations: []*arkv1.TransactionOperation{
 			{
 				OperationId: "op-scale-redis",
@@ -381,13 +425,12 @@ func TestPhase5PatchBayTraceRewireAndWatchTopology(t *testing.T) {
 		t.Fatalf("commit scale redis-cache: %v", err)
 	}
 
-	select {
-	case pushed := <-topoUpdates:
-		if pushed == nil || len(pushed.Edges) == 0 {
-			t.Fatal("expected pushed topology with edges")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for WatchTopology update push")
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Stale staged NIC rewire must abort",
+		Operations: []*arkv1.TransactionOperation{stagedBack.Msg.StagedOperation},
+	})); err == nil || connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected CodeAborted on stale ExpectedResourceRevisionId, got %v", err)
 	}
 
 	scaledWL, _ := store.GetWorkload("prod-core", "redis-cache")
@@ -400,21 +443,25 @@ func TestPhase5PatchBayTraceRewireAndWatchTopology(t *testing.T) {
 		ExpectedResourceRevisionId: scaledWL.GetRevision().GetId(),
 		PartialNicRewire:           true,
 		Spec: makeStruct(t, map[string]any{
-			"subnet_id": "subnet-db",
+			"subnet_id": "subnet-app",
 			"nics": []any{
-				map[string]any{"nic_name": "eth0", "subnet_id": "subnet-db", "ip_address": "10.20.2.77"},
+				map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.77"},
 			},
 		}),
 	}
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-		Comment:    "Partial NIC rewire must fail closed without Watchdog",
+		Mode:       arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:    "Partial NIC rewire preserves concurrent vcpu and image_ref",
 		Operations: []*arkv1.TransactionOperation{partialRewireOp},
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on PartialNicRewire commit, got %v", err)
+	})); err != nil {
+		t.Fatalf("CommitTransaction partial NIC rewire: %v", err)
 	}
-	if owner, taken := store.HasIP("10.20.2.77"); taken {
-		t.Fatalf("expected 10.20.2.77 unallocated after gate rejection, held by %s", owner)
+	afterPartialWL, _ := store.GetWorkload("prod-core", "redis-cache")
+	if afterPartialWL.Spec.Vcpu != 3 || afterPartialWL.Spec.ImageRef != updatedWL.Spec.ImageRef {
+		t.Fatalf("partial NIC rewire clobbered fields: vcpu=%d image=%q", afterPartialWL.Spec.Vcpu, afterPartialWL.Spec.ImageRef)
+	}
+	if len(afterPartialWL.Spec.Nics) == 0 || afterPartialWL.Spec.Nics[0].SubnetId != "subnet-app" || afterPartialWL.Spec.Nics[0].IpAddress != "10.20.1.77" {
+		t.Fatalf("partial NIC rewire did not update NIC: %+v", afterPartialWL.Spec.Nics)
 	}
 }
 
@@ -563,19 +610,27 @@ func TestPhase5JevCompileIntentSafetyLockAndFallback(t *testing.T) {
 
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
-		Comment:                "Confirm valid Ghost draft must fail closed without Watchdog",
+		Comment:                "Confirm valid Ghost draft",
+		Operations:             resp.Msg.Operations,
+		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         true,
+	})); err != nil {
+		t.Fatalf("expected valid confirmed Ghost draft commit to succeed: %v", err)
+	}
+	if _, ok := store.GetWorkload("prod-core", "jev-api"); !ok {
+		t.Fatal("expected jev-api in store after confirmed Ghost commit")
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Reject Ghost draft replay",
 		Operations:             resp.Msg.Operations,
 		ExpectedHeadRevisionId: resp.Msg.GhostPreview.HeadRevisionId,
 		GhostDraftId:           resp.Msg.GhostPreview.GhostDraftId,
 		GhostConfirmed:         true,
 	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on Ghost commit without Watchdog, got %v", err)
-	}
-	if _, ok := store.GetWorkload("prod-core", "jev-api"); ok {
-		t.Fatal("blocked Ghost commit unexpectedly created jev-api")
-	}
-	if headGhostAfter, _ := eng.HeadRevision(); headGhostAfter != headBefore {
-		t.Fatalf("blocked Ghost commit mutated Git HEAD: %s -> %s", headBefore, headGhostAfter)
+		t.Fatalf("expected CodeFailedPrecondition on Ghost draft replay, got %v", err)
 	}
 
 	responseKind = "RESOURCE_KIND_PLUGIN"
@@ -828,6 +883,32 @@ func TestPhase5GhostProvenanceRetryAndExpiry(t *testing.T) {
 		t.Fatalf("expected CodeFailedPrecondition on stripped-ID bypass matching active digest, got %v", err)
 	}
 
+	wrongActorReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Wrong actor",
+		Operations:             ops1,
+		ExpectedHeadRevisionId: head1,
+		GhostDraftId:           draft1,
+		GhostConfirmed:         true,
+	})
+	wrongActorReq.Header().Set("Authorization", "Bearer user:bob@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, wrongActorReq); err == nil || connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for bob on alice draft, got %v", err)
+	}
+
+	wrongModeReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment:                "Wrong mode",
+		Operations:             ops1,
+		ExpectedHeadRevisionId: head1,
+		GhostDraftId:           draft1,
+		GhostConfirmed:         true,
+	})
+	wrongModeReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, wrongModeReq); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for IMMEDIATE mode on Ghost draft, got %v", err)
+	}
+
 	editedOp := proto.Clone(ops1[0]).(*arkv1.TransactionOperation)
 	editedSpec := editedOp.Spec.AsMap()
 	editedNics := editedSpec["nics"].([]any)
@@ -848,31 +929,116 @@ func TestPhase5GhostProvenanceRetryAndExpiry(t *testing.T) {
 		t.Fatalf("expected Valid=true and updated digest after revalidation, got %+v (orig=%s)", revalResp.Msg, origDigest)
 	}
 
-	_ = srv
-	_ = head1
-	_ = nextTarget
-	_ = nextIP
-	headBeforeGhostCommit, _ := eng.HeadRevision()
-	confirmCommitReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+	eng.InjectNextCommitError(errors.New("transient git write failure"))
+	failCommitReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
-		Comment:                "Confirmed Ghost draft fails closed without Watchdog",
+		Comment:                "Transient failure must keep draft retryable",
 		Operations:             []*arkv1.TransactionOperation{editedOp},
 		ExpectedHeadRevisionId: revalResp.Msg.HeadRevisionId,
 		GhostDraftId:           draft1,
 		GhostConfirmed:         true,
 	})
-	confirmCommitReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
-	if _, err := txClient.CommitTransaction(ctx, confirmCommitReq); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on Ghost CommitTransaction without Watchdog, got %v", err)
-	}
-	if _, ok := store.GetWorkload("prod-core", "vm-ghost-test"); ok {
-		t.Fatal("blocked Ghost commit created vm-ghost-test")
+	failCommitReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, failCommitReq); err == nil {
+		t.Fatal("expected error from injected git failure")
 	}
 	if owner, taken := store.HasIP("10.20.1.122"); taken {
-		t.Fatalf("expected 10.20.1.122 unlocked after Watchdog gate, held by %s", owner)
+		t.Fatalf("expected 10.20.1.122 released after transient git failure, held by %s", owner)
 	}
-	if headAfterGhostCommit, _ := eng.HeadRevision(); headAfterGhostCommit != headBeforeGhostCommit {
-		t.Fatalf("blocked Ghost commit advanced Git HEAD: %s -> %s", headBeforeGhostCommit, headAfterGhostCommit)
+
+	retryCommitReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Retry same GhostDraftId after transient failure",
+		Operations:             []*arkv1.TransactionOperation{editedOp},
+		ExpectedHeadRevisionId: revalResp.Msg.HeadRevisionId,
+		GhostDraftId:           draft1,
+		GhostConfirmed:         true,
+	})
+	retryCommitReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, retryCommitReq); err != nil {
+		t.Fatalf("retry with same GhostDraftId after transient failure failed: %v", err)
+	}
+	wl, ok := store.GetWorkload("prod-core", "vm-ghost-test")
+	if !ok || wl.Spec.Nics[0].IpAddress != "10.20.1.122" {
+		t.Fatalf("expected vm-ghost-test at 10.20.1.122 after retry, got %+v", wl)
+	}
+
+	nextTarget = "vm-ghost-race"
+	nextIP = "10.20.1.123"
+	raceCompReq := connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "create vm-ghost-race",
+	})
+	raceCompReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	raceComp, err := intentClient.CompileIntent(ctx, raceCompReq)
+	if err != nil {
+		t.Fatalf("CompileIntent race: %v", err)
+	}
+	draft2 := raceComp.Msg.GhostPreview.GhostDraftId
+	entered, unblock := lease.arm()
+	firstDone := make(chan error, 1)
+	go func() {
+		r1 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+			Comment:                "Concurrent commit 1",
+			Operations:             raceComp.Msg.Operations,
+			ExpectedHeadRevisionId: raceComp.Msg.GhostPreview.HeadRevisionId,
+			GhostDraftId:           draft2,
+			GhostConfirmed:         true,
+		})
+		r1.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		_, cErr := txClient.CommitTransaction(ctx, r1)
+		firstDone <- cErr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first commit to enter blocking lease")
+	}
+
+	r2 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Concurrent commit 2 while InFlight",
+		Operations:             raceComp.Msg.Operations,
+		ExpectedHeadRevisionId: raceComp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           draft2,
+		GhostConfirmed:         true,
+	})
+	r2.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, r2); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		unblock()
+		t.Fatalf("expected CodeFailedPrecondition on concurrent Ghost InFlight commit, got %v", err)
+	}
+	unblock()
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first concurrent ghost commit failed: %v", err)
+	}
+
+	nextTarget = "vm-ghost-exp"
+	nextIP = "10.20.1.124"
+	expCompReq := connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "create vm-ghost-exp",
+	})
+	expCompReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	expComp, err := intentClient.CompileIntent(ctx, expCompReq)
+	if err != nil {
+		t.Fatalf("CompileIntent expiry: %v", err)
+	}
+	srv.GhostDraftStore().SetNowFunc(func() time.Time {
+		return time.Now().UTC().Add(16 * time.Minute)
+	})
+	expCommitReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:                   arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment:                "Expired ghost draft",
+		Operations:             expComp.Msg.Operations,
+		ExpectedHeadRevisionId: expComp.Msg.GhostPreview.HeadRevisionId,
+		GhostDraftId:           expComp.Msg.GhostPreview.GhostDraftId,
+		GhostConfirmed:         true,
+	})
+	expCommitReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, expCommitReq); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition on expired ghost draft, got %v", err)
 	}
 }
 
@@ -1040,7 +1206,7 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 	_ = offlineStore
 
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
 		Comment: "Missing ExpectedResourceRevisionId on PatchUpdate",
 		Operations: []*arkv1.TransactionOperation{
 			{
@@ -1059,25 +1225,6 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 
 	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
-		Comment: "Staged PatchUpdate blocked without Watchdog",
-		Operations: []*arkv1.TransactionOperation{
-			{
-				OperationId:                "op-patch-staged-blocked",
-				Action:                     arkv1.OperationAction_OPERATION_ACTION_UPDATE,
-				Kind:                       arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-				TenantId:                   "prod-core",
-				TargetName:                 "vm-gpu-preserve",
-				ExpectedResourceRevisionId: baseRev,
-				PatchUpdate:                true,
-				Spec:                       makeStruct(t, map[string]any{"id": "vm-gpu-preserve", "vcpu": 6}),
-			},
-		},
-	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) on staged PatchUpdate, got %v", err)
-	}
-
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 		Comment: "Direct PatchUpdate with valid revision guard",
 		Operations: []*arkv1.TransactionOperation{
 			{
@@ -1157,12 +1304,10 @@ func TestPhase5WatchTopologyMultiTenantAndVPCScoped(t *testing.T) {
 			TenantId: "tenant-b", TargetName: "vpc-tb", Spec: makeStruct(t, map[string]any{"id": "vpc-tb", "cidr_block": "10.90.0.0/16"}),
 		},
 	}
-	for _, op := range seedOps {
-		if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-			Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, Comment: "Seed multi-tenant resource " + op.TargetName, Operations: []*arkv1.TransactionOperation{op},
-		})); err != nil {
-			t.Fatalf("seed multi-tenant %s: %v", op.TargetName, err)
-		}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_STAGED, Comment: "Seed multi-tenant VPCs", Operations: seedOps,
+	})); err != nil {
+		t.Fatalf("seed multi-tenant VPCs: %v", err)
 	}
 
 	openScopedStream := func(tenantID, vpcID string) (chan *arkv1.NetworkTopology, func()) {
@@ -1335,18 +1480,36 @@ func TestPhase5InsideLeaseHeadConcurrencyAbort(t *testing.T) {
 		t.Fatal("aborted CommitTransaction wrote vm-race-a manifest")
 	}
 
-	if _, rErr := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
-		TenantId:       "prod-core",
-		WorkloadId:     "redis-cache",
-		NicName:        "eth0",
-		TargetSubnetId: "subnet-db",
-		IpAddress:      "10.20.2.142",
-		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-	})); rErr == nil || connect.CodeOf(rErr) != connect.CodeFailedPrecondition {
-		t.Fatalf("expected CodeFailedPrecondition (WATCHDOG_REQUIRED) for immediate RewireWorkloadNic without Watchdog, got %v", rErr)
+	enteredB, unblockB := lease.arm()
+	errBCh := make(chan error, 1)
+	go func() {
+		_, rErr := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
+			TenantId:       "prod-core",
+			WorkloadId:     "redis-cache",
+			NicName:        "eth0",
+			TargetSubnetId: "subnet-db",
+			IpAddress:      "10.20.2.142",
+			Mode:           arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		}))
+		errBCh <- rErr
+	}()
+	select {
+	case <-enteredB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RewireWorkloadNic to hit lease gate")
+	}
+	if _, _, err := otherEng.CommitBundle(ctx, "rival@ark", "127.0.0.1", "prod-core", "Rival commit B", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: "tenants/prod-core/notes/rival-b.txt", Content: []byte("rival-b\n")},
+	}); err != nil {
+		unblockB()
+		t.Fatalf("otherEng CommitBundle B: %v", err)
+	}
+	unblockB()
+	if err := <-errBCh; err == nil || connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected CodeAborted for RewireWorkloadNic racing inside lease, got %v", err)
 	}
 	if owner, taken := store.HasIP("10.20.2.142"); taken {
-		t.Fatalf("expected 10.20.2.142 untaken after RewireWorkloadNic gate rejection, held by %s", owner)
+		t.Fatalf("expected 10.20.2.142 released after RewireWorkloadNic abort, held by %s", owner)
 	}
 }
 
