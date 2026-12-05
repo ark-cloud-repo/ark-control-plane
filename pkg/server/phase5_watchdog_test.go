@@ -401,3 +401,142 @@ func TestRollbackRetriesTransientFailureAndPreservesIPLocks(t *testing.T) {
 		}
 	})
 }
+
+func TestConcurrentSameWorkloadSameIPReservationIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("overlapping_same_workload_rejected_and_winner_ip_preserved", func(t *testing.T) {
+		lease := newBlockingRollbackLease()
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), lease)
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog: bw,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		lease.ArmBlockNext()
+		req1ErrCh := make(chan error, 1)
+		go func() {
+			req1 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "First create vm-iso-1 at 10.20.1.181",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-iso-1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-iso-1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-iso-1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+						}),
+					},
+				},
+			})
+			req1.Header().Set("Authorization", "Bearer user:alice@ark.io")
+			_, cErr := txClient.CommitTransaction(ctx, req1)
+			req1ErrCh <- cErr
+		}()
+
+		<-lease.acquireCalled
+
+		req2 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Overlapping create vm-iso-1 at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-2",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req2.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req2); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected overlapping same-workload req2 CodeAlreadyExists, got %v", err)
+		}
+
+		req3 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival create vm-iso-rival at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-3",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-rival",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-rival", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req3.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req3); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival req3 CodeAlreadyExists, got %v", err)
+		}
+
+		close(lease.unblockCh)
+		if err := <-req1ErrCh; err != nil {
+			t.Fatalf("winner req1 failed: %v", err)
+		}
+		if owner, taken := store.HasIP("10.20.1.181"); !taken || owner != "vm-iso-1" {
+			t.Fatalf("expected 10.20.1.181 held by vm-iso-1, got (%q, %v)", owner, taken)
+		}
+
+		req4 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Post-commit rival vm-iso-rival-2 at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-4",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-rival-2",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-rival-2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req4.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req4); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected post-commit rival req4 CodeAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("abort_after_commit_is_noop", func(t *testing.T) {
+		store := cache.NewStore(true)
+		res, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.189", OwnerID: "vm-iso-keep"}}, nil)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs: %v", err)
+		}
+		store.CommitBatchReservation(res)
+		store.AbortBatchReservation(res)
+		if owner, taken := store.HasIP("10.20.1.189"); !taken || owner != "vm-iso-keep" {
+			t.Fatalf("expected 10.20.1.189 retained after Commit+Abort, got (%q, %v)", owner, taken)
+		}
+	})
+}

@@ -306,6 +306,9 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 	if strings.TrimSpace(rec.BatchID) == "" {
 		return fmt.Errorf("batch_id is required")
 	}
+	if b.store != nil && res != nil {
+		b.store.CommitBatchReservation(res)
+	}
 	b.mu.Lock()
 	storedRec := clonePendingBatchRecord(rec)
 	if strings.TrimSpace(storedRec.Phase) == "" {

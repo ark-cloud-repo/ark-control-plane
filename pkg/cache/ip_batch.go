@@ -13,6 +13,8 @@ type IPClaim struct {
 }
 
 type BatchReservation struct {
+	Token       uint64
+	Committed   bool
 	NewlyLocked []IPClaim
 	DualHeldOld []IPClaim
 }
@@ -23,6 +25,10 @@ func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReserva
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 
+	if s.ipPendingTokens == nil {
+		s.ipPendingTokens = make(map[string]uint64)
+	}
+
 	seen := make(map[string]string, len(sorted))
 	for _, claim := range sorted {
 		if prevOwner, ok := seen[claim.IP]; ok && prevOwner != claim.OwnerID {
@@ -32,14 +38,20 @@ func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReserva
 		if existing, taken := s.ipLocks[claim.IP]; taken && existing != claim.OwnerID {
 			return nil, fmt.Errorf("ip %s already allocated to %s", claim.IP, existing)
 		}
+		if s.ipPendingTokens[claim.IP] != 0 {
+			return nil, fmt.Errorf("ip %s already reserved by in-flight batch", claim.IP)
+		}
 	}
 
-	res := &BatchReservation{}
+	s.nextIPToken++
+	tok := s.nextIPToken
+	res := &BatchReservation{Token: tok}
 	newSet := make(map[string]bool, len(sorted))
 	for _, claim := range sorted {
 		newSet[claim.IP+"|"+claim.OwnerID] = true
 		if existing, taken := s.ipLocks[claim.IP]; !taken || existing != claim.OwnerID {
 			s.ipLocks[claim.IP] = claim.OwnerID
+			s.ipPendingTokens[claim.IP] = tok
 			res.NewlyLocked = append(res.NewlyLocked, claim)
 		}
 	}
@@ -51,15 +63,35 @@ func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReserva
 	return res, nil
 }
 
-func (s *Store) AbortBatchReservation(res *BatchReservation) {
-	if res == nil || len(res.NewlyLocked) == 0 {
+func (s *Store) CommitBatchReservation(res *BatchReservation) {
+	if res == nil || res.Token == 0 {
 		return
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
+	res.Committed = true
 	for _, claim := range res.NewlyLocked {
-		if s.ipLocks[claim.IP] == claim.OwnerID {
-			delete(s.ipLocks, claim.IP)
+		if s.ipPendingTokens[claim.IP] == res.Token {
+			delete(s.ipPendingTokens, claim.IP)
+		}
+	}
+}
+
+func (s *Store) AbortBatchReservation(res *BatchReservation) {
+	if res == nil || res.Token == 0 || len(res.NewlyLocked) == 0 {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	if res.Committed {
+		return
+	}
+	for _, claim := range res.NewlyLocked {
+		if s.ipPendingTokens[claim.IP] == res.Token {
+			delete(s.ipPendingTokens, claim.IP)
+			if s.ipLocks[claim.IP] == claim.OwnerID {
+				delete(s.ipLocks, claim.IP)
+			}
 		}
 	}
 }
