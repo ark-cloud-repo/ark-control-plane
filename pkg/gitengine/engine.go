@@ -34,9 +34,11 @@ import (
 const actionEventsTrailer = "Ark-Action-Events:"
 
 var (
-	ErrActivityNotFound = errors.New("activity not found")
-	ErrRevisionNotFound = errors.New("revision not found")
-	ErrRootRollback     = errors.New("cannot rollback root revision")
+	ErrActivityNotFound         = errors.New("activity not found")
+	ErrRevisionNotFound         = errors.New("revision not found")
+	ErrRootRollback             = errors.New("cannot rollback root revision")
+	ErrStaleHeadRevision        = errors.New("head revision changed since simulation")
+	ErrResourceRevisionConflict = errors.New("resource modified concurrently")
 )
 
 type Lease interface {
@@ -76,6 +78,13 @@ type BundleOp struct {
 	DeleteDir string
 }
 
+type LeaseCommitResult struct {
+	Ops     []BundleOp
+	Actions []*arkv1.ActionItem
+}
+
+type LeaseCommitFn func(currentHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*LeaseCommitResult, error)
+
 type trailerPayload struct {
 	ActivityID    string                  `json:"activity_id"`
 	TenantID      string                  `json:"tenant_id"`
@@ -89,10 +98,11 @@ type trailerPayload struct {
 }
 
 type Engine struct {
-	mu     sync.RWMutex
-	repo   *git.Repository
-	lease  Lease
-	mirror MirrorFunc
+	mu            sync.RWMutex
+	repo          *git.Repository
+	lease         Lease
+	mirror        MirrorFunc
+	nextCommitErr error
 }
 
 func OpenBare(dir string, lease Lease) (*Engine, error) {
@@ -137,6 +147,74 @@ func (e *Engine) SetMirrorFunc(fn MirrorFunc) {
 	e.mirror = fn
 }
 
+func (e *Engine) InjectNextCommitError(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextCommitErr = err
+}
+
+func (e *Engine) LastCommitForPath(filePath string) (string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	rev := e.lastCommitForPathLocked(filePath)
+	return rev, nil
+}
+
+func (e *Engine) lastCommitForPathLocked(filePath string) string {
+	cleanPath := strings.TrimPrefix(path.Clean(filePath), "/")
+	head, err := e.repo.Head()
+	if err != nil {
+		return ""
+	}
+	cur, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return ""
+	}
+	curTree, err := cur.Tree()
+	if err != nil {
+		return ""
+	}
+	curEntry, err := curTree.FindEntry(cleanPath)
+	if err != nil {
+		for {
+			if len(cur.ParentHashes) == 0 {
+				return ""
+			}
+			parent, pErr := e.repo.CommitObject(cur.ParentHashes[0])
+			if pErr != nil {
+				return ""
+			}
+			pTree, ptErr := parent.Tree()
+			if ptErr != nil {
+				return ""
+			}
+			if _, peErr := pTree.FindEntry(cleanPath); peErr == nil {
+				return cur.Hash.String()
+			}
+			cur = parent
+		}
+	}
+	for {
+		if len(cur.ParentHashes) == 0 {
+			return cur.Hash.String()
+		}
+		parent, pErr := e.repo.CommitObject(cur.ParentHashes[0])
+		if pErr != nil {
+			return cur.Hash.String()
+		}
+		pTree, ptErr := parent.Tree()
+		if ptErr != nil {
+			return cur.Hash.String()
+		}
+		pEntry, peErr := pTree.FindEntry(cleanPath)
+		if peErr != nil || pEntry.Hash != curEntry.Hash {
+			return cur.Hash.String()
+		}
+		cur = parent
+		curEntry = pEntry
+	}
+}
+
 func (e *Engine) HeadRevision() (string, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -176,56 +254,128 @@ func (e *Engine) CommitBundle(
 	actions []*arkv1.ActionItem,
 	ops []BundleOp,
 ) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	return e.CommitBundleWithExpectedHead(
+		ctx,
+		actor,
+		sourceIP,
+		tenantID,
+		"",
+		title,
+		status,
+		failureReason,
+		timing,
+		actions,
+		ops,
+	)
+}
+
+func (e *Engine) CommitBundleWithExpectedHead(
+	ctx context.Context,
+	actor, sourceIP, tenantID, expectedHeadRevID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	actions []*arkv1.ActionItem,
+	ops []BundleOp,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	ev, rev, _, err := e.CommitWithLeaseCheck(
+		ctx,
+		actor,
+		sourceIP,
+		tenantID,
+		expectedHeadRevID,
+		title,
+		status,
+		failureReason,
+		timing,
+		nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*LeaseCommitResult, error) {
+			return &LeaseCommitResult{Ops: ops, Actions: actions}, nil
+		},
+	)
+	return ev, rev, err
+}
+
+func (e *Engine) CommitWithLeaseCheck(
+	ctx context.Context,
+	actor, sourceIP, tenantID, expectedHeadRevID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	onLeaseAcquired func(),
+	prepare LeaseCommitFn,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, string, error) {
 	if err := e.lease.Acquire(ctx); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	defer func() { _ = e.lease.Release(ctx) }()
+	if onLeaseAcquired != nil {
+		onLeaseAcquired()
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	files := map[string][]byte{}
 	var parents []plumbing.Hash
+	var curHead string
 	head, err := e.repo.Head()
 	if err == nil {
+		curHead = head.Hash().String()
 		headCommit, cErr := e.repo.CommitObject(head.Hash())
 		if cErr != nil {
-			return nil, nil, cErr
+			return nil, nil, curHead, cErr
 		}
 		files, cErr = readTreeFiles(headCommit)
 		if cErr != nil {
-			return nil, nil, cErr
+			return nil, nil, curHead, cErr
 		}
 		parents = []plumbing.Hash{head.Hash()}
 	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 
-	for _, op := range ops {
-		if op.DeleteDir != "" {
-			prefix := strings.TrimSuffix(path.Clean(op.DeleteDir), "/") + "/"
-			for k := range files {
-				if strings.HasPrefix(k, prefix) || k == strings.TrimSuffix(prefix, "/") {
-					delete(files, k)
-				}
-			}
-			continue
-		}
-		cleanPath := strings.TrimPrefix(path.Clean(op.Path), "/")
-		if op.Delete {
-			delete(files, cleanPath)
-		} else {
-			buf := make([]byte, len(op.Content))
-			copy(buf, op.Content)
-			files[cleanPath] = buf
-		}
+	if strings.TrimSpace(expectedHeadRevID) != "" && curHead != expectedHeadRevID {
+		return nil, nil, curHead, ErrStaleHeadRevision
 	}
 
+	var res *LeaseCommitResult
+	if prepare != nil {
+		res, err = prepare(curHead, cloneFilesMap(files), e.lastCommitForPathLocked)
+		if err != nil {
+			return nil, nil, curHead, err
+		}
+	}
+	if res == nil {
+		res = &LeaseCommitResult{}
+	}
+	if e.nextCommitErr != nil {
+		injectedErr := e.nextCommitErr
+		e.nextCommitErr = nil
+		return nil, nil, curHead, injectedErr
+	}
+
+	applyBundleOpsToFiles(files, res.Ops)
 	treeHash, err := writeTreeFiles(e.repo, files)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, curHead, err
 	}
-	return e.commitTreeLocked(actor, sourceIP, tenantID, title, status, failureReason, timing, actions, treeHash, parents)
+	ev, rev, err := e.commitTreeLocked(
+		actor,
+		sourceIP,
+		tenantID,
+		title,
+		status,
+		failureReason,
+		timing,
+		res.Actions,
+		treeHash,
+		parents,
+	)
+	if err != nil {
+		return nil, nil, curHead, err
+	}
+	return ev, rev, curHead, nil
 }
 
 func (e *Engine) commitTreeLocked(
@@ -1066,4 +1216,72 @@ func newActivityID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return "act-" + hex.EncodeToString(b[:])
+}
+
+func applyBundleOpsToFiles(files map[string][]byte, ops []BundleOp) {
+	for _, op := range ops {
+		if op.DeleteDir != "" {
+			prefix := strings.TrimSuffix(path.Clean(op.DeleteDir), "/") + "/"
+			for k := range files {
+				if strings.HasPrefix(k, prefix) || k == strings.TrimSuffix(prefix, "/") {
+					delete(files, k)
+				}
+			}
+			continue
+		}
+		cleanPath := strings.TrimPrefix(path.Clean(op.Path), "/")
+		if op.Delete {
+			delete(files, cleanPath)
+		} else {
+			buf := make([]byte, len(op.Content))
+			copy(buf, op.Content)
+			files[cleanPath] = buf
+		}
+	}
+}
+
+func cloneFilesMap(in map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(in))
+	for k, v := range in {
+		buf := make([]byte, len(v))
+		copy(buf, v)
+		out[k] = buf
+	}
+	return out
+}
+
+func ComputeSpecDeltas(currentSpec, targetSpec map[string]any) []*arkv1.FieldDelta {
+	keysMap := make(map[string]bool)
+	for k := range currentSpec {
+		keysMap[k] = true
+	}
+	for k := range targetSpec {
+		keysMap[k] = true
+	}
+	keys := make([]string, 0, len(keysMap))
+	for k := range keysMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var deltas []*arkv1.FieldDelta
+	for _, k := range keys {
+		before := formatSpecValue(currentSpec[k])
+		after := formatSpecValue(targetSpec[k])
+		if before != after {
+			deltas = append(deltas, &arkv1.FieldDelta{
+				Field:       k,
+				BeforeValue: before,
+				AfterValue:  after,
+			})
+		}
+	}
+	return deltas
+}
+
+func formatSpecValue(v any) string {
+	if v == nil {
+		return "none"
+	}
+	return fmt.Sprint(v)
 }

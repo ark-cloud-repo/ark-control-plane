@@ -14,6 +14,8 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
@@ -45,16 +47,19 @@ type ServerOptions struct {
 	AdminUser         string
 	AdminPasswordHash string
 	RequireAuth       bool
+	PacketTracer      nettrace.PacketTracer
+	JevBridge         *jevbridge.Client
 }
 
 type Server struct {
-	store     *cache.Store
-	engine    *gitengine.Engine
-	validator *validator.Validator
-	upgrade   *upgrade.Manager
-	proxy     *consoleproxy.Proxy
-	opts      ServerOptions
-	handler   http.Handler
+	store       *cache.Store
+	engine      *gitengine.Engine
+	validator   *validator.Validator
+	upgrade     *upgrade.Manager
+	proxy       *consoleproxy.Proxy
+	ghostDrafts *GhostDraftStore
+	opts        ServerOptions
+	handler     http.Handler
 }
 
 func NewServer(
@@ -76,15 +81,20 @@ func NewServerWithOptions(
 	opts ServerOptions,
 ) *Server {
 	s := &Server{
-		store:     store,
-		engine:    engine,
-		validator: val,
-		upgrade:   upg,
-		proxy:     proxy,
-		opts:      opts,
+		store:       store,
+		engine:      engine,
+		validator:   val,
+		upgrade:     upg,
+		proxy:       proxy,
+		ghostDrafts: newGhostDraftStore(),
+		opts:        opts,
 	}
 	s.handler = s.buildHandler()
 	return s
+}
+
+func (s *Server) GhostDraftStore() *GhostDraftStore {
+	return s.ghostDrafts
 }
 
 func (s *Server) Handler() http.Handler {
@@ -113,6 +123,15 @@ func (s *Server) buildHandler() http.Handler {
 		mux.Handle("/internal/git/state.git", gitHandler)
 	}
 
+	tracer := s.opts.PacketTracer
+	if tracer == nil {
+		tracer = nettrace.NewStandaloneSimulator(s.store)
+	}
+	jev := s.opts.JevBridge
+	if jev == nil {
+		jev = jevbridge.NewClient("")
+	}
+
 	svc := &services{
 		store:          s.store,
 		engine:         s.engine,
@@ -121,6 +140,9 @@ func (s *Server) buildHandler() http.Handler {
 		proxy:          s.proxy,
 		joinManager:    s.opts.JoinManager,
 		postCommitHook: s.opts.PostCommitHook,
+		tracer:         tracer,
+		jevBridge:      jev,
+		ghostDrafts:    s.ghostDrafts,
 	}
 
 	p1, h1 := arkv1connect.NewWorkloadServiceHandler(svc)
@@ -137,6 +159,12 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p6, h6)
 	p7, h7 := arkv1connect.NewTransactionServiceHandler(svc)
 	mux.Handle(p7, h7)
+	p8, h8 := arkv1connect.NewNetworkDiagnosticsServiceHandler(svc)
+	mux.Handle(p8, h8)
+	p9, h9 := arkv1connect.NewPatchBayServiceHandler(svc)
+	mux.Handle(p9, h9)
+	p10, h10 := arkv1connect.NewIntentServiceHandler(svc)
+	mux.Handle(p10, h10)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))
