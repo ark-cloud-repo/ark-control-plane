@@ -412,10 +412,6 @@ func (s *Store) DeleteWorkload(id string) bool {
 	}
 	s.mu.Unlock()
 	if ok {
-		if !s.hasActiveBatchIPChecker() {
-			s.ReleaseIPsByOwner(w.Id)
-			s.ReleaseIPsByOwner(w.Name)
-		}
 		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, w.Id)
 		if w.Relations != nil {
 			s.PublishTopology(w.TenantId, w.Relations.VpcId)

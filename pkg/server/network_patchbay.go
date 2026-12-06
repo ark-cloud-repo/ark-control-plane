@@ -170,7 +170,40 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 		}), nil
 	}
 
-	return nil, connect.NewError(connect.CodeFailedPrecondition, ErrWatchdogRequired)
+	if s.batchWatchdog == nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, ErrWatchdogRequired)
+	}
+
+	if !valid {
+		for _, r := range results {
+			if !r.Passed {
+				code := connect.CodeInvalidArgument
+				if r.ErrorCode == "IP_CONFLICT" {
+					code = connect.CodeAlreadyExists
+				}
+				return nil, connect.NewError(code, fmt.Errorf("%s: %s", r.ErrorCode, r.ErrorMessage))
+			}
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("nic rewire validation failed"))
+	}
+
+	comment := fmt.Sprintf("Rewire NIC %s on %s to subnet %s (%s)", nicName, cloned.Name, targetSub.Name, ipAddr)
+	resp, err := s.applyTransactionWithHead(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, comment, []*arkv1.TransactionOperation{op}, headBeforeRead)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Activity != nil && len(resp.Activity.Actions) > 0 {
+		resp.Activity.Actions[0].ActionType = arkv1.ActionType_ACTION_TYPE_REWIRE_NIC
+		resp.Activity.Actions[0].BadgeLabel = "REWIRE NIC"
+	}
+	updated, _ := s.store.GetWorkload(tenant, cloned.Name)
+	return connect.NewResponse(&arkv1.RewireWorkloadNicResponse{
+		Workload:        updated,
+		AllocatedIp:     ipAddr,
+		StagedOperation: op,
+		Validation:      valResp,
+		Receipt:         resp.Receipt,
+	}), nil
 }
 
 func (s *services) pickFreeSubnetIP(sub *arkv1.Subnet, ownerID string) (string, error) {

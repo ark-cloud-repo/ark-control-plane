@@ -1,0 +1,990 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"net/http/httptest"
+)
+
+func TestRollbackRefusesToOverwriteSubsequentTargetCommit(t *testing.T) {
+	ctx := context.Background()
+	srv, ts, _, eng := newPhase5HarnessWithServer(t)
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-conflict",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-conf-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-conflict",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-conflict", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("commit vm-conflict: %v", err)
+	}
+	c1Rev := c1Resp.Msg.Receipt.Revision.Id
+	syncer := k8s.NewClusterSyncer(nil, srv.store, "")
+	syncer.SetBatchObserver(srv.BatchWatchdog())
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-conflict", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-conflict", "vmi-conflict-1", "Running", []string{"10.20.1.151"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
+
+	var failedBatchID string
+	var hookMu sync.Mutex
+	srv.BatchWatchdog().SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+		OnRegister: func(rec watchdog.PendingBatchRecord) {
+			hookMu.Lock()
+			failedBatchID = rec.BatchID
+			hookMu.Unlock()
+		},
+	})
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Update vm-conflict to vcpu=4",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-conf-u1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-conflict",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-conflict", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("commit update vm-conflict: %v", err)
+	}
+
+	newerManifest, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-conflict", map[string]any{
+		"id": "vm-conflict", "vcpu": 8, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.151"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest newer: %v", err)
+	}
+	targetPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-conflict")
+	if _, _, err := eng.CommitBundle(ctx, "operator@ark", "127.0.0.1", "prod-core", "Out-of-band operator update vcpu=8", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: targetPath, Content: newerManifest},
+	}); err != nil {
+		t.Fatalf("CommitBundle out-of-band: %v", err)
+	}
+
+	if err := srv.BatchWatchdog().TriggerBatchFatalRollback(failedBatchID); err != nil {
+		t.Fatalf("TriggerBatchFatalRollback: %v", err)
+	}
+	if _, err := srv.BatchWatchdog().CompleteRuntimeBatchRollback(ctx, failedBatchID); !errors.Is(err, watchdog.ErrRollbackTargetDiverged) {
+		t.Fatalf("expected ErrRollbackTargetDiverged, got %v", err)
+	}
+	if _, phase, ok := srv.BatchWatchdog().ActiveBatch(failedBatchID); !ok || phase != "RollbackConflict" {
+		t.Fatalf("expected phase RollbackConflict, got (%q, %v)", phase, ok)
+	}
+	files, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles: %v", err)
+	}
+	parsed, err := adapters.ParseManifest(files[targetPath])
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if vcpu, _ := parsed.Spec["vcpu"].(int); vcpu != 8 {
+		if fv, _ := parsed.Spec["vcpu"].(float64); int(fv) != 8 {
+			t.Fatalf("expected subsequent vcpu=8 manifest preserved, got %+v", parsed.Spec["vcpu"])
+		}
+	}
+}
+
+type testRetryLease struct {
+	mu      sync.Mutex
+	failErr error
+}
+
+func (l *testRetryLease) Acquire(_ context.Context) error {
+	l.mu.Lock()
+	err := l.failErr
+	l.mu.Unlock()
+	return err
+}
+
+func (l *testRetryLease) Release(_ context.Context) error {
+	return nil
+}
+
+func TestStandaloneModeCreateRewireDeleteCleansUpIPs(t *testing.T) {
+	ctx := context.Background()
+	srv, ts, store, eng := newPhase5HarnessWithServer(t)
+	srv.BatchWatchdog().SetStandaloneAutoSettle(true)
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	patchBayClient := arkv1connect.NewPatchBayServiceClient(ts.Client(), ts.URL)
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-standalone-a",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-st-create-a",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-standalone-a",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-standalone-a", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.161"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("create vm-standalone-a: %v", err)
+	}
+	if _, taken := store.HasIP("10.20.1.161"); !taken {
+		t.Fatal("expected 10.20.1.161 reserved after create")
+	}
+	if unsettled, err := eng.ListUnsettledPendingBatches(); err != nil || len(unsettled) != 0 {
+		t.Fatalf("expected 0 unsettled batches in standalone mode after create, got (%d, %v)", len(unsettled), err)
+	}
+
+	if _, err := patchBayClient.RewireWorkloadNic(ctx, connect.NewRequest(&arkv1.RewireWorkloadNicRequest{
+		TenantId:       "prod-core",
+		WorkloadId:     "vm-standalone-a",
+		NicName:        "eth0",
+		TargetSubnetId: "subnet-db",
+		IpAddress:      "10.20.2.161",
+		Mode:           arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+	})); err != nil {
+		t.Fatalf("rewire vm-standalone-a: %v", err)
+	}
+	if owner, taken := store.HasIP("10.20.1.161"); taken {
+		t.Fatalf("expected old IP 10.20.1.161 released in standalone mode after rewire, held by %s", owner)
+	}
+	if _, taken := store.HasIP("10.20.2.161"); !taken {
+		t.Fatal("expected new IP 10.20.2.161 reserved after rewire")
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Reuse freed 10.20.1.161 for vm-standalone-b",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-st-create-b",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-standalone-b",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-standalone-b", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.161"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("reuse freed IP 10.20.1.161 failed: %v", err)
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Delete vm-standalone-a",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-st-del-a",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-standalone-a",
+			},
+		},
+	})); err != nil {
+		t.Fatalf("delete vm-standalone-a: %v", err)
+	}
+	if owner, taken := store.HasIP("10.20.2.161"); taken {
+		t.Fatalf("expected 10.20.2.161 released in standalone mode after delete, held by %s", owner)
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Reuse freed 10.20.2.161 for vm-standalone-c",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-st-create-c",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-standalone-c",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-standalone-c", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-db", "ip_address": "10.20.2.161"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("reuse freed IP 10.20.2.161 failed: %v", err)
+	}
+	if unsettled, err := eng.ListUnsettledPendingBatches(); err != nil || len(unsettled) != 0 {
+		t.Fatalf("expected 0 unsettled batches in standalone mode at end, got (%d, %v)", len(unsettled), err)
+	}
+}
+
+func TestRollbackRetriesTransientFailureAndPreservesIPLocks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("transient_commit_failure_recovers_on_retry", func(t *testing.T) {
+		srv, ts, _, eng := newPhase5HarnessWithServer(t)
+		srv.BatchWatchdog().SetRollbackRetryPolicy(3, 5*time.Millisecond)
+		var batchID string
+		var mu sync.Mutex
+		srv.BatchWatchdog().SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+			OnRegister: func(rec watchdog.PendingBatchRecord) {
+				mu.Lock()
+				batchID = rec.BatchID
+				mu.Unlock()
+			},
+		})
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+		resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create vm-retry-a",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-retry-a",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-retry-a",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-retry-a", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.171"}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("commit vm-retry-a: %v", err)
+		}
+		commitRev := resp.Msg.Receipt.Revision.Id
+		syncer := k8s.NewClusterSyncer(nil, srv.store, "")
+		syncer.SetBatchObserver(srv.BatchWatchdog())
+
+		eng.InjectNextCommitError(errors.New("transient git lease timeout"))
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("", "main@sha1:"+commitRev, false, true, "ApplyFailed"))
+
+		if _, phase, ok := srv.BatchWatchdog().ActiveBatch(batchID); !ok || phase != "RollingBackRuntime" {
+			t.Fatalf("expected RollingBackRuntime after automatic retry, got (%q, %v)", phase, ok)
+		}
+		attempts, lastErr, ok := srv.BatchWatchdog().RollbackStatus(batchID)
+		if !ok || attempts != 1 || !strings.Contains(lastErr, "transient git lease timeout") {
+			t.Fatalf("expected attempts=1 and recorded transient error, got (%d, %q, %v)", attempts, lastErr, ok)
+		}
+	})
+
+	t.Run("exhausted_retries_keep_restoring_phase_and_ip_locks", func(t *testing.T) {
+		lease := &testRetryLease{}
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), lease)
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		bw.SetRollbackRetryPolicy(2, 5*time.Millisecond)
+		var mu sync.Mutex
+		var lastBatchID string
+		bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+			OnRegister: func(rec watchdog.PendingBatchRecord) {
+				mu.Lock()
+				lastBatchID = rec.BatchID
+				mu.Unlock()
+			},
+		})
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog: bw,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		seedResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create vm-retry-b",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-retry-b1",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-retry-b",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-retry-b", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.172"}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("create vm-retry-b: %v", err)
+		}
+		syncer := k8s.NewClusterSyncer(nil, store, "")
+		syncer.SetBatchObserver(bw)
+		syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-retry-b", "Running", 2))
+		syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-retry-b", "vmi-rb-1", "Running", []string{"10.20.1.172"}))
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+seedResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+		updResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Update vm-retry-b IP to 10.20.1.173",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-retry-b2",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-retry-b",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-retry-b", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.173"}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("update vm-retry-b: %v", err)
+		}
+		updRev := updResp.Msg.Receipt.Revision.Id
+		updBatchID := lastBatchID
+
+		lease.mu.Lock()
+		lease.failErr = errors.New("persistent etcd lease outage")
+		lease.mu.Unlock()
+
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+seedResp.Msg.Receipt.Revision.Id, "main@sha1:"+updRev, false, true, "ApplyFailed"))
+
+		if _, phase, ok := bw.ActiveBatch(updBatchID); !ok || phase != "Restoring" {
+			t.Fatalf("expected phase Restoring when retries exhausted, got (%q, %v)", phase, ok)
+		}
+		attempts, lastErr, ok := bw.RollbackStatus(updBatchID)
+		if !ok || attempts != 2 || !strings.Contains(lastErr, "persistent etcd lease outage") {
+			t.Fatalf("expected attempts=2 with persistent error recorded, got (%d, %q, %v)", attempts, lastErr, ok)
+		}
+		if _, okOld := store.HasIP("10.20.1.172"); !okOld {
+			t.Fatal("expected prior IP 10.20.1.172 still locked when rollback retries fail")
+		}
+		if _, okNew := store.HasIP("10.20.1.173"); !okNew {
+			t.Fatal("expected new IP 10.20.1.173 still locked when rollback retries fail")
+		}
+	})
+}
+
+func TestConcurrentSameWorkloadSameIPReservationIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("overlapping_same_workload_rejected_and_winner_ip_preserved", func(t *testing.T) {
+		lease := newBlockingRollbackLease()
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), lease)
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog: bw,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		lease.ArmBlockNext()
+		req1ErrCh := make(chan error, 1)
+		go func() {
+			req1 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "First create vm-iso-1 at 10.20.1.181",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-iso-1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-iso-1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-iso-1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+						}),
+					},
+				},
+			})
+			req1.Header().Set("Authorization", "Bearer user:alice@ark.io")
+			_, cErr := txClient.CommitTransaction(ctx, req1)
+			req1ErrCh <- cErr
+		}()
+
+		<-lease.acquireCalled
+
+		req2 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Overlapping create vm-iso-1 at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-2",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req2.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req2); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected overlapping same-workload req2 CodeAlreadyExists, got %v", err)
+		}
+
+		req3 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival create vm-iso-rival at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-3",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-rival",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-rival", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req3.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req3); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival req3 CodeAlreadyExists, got %v", err)
+		}
+
+		close(lease.unblockCh)
+		if err := <-req1ErrCh; err != nil {
+			t.Fatalf("winner req1 failed: %v", err)
+		}
+		if owner, taken := store.HasIP("10.20.1.181"); !taken || owner != "vm-iso-1" {
+			t.Fatalf("expected 10.20.1.181 held by vm-iso-1, got (%q, %v)", owner, taken)
+		}
+
+		req4 := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Post-commit rival vm-iso-rival-2 at 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-iso-4",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-iso-rival-2",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-iso-rival-2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		})
+		req4.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, req4); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected post-commit rival req4 CodeAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("abort_after_commit_is_noop", func(t *testing.T) {
+		store := cache.NewStore(true)
+		res, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.189", OwnerID: "vm-iso-keep"}}, nil)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs: %v", err)
+		}
+		store.CommitBatchReservation(res)
+		store.AbortBatchReservation(res)
+		if owner, taken := store.HasIP("10.20.1.189"); !taken || owner != "vm-iso-keep" {
+			t.Fatalf("expected 10.20.1.189 retained after Commit+Abort, got (%q, %v)", owner, taken)
+		}
+	})
+}
+
+type handoffTestStagedObserver struct {
+	mu          sync.Mutex
+	lastBatchID string
+	hookFired   bool
+	onCommit    func(batchID string)
+}
+
+func (o *handoffTestStagedObserver) OnCompileGhostIntent(string, string, string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnValidateGhostBlueprint(string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnRevalidateGhostDraft(string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnRejectGhostWithoutID(string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnConfirmGhostBeginCommit(string) {
+}
+func (o *handoffTestStagedObserver) OnStartImmediateOp(string, []*arkv1.TransactionOperation, string) {
+}
+func (o *handoffTestStagedObserver) OnSubmitStagedCart(string, []*arkv1.TransactionOperation, string) {
+}
+func (o *handoffTestStagedObserver) OnAcquireOpLock(string, string, *cache.BatchReservation, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnAbortLockConflict(string, string) {
+}
+func (o *handoffTestStagedObserver) OnAcquireGitLease(string) {
+}
+func (o *handoffTestStagedObserver) OnStaleHead(string) {
+}
+func (o *handoffTestStagedObserver) OnAbortGitCommitFailure(string) {
+}
+func (o *handoffTestStagedObserver) OnPostCommitCrashBeforeWatchdog(string) {
+}
+func (o *handoffTestStagedObserver) OnCommitBatchUnderLease(batchID, _ string, _ []*arkv1.TransactionOperation) {
+	o.mu.Lock()
+	o.lastBatchID = batchID
+	fn := o.onCommit
+	if fn != nil {
+		o.hookFired = true
+	}
+	o.mu.Unlock()
+	if fn != nil {
+		fn(batchID)
+	}
+}
+
+func TestPriorPodDeleteDuringCommitToWatchdogHandoffPreservesReplacementIP(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("prior_pod_delete_during_commit_handoff_preserves_new_and_prior_ips", func(t *testing.T) {
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		syncer := k8s.NewClusterSyncer(nil, store, "")
+		syncer.SetBatchObserver(bw)
+		obs := &handoffTestStagedObserver{}
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog:  bw,
+			StagedObserver: obs,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		c1Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create pod-handoff at 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-handoff-create",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-handoff",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-handoff", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		})
+		c1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, c1Req); err != nil {
+			t.Fatalf("initial CommitTransaction failed: %v", err)
+		}
+
+		obs.mu.Lock()
+		initialBatchID := obs.lastBatchID
+		obs.mu.Unlock()
+		bw.OnWorkloadObserved(ctx, watchdog.WorkloadObservation{
+			TenantID: "prod-core",
+			Name:     "pod-handoff",
+			OwnerID:  "pod-handoff",
+			Kind:     arkv1.ResourceKind_RESOURCE_KIND_POD,
+			Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+			LiveIPs:  []string{"10.20.1.71"},
+		})
+		if err := bw.SettleBatchReconcileSucceeded(ctx, initialBatchID); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded(%s): %v", initialBatchID, err)
+		}
+		owner1, taken := store.HasIP("10.20.1.71")
+		if !taken || owner1 == "" {
+			t.Fatalf("expected 10.20.1.71 locked after initial create, got (%q, %v)", owner1, taken)
+		}
+
+		var handoffErr string
+		obs.mu.Lock()
+		obs.onCommit = func(batchID string) {
+			if _, _, active := bw.ActiveBatch(batchID); active {
+				handoffErr = "expected batch unregistered during OnCommitBatchUnderLease handoff window"
+				return
+			}
+			syncer.HandlePodDelete(&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata": map[string]any{
+					"name":        "pod-handoff",
+					"namespace":   "prod-core",
+					"annotations": map[string]any{"ark.cloud/resource-id": owner1},
+					"labels":      map[string]any{"ark.io/tenant": "prod-core"},
+				},
+			}})
+			store.ReleaseUnprotectedWorkloadIPs(owner1, "pod-handoff", bw.IsIPHeldByActiveBatch)
+			if o, ok := store.HasIP("10.20.1.72"); !ok || o == "" {
+				handoffErr = "replacement IP 10.20.1.72 released during handoff window"
+				return
+			}
+			if o, ok := store.HasIP("10.20.1.71"); !ok || o == "" {
+				handoffErr = "prior IP 10.20.1.71 released during handoff window"
+				return
+			}
+		}
+		obs.mu.Unlock()
+
+		uReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Update pod-handoff IP to 10.20.1.72",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-handoff-update",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-handoff",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-handoff", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+					}),
+				},
+			},
+		})
+		uReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, uReq); err != nil {
+			t.Fatalf("update CommitTransaction failed: %v", err)
+		}
+
+		obs.mu.Lock()
+		fired := obs.hookFired
+		updateBatchID := obs.lastBatchID
+		obs.mu.Unlock()
+		if !fired {
+			t.Fatal("expected OnCommitBatchUnderLease hook to fire")
+		}
+		if handoffErr != "" {
+			t.Fatal(handoffErr)
+		}
+		if _, phase, active := bw.ActiveBatch(updateBatchID); !active || phase == "" {
+			t.Fatalf("expected active watchdog batch %s after CommitTransaction, got (%q, %v)", updateBatchID, phase, active)
+		}
+		if !bw.IsIPHeldByActiveBatch("10.20.1.72") {
+			t.Fatal("expected IsIPHeldByActiveBatch true for 10.20.1.72")
+		}
+		if !bw.IsIPHeldByActiveBatch("10.20.1.71") {
+			t.Fatal("expected IsIPHeldByActiveBatch true for 10.20.1.71")
+		}
+		if _, ok := store.HasIP("10.20.1.72"); !ok {
+			t.Fatal("expected 10.20.1.72 locked after handoff")
+		}
+		if _, ok := store.HasIP("10.20.1.71"); !ok {
+			t.Fatal("expected 10.20.1.71 locked after handoff")
+		}
+
+		rivalNew := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival new IP 10.20.1.72",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-rival-new",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-rival-new",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-rival-new", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+					}),
+				},
+			},
+		})
+		rivalNew.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, rivalNew); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival new IP CodeAlreadyExists, got %v", err)
+		}
+
+		rivalOld := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival old IP 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-rival-old",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-rival-old",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-rival-old", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		})
+		rivalOld.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, rivalOld); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival old IP CodeAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("concurrent_epoch_retry_across_register_handoff_preserves_ip", func(t *testing.T) {
+		store := cache.NewStore(true)
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		bw := watchdog.NewBatchWatchdog(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), nil)
+		if err := store.ReserveIP("10.20.1.195", "pod-race"); err != nil {
+			t.Fatalf("ReserveIP: %v", err)
+		}
+
+		calls := 0
+		store.ReleaseUnprotectedWorkloadIPs("pod-race", "pod-race", func(ip string) bool {
+			calls++
+			if calls == 1 {
+				res, rErr := store.ReserveBatchIPs(
+					[]cache.IPClaim{{IP: "10.20.1.196", OwnerID: "pod-race"}},
+					[]cache.IPClaim{{IP: "10.20.1.195", OwnerID: "pod-race"}},
+				)
+				if rErr != nil {
+					t.Fatalf("ReserveBatchIPs: %v", rErr)
+				}
+				rec := watchdog.PendingBatchRecord{
+					BatchID:  "batch-epoch-race",
+					TenantID: "prod-core",
+					Members: []watchdog.BatchMember{
+						{
+							OperationID: "op-epoch-race",
+							TenantID:    "prod-core",
+							Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+							Name:        "pod-race",
+							OwnerID:     "pod-race",
+							Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+							IP:          "10.20.1.196",
+							PriorIP:     "10.20.1.195",
+						},
+					},
+				}
+				if err := bw.RegisterCommittedBatch(rec, res); err != nil {
+					t.Fatalf("RegisterCommittedBatch: %v", err)
+				}
+				return false
+			}
+			return bw.IsIPHeldByActiveBatch(ip)
+		})
+
+		if calls < 2 {
+			t.Fatalf("expected epoch-retry to recheck isProtected at least twice, got %d", calls)
+		}
+		if owner, taken := store.HasIP("10.20.1.195"); !taken || owner != "pod-race" {
+			t.Fatalf("expected prior IP 10.20.1.195 preserved for pod-race, got (%q, %v)", owner, taken)
+		}
+		if owner, taken := store.HasIP("10.20.1.196"); !taken || owner != "pod-race" {
+			t.Fatalf("expected new IP 10.20.1.196 preserved for pod-race, got (%q, %v)", owner, taken)
+		}
+	})
+}
+
+func TestPriorSettleWhileOverlappingRequestAbortsReleasesRetiredIP(t *testing.T) {
+	ctx := context.Background()
+	lease := newBlockingRollbackLease()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), lease)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	var batchMu sync.Mutex
+	var lastBatchID string
+	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+		OnRegister: func(rec watchdog.PendingBatchRecord) {
+			batchMu.Lock()
+			lastBatchID = rec.BatchID
+			batchMu.Unlock()
+		},
+	})
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog: bw,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.71",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-def-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c1 CommitTransaction: %v", err)
+	}
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-def-1", "Running", []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Resp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+	swapResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Swap vm-r1 to 10.20.1.72",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-def-swap",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("swap CommitTransaction: %v", err)
+	}
+	swapRev := swapResp.Msg.Receipt.Revision.Id
+	batchMu.Lock()
+	swapBatchID := lastBatchID
+	batchMu.Unlock()
+
+	lease.ArmBlockAndFailNext(errors.New("simulated git lease outage"))
+	req2ErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Overlapping update back to 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-def-req2",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		}))
+		req2ErrCh <- rErr
+	}()
+
+	<-lease.acquireCalled
+
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-def-2", "Running", []string{"10.20.1.72"}))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-def-1", "Succeeded", nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+swapRev, "", true, false, "ReconciliationSucceeded"))
+
+	if _, phase, ok := bw.ActiveBatch(swapBatchID); !ok || phase != "Done" {
+		t.Fatalf("expected batch-swap to settle Done while req2 holds lease, got (%q, %v)", phase, ok)
+	}
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected 10.20.1.71 protected until req2 aborts, got (%q, %v)", owner, taken)
+	}
+
+	close(lease.unblockCh)
+	if rErr := <-req2ErrCh; rErr == nil || connect.CodeOf(rErr) != connect.CodeInternal {
+		t.Fatalf("expected req2 lease abort CodeInternal, got %v", rErr)
+	}
+
+	if owner, taken := store.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected retired IP 10.20.1.71 released after req2 aborted, still held by %q", owner)
+	}
+	if owner, taken := store.HasIP("10.20.1.72"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected active IP 10.20.1.72 preserved for vm-r1, got (%q, %v)", owner, taken)
+	}
+
+	reuseResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Reuse freed 10.20.1.71 for vm-r2",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-def-reuse",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r2",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("expected reuse of freed IP 10.20.1.71 to succeed, got %v", err)
+	}
+	if reuseResp.Msg.GetReceipt().GetRevision().GetId() == "" {
+		t.Fatal("expected revision receipt for vm-r2 reuse")
+	}
+}
