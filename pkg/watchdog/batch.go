@@ -88,6 +88,7 @@ type BatchMember struct {
 	PriorIPs        []string              `json:"prior_ips,omitempty"`
 	PriorYAML       []byte                `json:"prior_yaml,omitempty"`
 	ObservedCutover bool                  `json:"observed_cutover,omitempty"`
+	Superseded      bool                  `json:"-"`
 	Actor           string                `json:"actor,omitempty"`
 	SourceIP        string                `json:"source_ip,omitempty"`
 	Spec            map[string]any        `json:"spec,omitempty"`
@@ -111,6 +112,7 @@ type PendingBatchRecord struct {
 
 type RuntimeBatchState struct {
 	Record              PendingBatchRecord
+	CommitSeq           uint64
 	Phase               string
 	Reservation         *cache.BatchReservation
 	FluxApplied         bool
@@ -178,6 +180,7 @@ type BatchWatchdog struct {
 	recorder             *trace.Recorder
 	fluxTarget           FluxTargetConfig
 	runtime              map[string]*RuntimeBatchState
+	nextCommitSeq        uint64
 	hooks                RuntimeBatchHooks
 	runtimePresence      RuntimePresenceChecker
 	standaloneAutoSettle bool
@@ -316,8 +319,10 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 		storedRec.Phase = "Monitoring"
 	}
 	standalone := b.standaloneAutoSettle
+	b.nextCommitSeq++
 	st := &RuntimeBatchState{
 		Record:      storedRec,
+		CommitSeq:   b.nextCommitSeq,
 		Phase:       storedRec.Phase,
 		Reservation: res,
 		WasDegraded: storedRec.WasDegraded,
@@ -427,8 +432,10 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		added := false
 		standalone := b.standaloneAutoSettle
 		if _, exists := b.runtime[rec.BatchID]; !exists {
+			b.nextCommitSeq++
 			st := &RuntimeBatchState{
 				Record:      clonePendingBatchRecord(rec),
+				CommitSeq:   b.nextCommitSeq,
 				Phase:       phase,
 				Reservation: res,
 				WasDegraded: rec.WasDegraded,
@@ -579,13 +586,17 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 		return fmt.Errorf("pending batch %s in phase %s cannot settle", batchID, st.Phase)
 	}
 	for _, m := range st.Record.Members {
-		if !m.ObservedCutover {
+		if !m.ObservedCutover && !m.Superseded {
 			b.mu.Unlock()
 			return fmt.Errorf("member %s has not completed observed runtime cutover or stop", m.Name)
 		}
 	}
+	b.markSupersededPriorMembersLocked(st)
 	st.Phase = "Done"
 	for _, m := range st.Record.Members {
+		if m.Superseded {
+			continue
+		}
 		b.releaseMemberPriorIPsLocked(m)
 	}
 	snapshot := clonePendingBatchRecord(st.Record)
@@ -823,6 +834,29 @@ func (b *BatchWatchdog) ActiveBatch(batchID string) (PendingBatchRecord, string,
 	return clonePendingBatchRecord(st.Record), st.Phase, true
 }
 
+func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) {
+	if settled == nil {
+		return
+	}
+	for _, other := range b.runtime {
+		if other == nil || other == settled || other.CommitSeq >= settled.CommitSeq {
+			continue
+		}
+		if other.Phase != "Monitoring" && other.Phase != "Degraded" {
+			continue
+		}
+		for _, sm := range settled.Record.Members {
+			for j := range other.Record.Members {
+				om := &other.Record.Members[j]
+				if om.Kind == sm.Kind && om.Name == sm.Name &&
+					adapters.NormalizeTenant(om.TenantID) == adapters.NormalizeTenant(sm.TenantID) {
+					om.Superseded = true
+				}
+			}
+		}
+	}
+}
+
 func (b *BatchWatchdog) releaseMemberPriorIPsLocked(m BatchMember) {
 	if b.store == nil {
 		return
@@ -1051,6 +1085,9 @@ func (b *BatchWatchdog) isIPHeldByActiveBatchLocked(needle string) bool {
 			continue
 		}
 		for _, m := range st.Record.Members {
+			if m.Superseded {
+				continue
+			}
 			if st.Phase == "RollingBackRuntime" && m.ObservedCutover {
 				for _, pip := range memberPriorIPs(m) {
 					if pip == needle {
@@ -1090,7 +1127,7 @@ func (b *BatchWatchdog) OnWorkloadObserved(ctx context.Context, obs WorkloadObse
 			continue
 		}
 		for _, m := range st.Record.Members {
-			if !matchesBatchMember(m, obs.TenantID, obs.Name, obs.OwnerID, obs.Kind) {
+			if m.Superseded || !matchesBatchMember(m, obs.TenantID, obs.Name, obs.OwnerID, obs.Kind) {
 				continue
 			}
 			switch st.Phase {
@@ -1154,7 +1191,7 @@ func (b *BatchWatchdog) OnWorkloadDeleted(ctx context.Context, tenantID, name, o
 			continue
 		}
 		for _, m := range st.Record.Members {
-			if m.ObservedCutover || !matchesBatchMember(m, tenantID, name, ownerID, kind) {
+			if m.ObservedCutover || m.Superseded || !matchesBatchMember(m, tenantID, name, ownerID, kind) {
 				continue
 			}
 			switch st.Phase {
@@ -1463,7 +1500,7 @@ func (b *BatchWatchdog) reconcileAbsentDeletedMembers(ctx context.Context, batch
 
 	var absentDeletes []BatchMember
 	for _, m := range members {
-		if !m.ObservedCutover && m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE &&
+		if !m.ObservedCutover && !m.Superseded && m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE &&
 			checker.HasSyncedForKind(m.Kind) && !checker.HasActiveWorkloadRuntime(m.TenantID, m.Name, m.Kind) {
 			absentDeletes = append(absentDeletes, m)
 		}
@@ -1479,7 +1516,7 @@ func (b *BatchWatchdog) trySettleBatch(ctx context.Context, batchID string) {
 	canSettle := ok && st != nil && (st.Phase == "Monitoring" || st.Phase == "Degraded") && st.FluxApplied
 	if canSettle {
 		for _, m := range st.Record.Members {
-			if !m.ObservedCutover {
+			if !m.ObservedCutover && !m.Superseded {
 				canSettle = false
 				break
 			}
