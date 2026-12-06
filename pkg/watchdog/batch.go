@@ -88,7 +88,7 @@ type BatchMember struct {
 	PriorIPs        []string              `json:"prior_ips,omitempty"`
 	PriorYAML       []byte                `json:"prior_yaml,omitempty"`
 	ObservedCutover bool                  `json:"observed_cutover,omitempty"`
-	Superseded      bool                  `json:"-"`
+	Superseded      bool                  `json:"superseded,omitempty"`
 	Actor           string                `json:"actor,omitempty"`
 	SourceIP        string                `json:"source_ip,omitempty"`
 	Spec            map[string]any        `json:"spec,omitempty"`
@@ -356,20 +356,30 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 	if b.engine == nil {
 		return 0, nil
 	}
-	pending, err := b.engine.ListUnsettledPendingBatches()
+	history, err := b.engine.ListPendingBatches()
 	if err != nil {
 		return 0, err
 	}
-	var recovered []PendingBatchRecord
-	for _, item := range pending {
+	type parsedPendingEntry struct {
+		item  gitengine.PendingBatchHistoryEntry
+		rec   PendingBatchRecord
+		phase string
+		valid bool
+	}
+	entries := make([]parsedPendingEntry, len(history))
+	latestSettledDoneIdx := make(map[batchTargetKey]int)
+	for i, item := range history {
 		select {
 		case <-ctx.Done():
-			return len(recovered), ctx.Err()
+			return 0, ctx.Err()
 		default:
 		}
 		var rec PendingBatchRecord
 		if err := json.Unmarshal(item.Payload, &rec); err != nil {
-			return len(recovered), fmt.Errorf("decode pending batch %s: %w", item.BatchID, err)
+			if item.Settled {
+				continue
+			}
+			return 0, fmt.Errorf("decode pending batch %s: %w", item.BatchID, err)
 		}
 		if rec.BatchID == "" {
 			rec.BatchID = item.BatchID
@@ -381,10 +391,6 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		if phase == "" {
 			phase = "Monitoring"
 		}
-		if phase == "Reverted" {
-			_ = b.engine.MarkPendingBatchSettled(rec.BatchID)
-			continue
-		}
 		if phase == "RollingBackRuntime" {
 			if rec.RollbackRevID == "" {
 				rec.RollbackRevID = item.CommitRevID
@@ -393,10 +399,67 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 			rec.CommitRevID = item.CommitRevID
 		}
 		rec.Phase = phase
+		entries[i] = parsedPendingEntry{
+			item:  item,
+			rec:   rec,
+			phase: phase,
+			valid: true,
+		}
+		if item.Settled && !item.Reverted &&
+			phase != "Reverted" && phase != "RollingBackRuntime" && phase != "Restoring" && phase != "RollbackConflict" {
+			for _, m := range rec.Members {
+				if m.Superseded {
+					continue
+				}
+				latestSettledDoneIdx[makeBatchTargetKey(m.TenantID, m.Kind, m.Name)] = i
+			}
+		}
+	}
+
+	var recovered []PendingBatchRecord
+	for i := range entries {
+		select {
+		case <-ctx.Done():
+			return len(recovered), ctx.Err()
+		default:
+		}
+		entry := &entries[i]
+		if !entry.valid || entry.item.Settled {
+			continue
+		}
+		rec := entry.rec
+		phase := entry.phase
+		if phase == "Reverted" {
+			_ = b.engine.MarkPendingBatchReverted(rec.BatchID)
+			continue
+		}
+
+		activeMembers := 0
+		for j := range rec.Members {
+			m := &rec.Members[j]
+			if !m.Superseded {
+				key := makeBatchTargetKey(m.TenantID, m.Kind, m.Name)
+				if settledIdx, ok := latestSettledDoneIdx[key]; ok && settledIdx > i {
+					m.Superseded = true
+				} else if b.engine.IsPendingBatchMemberSuperseded(rec.BatchID, memberSupersededKey(*m)) {
+					m.Superseded = true
+				}
+			}
+			if !m.Superseded {
+				activeMembers++
+			}
+		}
+		if len(rec.Members) > 0 && activeMembers == 0 {
+			_ = b.engine.MarkPendingBatchSettled(rec.BatchID)
+			continue
+		}
 
 		var newClaims []cache.IPClaim
 		var priorClaims []cache.IPClaim
 		for _, m := range rec.Members {
+			if m.Superseded {
+				continue
+			}
 			owner := m.OwnerID
 			if owner == "" {
 				owner = m.Name
@@ -443,8 +506,10 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 			if standalone && (phase == "Monitoring" || phase == "Degraded") {
 				st.FluxApplied = true
 				st.FluxRev = rec.CommitRevID
-				for i := range st.Record.Members {
-					st.Record.Members[i].ObservedCutover = true
+				for j := range st.Record.Members {
+					if !st.Record.Members[j].Superseded {
+						st.Record.Members[j].ObservedCutover = true
+					}
 				}
 			}
 			b.runtime[rec.BatchID] = st
@@ -463,7 +528,7 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 				}
 			} else if phase == "RollingBackRuntime" {
 				for _, m := range rec.Members {
-					if !m.ObservedCutover {
+					if !m.ObservedCutover && !m.Superseded {
 						_ = b.ObserveMemberCutoverOrStop(ctx, rec.BatchID, m.OperationID, m.TenantID, m.Kind, m.Name)
 					}
 				}
@@ -552,7 +617,7 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 		}
 		allDone := true
 		for _, cand := range st.Record.Members {
-			if !cand.ObservedCutover {
+			if !cand.ObservedCutover && !cand.Superseded {
 				allDone = false
 				break
 			}
@@ -569,7 +634,7 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
 	}
 	if phase == "Reverted" && b.engine != nil {
-		_ = b.engine.MarkPendingBatchSettled(batchID)
+		_ = b.engine.MarkPendingBatchReverted(batchID)
 	}
 	if hook != nil {
 		hook(snapshot, m, phase)
@@ -624,6 +689,9 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 	if b.engine != nil {
 		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
 			return err
+		}
+		for _, sup := range superseded {
+			_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 		}
 	}
 	if hook != nil {
@@ -836,7 +904,7 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
 	}
 	if phase == "Reverted" && b.engine != nil {
-		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
+		if err := b.engine.MarkPendingBatchReverted(batchID); err != nil {
 			return "", err
 		}
 	}
@@ -870,11 +938,20 @@ func makeBatchTargetKey(tenant string, kind arkv1.ResourceKind, name string) bat
 	}
 }
 
-func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) []BatchMember {
+type supersededMemberRef struct {
+	batchID string
+	member  BatchMember
+}
+
+func memberSupersededKey(m BatchMember) string {
+	return fmt.Sprintf("%s|%s|%s", adapters.NormalizeTenant(m.TenantID), m.Kind.String(), strings.TrimSpace(m.Name))
+}
+
+func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) []supersededMemberRef {
 	if settled == nil {
 		return nil
 	}
-	var superseded []BatchMember
+	var superseded []supersededMemberRef
 	for _, other := range b.runtime {
 		if other == nil || other == settled || other.CommitSeq >= settled.CommitSeq {
 			continue
@@ -894,7 +971,10 @@ func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchSt
 				if om.Kind == sm.Kind && om.Name == sm.Name &&
 					adapters.NormalizeTenant(om.TenantID) == adapters.NormalizeTenant(sm.TenantID) {
 					om.Superseded = true
-					superseded = append(superseded, *om)
+					superseded = append(superseded, supersededMemberRef{
+						batchID: other.Record.BatchID,
+						member:  *om,
+					})
 				}
 			}
 		}
@@ -902,11 +982,12 @@ func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchSt
 	return superseded
 }
 
-func (b *BatchWatchdog) releaseSupersededPriorMembersLocked(superseded []BatchMember, settledActiveIPs map[batchTargetKey]map[string]bool) {
+func (b *BatchWatchdog) releaseSupersededPriorMembersLocked(superseded []supersededMemberRef, settledActiveIPs map[batchTargetKey]map[string]bool) {
 	if b.store == nil || len(superseded) == 0 {
 		return
 	}
-	for _, om := range superseded {
+	for _, entry := range superseded {
+		om := entry.member
 		owner := om.OwnerID
 		if owner == "" {
 			owner = om.Name
@@ -1342,6 +1423,9 @@ func matchesFluxObservationScope(target FluxTargetConfig, obs FluxReconcileObser
 func batchMemberPaths(rec PendingBatchRecord) []string {
 	paths := make([]string, 0, len(rec.Members))
 	for _, m := range rec.Members {
+		if m.Superseded {
+			continue
+		}
 		tenant := adapters.NormalizeTenant(m.TenantID)
 		if p, err := adapters.ManifestPath(tenant, m.Kind, m.Name); err == nil {
 			paths = append(paths, p)
@@ -1370,6 +1454,7 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 
 	type batchCandidate struct {
 		batchID     string
+		commitSeq   uint64
 		commitRev   string
 		rollbackRev string
 		phase       string
@@ -1411,6 +1496,7 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 		}
 		candidates = append(candidates, batchCandidate{
 			batchID:   batchID,
+			commitSeq: st.CommitSeq,
 			commitRev: strings.TrimSpace(st.Record.CommitRevID),
 			phase:     st.Phase,
 			paths:     batchMemberPaths(st.Record),
@@ -1465,7 +1551,11 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 
 	var fatalIDs []string
 	var degradeIDs []string
-	var settleCandidates []string
+	type settleCandidate struct {
+		batchID   string
+		commitSeq uint64
+	}
+	var settleCandidates []settleCandidate
 
 	b.mu.Lock()
 	for _, c := range candidates {
@@ -1483,7 +1573,10 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 					st.Record.Members[i].ObservedCutover = true
 				}
 			}
-			settleCandidates = append(settleCandidates, c.batchID)
+			settleCandidates = append(settleCandidates, settleCandidate{
+				batchID:   c.batchID,
+				commitSeq: c.commitSeq,
+			})
 			continue
 		}
 		if obs.Fatal && attemptedSHA != "" && attemptedSHA == commitRev {
@@ -1499,9 +1592,12 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 	for _, id := range degradeIDs {
 		_ = b.MarkBatchTransientDegraded(id)
 	}
-	for _, id := range settleCandidates {
-		b.reconcileAbsentDeletedMembers(ctx, id)
-		b.trySettleBatch(ctx, id)
+	sort.Slice(settleCandidates, func(i, j int) bool {
+		return settleCandidates[i].commitSeq > settleCandidates[j].commitSeq
+	})
+	for _, sc := range settleCandidates {
+		b.reconcileAbsentDeletedMembers(ctx, sc.batchID)
+		b.trySettleBatch(ctx, sc.batchID)
 	}
 	for _, id := range fatalIDs {
 		b.triggerAndCompleteRollback(ctx, id)
@@ -1547,7 +1643,7 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 	var absentMembers []BatchMember
 	allObserved := true
 	for _, m := range members {
-		if m.ObservedCutover {
+		if m.ObservedCutover || m.Superseded {
 			continue
 		}
 		allObserved = false
@@ -1572,7 +1668,7 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 			b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
 		}
 		if b.engine != nil {
-			_ = b.engine.MarkPendingBatchSettled(batchID)
+			_ = b.engine.MarkPendingBatchReverted(batchID)
 		}
 	}
 }
