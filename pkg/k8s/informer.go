@@ -740,9 +740,6 @@ func isVMIFailureSupersededByEntry(
 	desiredVCPU uint32,
 	entry vmiLiveEntry,
 ) bool {
-	if failDeletion {
-		return true
-	}
 	if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
 		return entry.creationTime.After(failTime)
 	}
@@ -787,6 +784,11 @@ func isVMIFailureSupersededByEntry(
 	}
 	if failEverActive {
 		return entry.seq > failSeq
+	}
+	if failDeletion && strings.EqualFold(entry.phase, "Running") &&
+		(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) &&
+		(desiredVCPU == 0 || entry.vcpu == 0 || entry.vcpu == desiredVCPU) {
+		return true
 	}
 	return false
 }
@@ -960,9 +962,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed {
-		if failDeletion {
-			supersededFailure = true
-		} else if !hasActiveVMI {
+		if !hasActiveVMI {
 			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
 				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) ||
 				(rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
@@ -1269,10 +1269,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed && (hasActiveVMI || hasActivePods) {
-		if failDeletion {
-			supersededFailure = true
-		}
-		if !supersededFailure && hasActiveVMI {
+		if hasActiveVMI {
 			ownerSeq := rt.vmiSeqByKey[vmiUID]
 			refTime := podTime
 			refName := ownerVMIName
@@ -1337,13 +1334,30 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					}
 					continue
 				}
+				if rt.activeVMIUID != "" && vmiUID != "" {
+					if entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID {
+						supersededFailure = true
+						break
+					}
+					if vmiUID == rt.activeVMIUID && entry.vmiUID != rt.activeVMIUID {
+						continue
+					}
+				}
 				if len(desiredIPs) > 0 && strings.EqualFold(entry.phase, "Running") &&
 					hasAllIPs(entry.liveIPs, desiredIPs) &&
 					!(len(podIPs) > 0 && hasAllIPs(podIPs, desiredIPs)) {
 					supersededFailure = true
 					break
 				}
-				if wasEverActive && entry.seq > podSeq {
+				if wasEverActive {
+					if entry.seq > podSeq {
+						supersededFailure = true
+						break
+					}
+					continue
+				}
+				if failDeletion && strings.EqualFold(entry.phase, "Running") &&
+					(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) {
 					supersededFailure = true
 					break
 				}

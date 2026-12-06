@@ -1121,6 +1121,9 @@ func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation
 					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
 					}
+					if m.Action != arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+					}
 				case arkv1.OperationAction_OPERATION_ACTION_DELETE:
 					if inRollback {
 						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)

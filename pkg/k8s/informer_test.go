@@ -948,3 +948,107 @@ func TestInformerSameSecondReverseOrderSuppressesOldVMIFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestInformerSoleCurrentVMIFailedWithDeletionTimestampTriggersRollback(t *testing.T) {
+	baseTime := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	delTime := metav1.NewTime(baseTime.Add(10 * time.Second))
+
+	t.Run("sole_vmi_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-sole-del", "10.20.9.70"))
+		vmi := makeGenerationTestVMI("vmi-sole", "uid-sole", "vm-sole-del", "Failed", "10.20.9.70", &baseTime)
+		vmi.SetDeletionTimestamp(&delTime)
+		syncer.HandleVMIUpsert(vmi)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for sole Failed VMI with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("newer_failed_vmi_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		tOld := baseTime
+		tNew := baseTime.Add(5 * time.Second)
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-newer-del", "10.20.9.71"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old-run", "vm-newer-del", "Running", "10.20.9.70", &tOld))
+		vmiNew := makeGenerationTestVMI("vmi-new", "uid-new-fail", "vm-newer-del", "Failed", "10.20.9.71", &tNew)
+		vmiNew.SetDeletionTimestamp(&delTime)
+		syncer.HandleVMIUpsert(vmiNew)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for newer Failed VMI with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("failed_launcher_pod_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod-del", "10.20.9.72"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-cur", "uid-vmi-cur", "vm-pod-del", "Scheduling", "10.20.9.72", &baseTime))
+		pod := makeGenerationTestLauncherPod("virt-launcher-vmi-cur", "uid-pod-cur", "vmi-cur", "uid-vmi-cur", "vm-pod-del", "Failed", "10.20.9.72", &baseTime)
+		pod.SetDeletionTimestamp(&delTime)
+		syncer.HandlePodUpsert(pod)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for failed launcher pod with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("stale_vmi_with_deletion_timestamp_alongside_healthy_replacement", func(t *testing.T) {
+		for _, sameTS := range []bool{false, true} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			tOld := baseTime
+			tNew := baseTime.Add(5 * time.Second)
+			if sameTS {
+				tNew = baseTime
+			}
+			syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-stale-del", "10.20.9.74"))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-stale-new", "vm-stale-del", "Running", "10.20.9.74", &tNew))
+			vmiOld := makeGenerationTestVMI("vmi-old", "uid-stale-old", "vm-stale-del", "Failed", "10.20.9.74", &tOld)
+			vmiOld.SetDeletionTimestamp(&delTime)
+			syncer.HandleVMIUpsert(vmiOld)
+
+			for i, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+					t.Fatalf("sameTS=%v obs[%d]: unexpected DEGRADED for stale VMI with deletionTimestamp: %+v", sameTS, i, o)
+				}
+			}
+		}
+	})
+}

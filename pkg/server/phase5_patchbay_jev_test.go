@@ -1082,9 +1082,10 @@ func TestPhase5PatchOnlyUpdatePreservationAndRevisionGuard(t *testing.T) {
 	}))
 	defer mockMCP.Close()
 
-	_, ts, store, eng := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+	srv, ts, store, eng := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
 		o.JevBridge = jevbridge.NewClient(mockMCP.URL)
 	})
+	srv.BatchWatchdog().SetStandaloneAutoSettle(true)
 	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
 	intentClient := arkv1connect.NewIntentServiceClient(ts.Client(), ts.URL)
 

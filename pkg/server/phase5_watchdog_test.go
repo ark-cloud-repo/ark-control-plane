@@ -2065,3 +2065,69 @@ func TestRealRPCStagedUpdateDeleteRegistrationInversionFreesBothIPs(t *testing.T
 		}
 	}
 }
+
+func TestRealRPCRejectsUpdateWhileCreateUnsettledAndAllowsAfterSettle(t *testing.T) {
+	ctx := context.Background()
+	srv, ts, _, _ := newPhase5HarnessWithServer(t)
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Create vm-unsettled-upd",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-unsettled-create",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-unsettled-upd",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-unsettled-upd", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.161"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("commit create: %v", err)
+	}
+	c1Rev := c1Resp.Msg.GetReceipt().GetRevision().GetId()
+
+	updateReq := &arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Update vm-unsettled-upd while create unsettled",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-unsettled-update",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-unsettled-upd",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-unsettled-upd", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.161"}},
+				}),
+			},
+		},
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(updateReq)); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition while CREATE unsettled, got %v", err)
+	} else if !strings.Contains(err.Error(), ErrUnsettledTransactionPending.Error()) {
+		t.Fatalf("expected ErrUnsettledTransactionPending message, got %v", err)
+	}
+
+	syncer := k8s.NewClusterSyncer(nil, srv.store, "")
+	syncer.SetBatchObserver(srv.BatchWatchdog())
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-unsettled-upd", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-unsettled-upd", "vmi-unsettled-upd-1", "Running", []string{"10.20.1.161"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Rev, "", true, false, "ReconciliationSucceeded"))
+
+	uResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(updateReq))
+	if err != nil {
+		t.Fatalf("expected UPDATE to succeed after CREATE settled, got %v", err)
+	}
+	if uResp.Msg.GetReceipt().GetRevision().GetId() == "" || uResp.Msg.GetReceipt().GetRevision().GetId() == c1Rev {
+		t.Fatalf("expected new revision after UPDATE, got %+v (c1Rev=%s)", uResp.Msg.GetReceipt(), c1Rev)
+	}
+}
