@@ -630,8 +630,9 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 		ctx := context.Background()
 		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
 
-		newHarness := func(tag string) (*cache.Store, *watchdog.BatchWatchdog, *k8s.ClusterSyncer, arkv1connect.TransactionServiceClient, arkv1connect.TimeMachineServiceClient, func() string) {
-			eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), tag+".git"), gitengine.NewMutexLease())
+		newHarness := func(tag string) (string, *gitengine.Engine, *cache.Store, *watchdog.BatchWatchdog, *k8s.ClusterSyncer, arkv1connect.TransactionServiceClient, arkv1connect.TimeMachineServiceClient, func() string) {
+			repoDir := filepath.Join(t.TempDir(), tag+".git")
+			eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
 			if err != nil {
 				t.Fatalf("OpenBare %s: %v", tag, err)
 			}
@@ -657,15 +658,45 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 			})
 			ts := httptest.NewServer(srv.Handler())
 			t.Cleanup(ts.Close)
-			return store, bw, syncer, arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL), arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL), func() string {
+			return repoDir, eng, store, bw, syncer, arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL), arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL), func() string {
 				mu.Lock()
 				defer mu.Unlock()
 				return lastID
 			}
 		}
 
+		restartServer := func(t *testing.T, repoDir string) (*gitengine.Engine, *cache.Store, *watchdog.BatchWatchdog, arkv1connect.TransactionServiceClient) {
+			t.Helper()
+			eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("OpenBare restart %s: %v", repoDir, err)
+			}
+			store2 := cache.NewStore(true)
+			val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+			bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+			recovered, err := bw2.RecoverPendingBatches(ctx)
+			if err != nil {
+				t.Fatalf("iter %d RecoverPendingBatches: %v", iter, err)
+			}
+			if recovered != 0 {
+				t.Fatalf("iter %d expected 0 recovered unsettled batches after cherry-pick overtake settle, got %d", iter, recovered)
+			}
+			if err := store2.Seed(ctx, eng2); err != nil {
+				t.Fatalf("Seed restart: %v", err)
+			}
+			if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+				store2.SyncFromGitTree(files, nil)
+			}
+			srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+				BatchWatchdog: bw2,
+			})
+			ts2 := httptest.NewServer(srv2.Handler())
+			t.Cleanup(ts2.Close)
+			return eng2, store2, bw2, arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
+		}
+
 		{
-			store, bw, syncer, txClient, tmClient, getLastBatch := newHarness("cp-3ip")
+			repoDir, eng, store, bw, syncer, txClient, tmClient, getLastBatch := newHarness("cp-3ip")
 			c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 				Comment: "Create vm-r1 at ipC",
@@ -764,19 +795,20 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 			cpBatchID := getLastBatch()
 			cpRev := cpResp.Msg.Receipt.Revision.Id
 
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRev, "", true, false, "ReconciliationSucceeded"))
 			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp-3", "Running", []string{ipC}))
 			syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-2", "Succeeded", nil))
-			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRev, "", true, false, "ReconciliationSucceeded"))
 
 			if _, phase, ok := bw.ActiveBatch(cpBatchID); !ok || phase != "Done" {
 				t.Fatalf("iter %d expected cp batch Done first, got (%q, %v)", iter, phase, ok)
 			}
-			if _, phase, ok := bw.ActiveBatch(priorBatchID); ok && phase != "Done" {
-				if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
-					t.Fatalf("iter %d settle prior batch: %v", iter, err)
-				}
+			if _, phase, ok := bw.ActiveBatch(priorBatchID); !ok || phase == "Done" {
+				t.Fatalf("iter %d expected prior swap still Monitoring before restart, got (%q, %v)", iter, phase, ok)
 			}
-
+			unsettledBefore, err := eng.ListUnsettledPendingBatches()
+			if err != nil || len(unsettledBefore) != 1 || unsettledBefore[0].BatchID != priorBatchID {
+				t.Fatalf("iter %d expected only %s unsettled before restart, got (%+v, %v)", iter, priorBatchID, unsettledBefore, err)
+			}
 			if owner, taken := store.HasIP(ipA); taken {
 				t.Fatalf("iter %d: expected %s freed after cp overtook prior swap, held by %q", iter, ipA, owner)
 			}
@@ -787,33 +819,56 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 				t.Fatalf("iter %d: expected restored %s retained for vm-r1, got (%q, %v)", iter, ipC, owner, taken)
 			}
 
-			reuseResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
-				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-				Comment: "Reuse freed ipA for vm-r2",
-				Operations: []*arkv1.TransactionOperation{
-					{
-						OperationId: "op-cp3-reuse",
-						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
-						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-						TenantId:    "prod-core",
-						TargetName:  "vm-r2",
-						Spec: makeStruct(t, map[string]any{
-							"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
-							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
-						}),
-					},
-				},
-			}))
-			if err != nil {
-				t.Fatalf("iter %d reuse %s via RPC failed: %v", iter, ipA, err)
+			eng2, store2, bw2, txClient2 := restartServer(t, repoDir)
+			if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+				t.Fatalf("iter %d expected 0 unsettled batches after restart recovery, got (%+v, %v)", iter, unsettledAfter, err)
 			}
-			if reuseResp.Msg.GetReceipt().GetRevision().GetId() == "" {
-				t.Fatalf("iter %d expected revision receipt for reuse", iter)
+			if owner, taken := store2.HasIP(ipA); taken {
+				t.Fatalf("iter %d: retired %s re-reserved after restart by %q", iter, ipA, owner)
+			}
+			if owner, taken := store2.HasIP(ipB); taken {
+				t.Fatalf("iter %d: retired %s re-reserved after restart by %q", iter, ipB, owner)
+			}
+			if bw2.IsIPHeldByActiveBatch(ipA) || bw2.IsIPHeldByActiveBatch(ipB) {
+				t.Fatalf("iter %d: active batch still holds retired IP after restart", iter)
+			}
+			if owner, taken := store2.HasIP(ipC); !taken || owner != "vm-r1" {
+				t.Fatalf("iter %d: expected %s retained after restart, got (%q, %v)", iter, ipC, owner, taken)
+			}
+
+			for idx, reuseIP := range []string{ipA, ipB} {
+				vmName := "vm-r2"
+				if idx == 1 {
+					vmName = "vm-r3"
+				}
+				reuseResp, err := txClient2.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+					Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+					Comment: "Reuse freed " + reuseIP + " after cp restart",
+					Operations: []*arkv1.TransactionOperation{
+						{
+							OperationId: "op-cp3-reuse-" + vmName,
+							Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+							Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+							TenantId:    "prod-core",
+							TargetName:  vmName,
+							Spec: makeStruct(t, map[string]any{
+								"id": vmName, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+								"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": reuseIP}},
+							}),
+						},
+					},
+				}))
+				if err != nil {
+					t.Fatalf("iter %d post-restart reuse %s for %s failed: %v", iter, reuseIP, vmName, err)
+				}
+				if reuseResp.Msg.GetReceipt().GetRevision().GetId() == "" {
+					t.Fatalf("iter %d expected revision receipt for reuse %s", iter, reuseIP)
+				}
 			}
 		}
 
 		{
-			store, bw, syncer, txClient, tmClient, getLastBatch := newHarness("cp-2ip")
+			repoDir, eng, store, bw, syncer, txClient, tmClient, getLastBatch := newHarness("cp-2ip")
 			c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 				Comment: "Create vm-r1 at ipA",
@@ -875,23 +930,51 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 			cpBatchID := getLastBatch()
 			cpRev := cpResp.Msg.Receipt.Revision.Id
 
-			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp2-back", "Running", []string{ipA}))
 			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRev, "", true, false, "ReconciliationSucceeded"))
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp2-back", "Running", []string{ipA}))
 
 			if _, phase, ok := bw.ActiveBatch(cpBatchID); !ok || phase != "Done" {
 				t.Fatalf("iter %d cp2 expected cp batch Done first, got (%q, %v)", iter, phase, ok)
 			}
-			if _, phase, ok := bw.ActiveBatch(priorBatchID); ok && phase != "Done" {
-				if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
-					t.Fatalf("iter %d cp2 settle prior batch: %v", iter, err)
-				}
+			if _, phase, ok := bw.ActiveBatch(priorBatchID); !ok || phase == "Done" {
+				t.Fatalf("iter %d cp2 expected prior swap unsettled before restart, got (%q, %v)", iter, phase, ok)
 			}
-
+			unsettledCP2, err := eng.ListUnsettledPendingBatches()
+			if err != nil || len(unsettledCP2) != 1 || unsettledCP2[0].BatchID != priorBatchID {
+				t.Fatalf("iter %d cp2 expected only %s unsettled before restart, got (%+v, %v)", iter, priorBatchID, unsettledCP2, err)
+			}
 			if owner, taken := store.HasIP(ipB); taken {
 				t.Fatalf("iter %d cp2 expected retired %s freed, held by %q", iter, ipB, owner)
 			}
-			if owner, taken := store.HasIP(ipA); !taken || owner != "vm-r1" {
-				t.Fatalf("iter %d cp2 expected restored %s retained for vm-r1, got (%q, %v)", iter, ipA, owner, taken)
+
+			eng2, store2, _, txClient2 := restartServer(t, repoDir)
+			if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+				t.Fatalf("iter %d cp2 expected 0 unsettled batches after restart, got (%+v, %v)", iter, unsettledAfter, err)
+			}
+			if owner, taken := store2.HasIP(ipB); taken {
+				t.Fatalf("iter %d cp2 retired %s re-reserved after restart by %q", iter, ipB, owner)
+			}
+			if owner, taken := store2.HasIP(ipA); !taken || owner != "vm-r1" {
+				t.Fatalf("iter %d cp2 expected restored %s retained after restart, got (%q, %v)", iter, ipA, owner, taken)
+			}
+			if _, err := txClient2.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Reuse freed " + ipB + " after cp2 restart",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-cp2-reuse",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r2",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipB}},
+						}),
+					},
+				},
+			})); err != nil {
+				t.Fatalf("iter %d cp2 post-restart reuse %s failed: %v", iter, ipB, err)
 			}
 		}
 	}

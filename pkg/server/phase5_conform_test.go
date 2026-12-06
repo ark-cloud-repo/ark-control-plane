@@ -2227,8 +2227,6 @@ func (b *cpRPCTraceBridge) liveHooks(targetStore *cache.Store) watchdog.RuntimeB
 			defer b.mu.Unlock()
 			r := b.cpTarget
 			wasPriorSwap := b.priorSwapActive
-			b.priorSwapActive = false
-			b.priorSwapOldIP = "None"
 			b.cpClaimedNewIP = "None"
 			b.liveState[r] = "Running"
 			b.liveIP[r] = b.cpDesiredIP
@@ -2244,14 +2242,28 @@ func (b *cpRPCTraceBridge) liveHooks(targetStore *cache.Store) watchdog.RuntimeB
 			if wasPriorSwap {
 				state["desiredIP"] = cloneStrMap(b.desiredIP)
 				state["cpDeferredReleaseIP"] = "None"
-				state["priorSwapActive"] = false
-				state["priorSwapRes"] = "None"
-				state["priorSwapOldIP"] = "None"
-				state["priorSwapNewIP"] = "None"
+				state["priorSwapActive"] = true
 			}
 			b.record("ObserveCherryPickCutover", nil, state)
 		},
 	}
+}
+
+func (b *cpRPCTraceBridge) recordPostSettleRestartRecover(targetStore *cache.Store) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.store = targetStore
+	b.priorSwapActive = false
+	b.priorSwapOldIP = "None"
+	b.record("PostSettleRestartRecover", nil, map[string]any{
+		"crashUsed":       true,
+		"cpPhase":         "Completed",
+		"priorSwapActive": false,
+		"priorSwapRes":    "None",
+		"priorSwapOldIP":  "None",
+		"priorSwapNewIP":  "None",
+		"ipLock":          b.liveIPLocks(),
+	})
 }
 
 func (b *cpRPCTraceBridge) recoverHooks(targetStore *cache.Store) watchdog.RuntimeBatchHooks {
@@ -4989,7 +5001,8 @@ func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T)
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 
-	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	repoDir := filepath.Join(tmpDir, "state.git")
+	eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
 	if err != nil {
 		t.Fatalf("OpenBare: %v", err)
 	}
@@ -5096,9 +5109,9 @@ func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T)
 		t.Fatalf("ExecuteCherryPickRestore while prior swap Monitoring failed: %v", err)
 	}
 
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
 	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpovl-1", "Running", []string{"10.20.1.71"}))
-	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 
 	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
 		t.Fatalf("expected restored IP 10.20.1.71 kept for vm-r1, got (%q, %v)", owner, taken)
@@ -5106,6 +5119,33 @@ func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T)
 	if owner, taken := store.HasIP("10.20.1.72"); taken {
 		t.Fatalf("expected overtaken swap IP 10.20.1.72 released on cutover, held by %q", owner)
 	}
+
+	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare restart 2-IP: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	if recCnt, recErr := bw2.RecoverPendingBatches(ctx); recErr != nil || recCnt != 0 {
+		t.Fatalf("RecoverPendingBatches restart 2-IP = (%d, %v), want (0, nil)", recCnt, recErr)
+	}
+	if err := store2.Seed(ctx, eng2); err != nil {
+		t.Fatalf("Seed restart 2-IP: %v", err)
+	}
+	if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+		store2.SyncFromGitTree(files, nil)
+	}
+	if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+		t.Fatalf("expected 0 unsettled batches after 2-IP restart recovery, got (%+v, %v)", unsettledAfter, err)
+	}
+	if owner, taken := store2.HasIP("10.20.1.72"); taken {
+		t.Fatalf("expected overtaken swap IP 10.20.1.72 still free after restart, held by %q", owner)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected restored IP 10.20.1.71 retained after restart, got (%q, %v)", owner, taken)
+	}
+	cpBridge.recordPostSettleRestartRecover(store2)
 
 	_ = rec.Close()
 	runServerEverystateConform(
@@ -5115,10 +5155,16 @@ func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T)
 		tracePath,
 	)
 
-	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{})
-	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+	srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+		BatchWatchdog: bw2,
+	})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	txClient2 := arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
+
+	if _, err := txClient2.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
-		Comment: "Reuse freed 10.20.1.72 after CherryPick cutover",
+		Comment: "Reuse freed 10.20.1.72 after CherryPick restart cutover",
 		Operations: []*arkv1.TransactionOperation{
 			{
 				OperationId: "op-cpovl-reuse",
@@ -5133,7 +5179,7 @@ func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T)
 			},
 		},
 	})); err != nil {
-		t.Fatalf("expected reuse of freed IP 10.20.1.72 after CherryPick conform, got %v", err)
+		t.Fatalf("expected reuse of freed IP 10.20.1.72 after CherryPick conform restart, got %v", err)
 	}
 }
 
@@ -5147,7 +5193,8 @@ func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testi
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 
-	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	repoDir3 := filepath.Join(tmpDir, "state.git")
+	eng, err := gitengine.OpenBare(repoDir3, gitengine.NewMutexLease())
 	if err != nil {
 		t.Fatalf("OpenBare: %v", err)
 	}
@@ -5280,10 +5327,13 @@ func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testi
 		t.Fatalf("ExecuteCherryPickRestore(rev1/10.20.1.73): %v", err)
 	}
 
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-3", "Running", []string{"10.20.1.73"}))
 	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-2", "Succeeded", nil))
-	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
 
+	if unsettledBefore, err := eng.ListUnsettledPendingBatches(); err != nil || len(unsettledBefore) != 1 {
+		t.Fatalf("expected 1 unsettled prior swap batch in Git before restart, got (%+v, %v)", unsettledBefore, err)
+	}
 	if owner, taken := store.HasIP("10.20.1.71"); taken {
 		t.Fatalf("expected prior swap old IP 10.20.1.71 released on overtake, held by %q", owner)
 	}
@@ -5294,6 +5344,36 @@ func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testi
 		t.Fatalf("expected restored IP 10.20.1.73 kept for vm-r1, got (%q, %v)", owner, taken)
 	}
 
+	eng2, err := gitengine.OpenBare(repoDir3, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare restart 3-IP: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	if recCnt, recErr := bw2.RecoverPendingBatches(ctx); recErr != nil || recCnt != 0 {
+		t.Fatalf("RecoverPendingBatches restart 3-IP = (%d, %v), want (0, nil)", recCnt, recErr)
+	}
+	if err := store2.Seed(ctx, eng2); err != nil {
+		t.Fatalf("Seed restart 3-IP: %v", err)
+	}
+	if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+		store2.SyncFromGitTree(files, nil)
+	}
+	if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+		t.Fatalf("expected 0 unsettled batches after 3-IP restart recovery, got (%+v, %v)", unsettledAfter, err)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected retired IP 10.20.1.71 still free after 3-IP restart, held by %q", owner)
+	}
+	if owner, taken := store2.HasIP("10.20.1.72"); taken {
+		t.Fatalf("expected retired IP 10.20.1.72 still free after 3-IP restart, held by %q", owner)
+	}
+	if owner, taken := store2.HasIP("10.20.1.73"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected restored IP 10.20.1.73 retained after 3-IP restart, got (%q, %v)", owner, taken)
+	}
+	cpBridge.recordPostSettleRestartRecover(store2)
+
 	_ = rec.Close()
 	runServerEverystateConform(
 		t,
@@ -5302,13 +5382,19 @@ func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testi
 		tracePath,
 	)
 
-	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{})
+	srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+		BatchWatchdog: bw2,
+	})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	txClient2 := arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
+
 	for i, ip := range []string{"10.20.1.71", "10.20.1.72"} {
 		name := "vm-cp3-reuse-a"
 		if i == 1 {
 			name = "vm-cp3-reuse-b"
 		}
-		if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		if _, err := txClient2.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
 			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
 			Comment: "Reuse freed " + ip,
 			Operations: []*arkv1.TransactionOperation{
@@ -5325,7 +5411,7 @@ func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testi
 				},
 			},
 		})); err != nil {
-			t.Fatalf("expected reuse of freed IP %s for %s after 3-IP conform, got %v", ip, name, err)
+			t.Fatalf("expected reuse of freed IP %s for %s after 3-IP conform restart, got %v", ip, name, err)
 		}
 	}
 }
