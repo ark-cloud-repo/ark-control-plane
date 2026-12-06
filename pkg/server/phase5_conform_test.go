@@ -2838,6 +2838,37 @@ func (b *stagedRPCTraceBridge) recordSeedRunningWorkload(revSHA, target, ip stri
 	})
 }
 
+func (b *stagedRPCTraceBridge) recordPostSettleRestartRecover(targetStore *cache.Store, clearedTxID, target string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.store = targetStore
+	r := tlaResourceID(target)
+	b.txPhase[clearedTxID] = "Done"
+	if b.ghostDraft[clearedTxID] == "None" {
+		b.txOrigin[clearedTxID] = "None"
+		b.txMode[clearedTxID] = "NONE"
+		b.txActor[clearedTxID] = "None"
+		b.txTenant[clearedTxID] = "None"
+		b.txReqSpec[clearedTxID] = b.zeroResIntMap()
+	}
+	b.record("PostSettleRestartRecover", nil, map[string]any{
+		"crashUsed": true,
+		"txPhase":   cloneStrMap(b.txPhase),
+		"txClaimedIPs": map[string][]string{
+			"tx1": {},
+			"tx2": {},
+		},
+		"prevIP": map[string]map[string]string{
+			"tx1": {r: "None"},
+			"tx2": {r: "None"},
+		},
+		"clusterState": cloneStrMap(b.clusterState),
+		"desiredIP":    cloneStrMap(b.desiredIP),
+		"liveIP":       cloneStrMap(b.liveIP),
+		"ipLock":       b.liveIPLocks(),
+	})
+}
+
 func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
@@ -2848,7 +2879,8 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 
-	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	repoDir := filepath.Join(tmpDir, "state.git")
+	eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
 	if err != nil {
 		t.Fatalf("OpenBare: %v", err)
 	}
@@ -2958,17 +2990,19 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 	tx2BatchID := bridge.lastBatchID
 	bridge.mu.Unlock()
 
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "", true, false, "ReconciliationSucceeded"))
 	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-3ip-3", "Running", []string{"10.20.1.73"}))
 	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-3ip-1", "Succeeded", nil))
-	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "", true, false, "ReconciliationSucceeded"))
 
 	if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Done" {
 		t.Fatalf("expected tx2 settled to Done, got (%q, %v)", phase, ok)
 	}
-	if _, phase, ok := bw.ActiveBatch(tx1BatchID); ok && phase != "Done" {
-		if err := bw.SettleBatchReconcileSucceeded(ctx, tx1BatchID); err != nil {
-			t.Fatalf("SettleBatchReconcileSucceeded(tx1): %v", err)
-		}
+	if _, phase, ok := bw.ActiveBatch(tx1BatchID); !ok || phase == "Done" {
+		t.Fatalf("expected tx1 still unsettled in Git before restart, got (%q, %v)", phase, ok)
+	}
+	unsettledBefore, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(unsettledBefore) != 1 || unsettledBefore[0].BatchID != tx1BatchID {
+		t.Fatalf("expected only %s unsettled before restart, got (%+v, %v)", tx1BatchID, unsettledBefore, err)
 	}
 
 	if owner, taken := store.HasIP("10.20.1.71"); taken {
@@ -2981,6 +3015,37 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 		t.Fatalf("expected active IP 10.20.1.73 preserved for vm-r1, got (%q, %v)", owner, taken)
 	}
 
+	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare restart: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	recovered, err := bw2.RecoverPendingBatches(ctx)
+	if err != nil || recovered != 0 {
+		t.Fatalf("RecoverPendingBatches restart = (%d, %v), want (0, nil)", recovered, err)
+	}
+	if err := store2.Seed(ctx, eng2); err != nil {
+		t.Fatalf("Seed restart: %v", err)
+	}
+	if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+		store2.SyncFromGitTree(files, nil)
+	}
+	if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+		t.Fatalf("expected 0 unsettled batches after restart recovery, got (%+v, %v)", unsettledAfter, err)
+	}
+	if owner, taken := store2.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected retired IP 10.20.1.71 still free after restart, held by %q", owner)
+	}
+	if owner, taken := store2.HasIP("10.20.1.72"); taken {
+		t.Fatalf("expected retired IP 10.20.1.72 still free after restart, held by %q", owner)
+	}
+	if owner, taken := store2.HasIP("10.20.1.73"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected active IP 10.20.1.73 preserved after restart, got (%q, %v)", owner, taken)
+	}
+	bridge.recordPostSettleRestartRecover(store2, "tx1", "vm-r1")
+
 	_ = rec.Close()
 	runServerEverystateConform(
 		t,
@@ -2988,6 +3053,13 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 		"../../../ark-planning/specs/tla/StagedTransaction.tla",
 		tracePath,
 	)
+
+	srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+		BatchWatchdog: bw2,
+	})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	txClient2 := arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
 
 	bridge.setSuppressEvents(true)
 	for i, ip := range []string{"10.20.1.71", "10.20.1.72"} {
@@ -3013,8 +3085,8 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 			},
 		})
 		reuse.Header().Set("Authorization", "Bearer user:alice@ark.io")
-		if _, err := txClient.CommitTransaction(ctx, reuse); err != nil {
-			t.Fatalf("expected reuse of freed IP %s for %s after conform, got %v", ip, name, err)
+		if _, err := txClient2.CommitTransaction(ctx, reuse); err != nil {
+			t.Fatalf("expected reuse of freed IP %s for %s after conform restart, got %v", ip, name, err)
 		}
 	}
 }
