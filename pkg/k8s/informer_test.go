@@ -1,0 +1,1054 @@
+package k8s
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+)
+
+func makeInformerTestFluxKS(appliedRev, attemptedRev string, ready, stalled bool, reason string) *unstructured.Unstructured {
+	readyStatus := "False"
+	if ready {
+		readyStatus = "True"
+	}
+	conds := []any{
+		map[string]any{"type": "Ready", "status": readyStatus, "reason": reason, "observedGeneration": int64(1)},
+	}
+	if stalled {
+		conds = append(conds, map[string]any{"type": "Stalled", "status": "True", "reason": reason, "observedGeneration": int64(1)})
+	}
+	statusObj := map[string]any{
+		"observedGeneration": int64(1),
+		"conditions":         conds,
+	}
+	if appliedRev != "" {
+		statusObj["lastAppliedRevision"] = appliedRev
+	}
+	if attemptedRev != "" {
+		statusObj["lastAttemptedRevision"] = attemptedRev
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+		"kind":       "Kustomization",
+		"metadata":   map[string]any{"name": "ark-tenants", "namespace": "flux-system", "generation": int64(1)},
+		"spec": map[string]any{
+			"path": "./tenants",
+			"sourceRef": map[string]any{
+				"kind": "GitRepository",
+				"name": "ark-state-git",
+			},
+		},
+		"status": statusObj,
+	}}
+}
+
+func TestInformerStartWithSyncTimeoutSettlesAbsentCreateRollback(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, testGVRListKinds())
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	bw := watchdog.NewBatchWatchdog(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), nil)
+	syncer := NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+	syncer.SetBatchObserver(bw)
+
+	vm1YAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-never-1", map[string]any{
+		"id": "vm-never-1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.75"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest vm-never-1: %v", err)
+	}
+	vm1Path, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-never-1")
+	if err != nil {
+		t.Fatalf("ManifestPath vm-never-1: %v", err)
+	}
+	_, rev1, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Create vm-never-1", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{{Path: vm1Path, Content: vm1YAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle vm-never-1: %v", err)
+	}
+	res1, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.75", OwnerID: "vm-never-1"}}, nil)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs vm-never-1: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-never-1",
+		TenantID:    "prod-core",
+		CommitRevID: rev1.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-never-1",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-never-1",
+				OwnerID:     "vm-never-1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.20.1.75",
+			},
+		},
+	}, res1); err != nil {
+		t.Fatalf("RegisterCommittedBatch vm-never-1: %v", err)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("", "main@sha1:"+rev1.Id, false, true, "ApplyFailed"))
+	batchRec1, phase, ok := bw.ActiveBatch("batch-never-1")
+	if !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime after fatal Flux failure, got (%q, %v)", phase, ok)
+	}
+	rollbackRev1 := batchRec1.RollbackRevID
+	if rollbackRev1 == "" {
+		t.Fatal("expected rollback revision for batch-never-1")
+	}
+	if owner, ok := store.HasIP("10.20.1.75"); !ok || owner != "vm-never-1" {
+		t.Fatalf("expected IP 10.20.1.75 held before Flux rollback apply, got (%q, %v)", owner, ok)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+rollbackRev1, "", true, false, "ReconciliationSucceeded"))
+	if syncer.HasSyncedForKind(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE) {
+		t.Fatal("expected VM informer unsynced before StartWithSyncTimeout")
+	}
+	if _, phase, ok := bw.ActiveBatch("batch-never-1"); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected batch-never-1 to stay RollingBackRuntime while informer unsynced, got (%q, %v)", phase, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.75"); !ok || owner != "vm-never-1" {
+		t.Fatalf("expected IP 10.20.1.75 still held before informer sync, got (%q, %v)", owner, ok)
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSync()
+	if err := syncer.StartWithSyncTimeout(runCtx, syncCtx); err != nil {
+		t.Fatalf("StartWithSyncTimeout: %v", err)
+	}
+
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-never-1")
+		_, taken := store.HasIP("10.20.1.75")
+		return ok && phase == "Reverted" && !taken
+	})
+
+	vm2YAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-never-2", map[string]any{
+		"id": "vm-never-2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.76"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest vm-never-2: %v", err)
+	}
+	vm2Path, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-never-2")
+	if err != nil {
+		t.Fatalf("ManifestPath vm-never-2: %v", err)
+	}
+	_, rev2, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Create vm-never-2", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{{Path: vm2Path, Content: vm2YAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle vm-never-2: %v", err)
+	}
+	res2, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.76", OwnerID: "vm-never-2"}}, nil)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs vm-never-2: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-never-2",
+		TenantID:    "prod-core",
+		CommitRevID: rev2.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-never-2",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-never-2",
+				OwnerID:     "vm-never-2",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.20.1.76",
+			},
+		},
+	}, res2); err != nil {
+		t.Fatalf("RegisterCommittedBatch vm-never-2: %v", err)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("", "main@sha1:"+rev2.Id, false, true, "ApplyFailed"))
+	batchRec2, phase, ok := bw.ActiveBatch("batch-never-2")
+	if !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected RollingBackRuntime for batch-never-2, got (%q, %v)", phase, ok)
+	}
+	rollbackRev2 := batchRec2.RollbackRevID
+	if rollbackRev2 == "" {
+		t.Fatal("expected rollback revision for batch-never-2")
+	}
+	bw.OnRuntimeSyncComplete(ctx)
+	if owner, ok := store.HasIP("10.20.1.76"); !ok || owner != "vm-never-2" {
+		t.Fatalf("expected IP 10.20.1.76 held before Flux Ready at rollbackRev2 even when synced, got (%q, %v)", owner, ok)
+	}
+
+	ks := makeInformerTestFluxKS("main@sha1:"+rollbackRev2, "", true, false, "ReconciliationSucceeded")
+	if _, err := dynClient.Resource(gvrFluxKustomization).Namespace("flux-system").Create(runCtx, ks, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create Flux Kustomization for rollbackRev2: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-never-2")
+		_, taken := store.HasIP("10.20.1.76")
+		return ok && phase == "Reverted" && !taken
+	})
+}
+
+func TestInformerDelayedInitialCallbackDoesNotPrematurelyReleaseLivePodIP(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	livePod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":        "pod-live-delayed",
+			"namespace":   "prod-core",
+			"annotations": map[string]any{"ark.cloud/resource-id": "pod-live-delayed"},
+		},
+		"spec":   map[string]any{"nodeName": "node-01", "containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}}},
+		"status": map[string]any{"phase": "Running", "podIP": "10.20.1.77"},
+	}}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, testGVRListKinds(), livePod)
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	bw := watchdog.NewBatchWatchdog(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), nil)
+	syncer := NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+	syncer.SetBatchObserver(bw)
+
+	podYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_POD, "prod-core", "pod-live-delayed", map[string]any{
+		"id": "pod-live-delayed", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.77"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest pod-live-delayed: %v", err)
+	}
+	podPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_POD, "pod-live-delayed")
+	if err != nil {
+		t.Fatalf("ManifestPath pod-live-delayed: %v", err)
+	}
+	_, rev, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Create pod-live-delayed", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{{Path: podPath, Content: podYAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle pod-live-delayed: %v", err)
+	}
+	res, err := store.ReserveBatchIPs([]cache.IPClaim{{IP: "10.20.1.77", OwnerID: "pod-live-delayed"}}, nil)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs pod-live-delayed: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-delayed-pod",
+		TenantID:    "prod-core",
+		CommitRevID: rev.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-delayed-pod",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+				Name:        "pod-live-delayed",
+				OwnerID:     "pod-live-delayed",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.20.1.77",
+			},
+		},
+	}, res); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("", "main@sha1:"+rev.Id, false, true, "ApplyFailed"))
+	batchRec, phase, ok := bw.ActiveBatch("batch-delayed-pod")
+	if !ok || phase != "RollingBackRuntime" || batchRec.RollbackRevID == "" {
+		t.Fatalf("expected RollingBackRuntime with RollbackRevID, got (%q, %v, %q)", phase, ok, batchRec.RollbackRevID)
+	}
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+batchRec.RollbackRevID, "", true, false, "ReconciliationSucceeded"))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var hookOnce sync.Once
+	syncer.SetPreUpsertHookForTest(func(gvr schema.GroupVersionResource, u *unstructured.Unstructured) {
+		if gvr == gvrPod && u != nil && u.GetName() == "pod-live-delayed" {
+			hookOnce.Do(func() {
+				close(entered)
+			})
+			<-release
+		}
+	})
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSync()
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- syncer.StartWithSyncTimeout(runCtx, syncCtx)
+	}()
+
+	select {
+	case <-entered:
+	case err := <-startErrCh:
+		t.Fatalf("StartWithSyncTimeout exited before hook entered: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for delayed pod callback hook")
+	}
+
+	if syncer.HasSyncedForKind(arkv1.ResourceKind_RESOURCE_KIND_POD) {
+		t.Fatal("expected HasSyncedForKind(POD) false while initial AddFunc callback is blocked")
+	}
+	if !syncer.HasActiveWorkloadRuntime("prod-core", "pod-live-delayed", arkv1.ResourceKind_RESOURCE_KIND_POD) {
+		t.Fatal("expected HasActiveWorkloadRuntime true from informer store while AddFunc callback is blocked")
+	}
+	bw.OnRuntimeSyncComplete(ctx)
+	if _, phase, ok := bw.ActiveBatch("batch-delayed-pod"); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected batch-delayed-pod to remain RollingBackRuntime while callback blocked, got (%q, %v)", phase, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.77"); !ok || owner != "pod-live-delayed" {
+		t.Fatalf("expected IP 10.20.1.77 still held while callback blocked, got (%q, %v)", owner, ok)
+	}
+
+	close(release)
+	if err := <-startErrCh; err != nil {
+		t.Fatalf("StartWithSyncTimeout: %v", err)
+	}
+	if !syncer.HasSyncedForKind(arkv1.ResourceKind_RESOURCE_KIND_POD) {
+		t.Fatal("expected HasSyncedForKind(POD) true after initial callback completes")
+	}
+	if _, phase, ok := bw.ActiveBatch("batch-delayed-pod"); !ok || phase != "RollingBackRuntime" {
+		t.Fatalf("expected batch-delayed-pod still RollingBackRuntime with live pod present, got (%q, %v)", phase, ok)
+	}
+	if owner, ok := store.HasIP("10.20.1.77"); !ok || owner != "pod-live-delayed" {
+		t.Fatalf("expected IP 10.20.1.77 still held with live pod present, got (%q, %v)", owner, ok)
+	}
+
+	if err := dynClient.Resource(gvrPod).Namespace("prod-core").Delete(runCtx, "pod-live-delayed", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete pod-live-delayed: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, phase, ok := bw.ActiveBatch("batch-delayed-pod")
+		_, taken := store.HasIP("10.20.1.77")
+		return ok && phase == "Reverted" && !taken
+	})
+}
+
+func TestInformerRollbackSameNamePodsAcrossTenantsRetainsLiveTenantIP(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	liveProdPod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":        "pod-shared",
+			"namespace":   "prod-core",
+			"annotations": map[string]any{"ark.cloud/resource-id": "prod-core/pod-shared"},
+		},
+		"spec":   map[string]any{"nodeName": "node-01", "containers": []any{map[string]any{"name": "app", "image": "nginx:1.27"}}},
+		"status": map[string]any{"phase": "Running", "podIP": "10.20.1.78"},
+	}}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, testGVRListKinds(), liveProdPod)
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	bw := watchdog.NewBatchWatchdog(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), nil)
+	syncer := NewClusterSyncer(dynClient, store, metav1.NamespaceAll)
+	syncer.SetBatchObserver(bw)
+
+	prodYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_POD, "prod-core", "pod-shared", map[string]any{
+		"id": "prod-core/pod-shared", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.78"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest prod-core pod-shared: %v", err)
+	}
+	prodPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_POD, "pod-shared")
+	if err != nil {
+		t.Fatalf("ManifestPath prod-core pod-shared: %v", err)
+	}
+	stagingYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_POD, "staging-edge", "pod-shared", map[string]any{
+		"id": "staging-edge/pod-shared", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-staging", "ip_address": "10.30.1.78"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildManifest staging-edge pod-shared: %v", err)
+	}
+	stagingPath, err := adapters.ManifestPath("staging-edge", arkv1.ResourceKind_RESOURCE_KIND_POD, "pod-shared")
+	if err != nil {
+		t.Fatalf("ManifestPath staging-edge pod-shared: %v", err)
+	}
+	_, rev, err := eng.CommitBundle(ctx, "alice@ark.io", "127.0.0.1", "prod-core", "Create shared pod names", arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil, []gitengine.BundleOp{
+		{Path: prodPath, Content: prodYAML},
+		{Path: stagingPath, Content: stagingYAML},
+	})
+	if err != nil {
+		t.Fatalf("CommitBundle shared pods: %v", err)
+	}
+	res, err := store.ReserveBatchIPs([]cache.IPClaim{
+		{IP: "10.20.1.78", OwnerID: "prod-core/pod-shared"},
+		{IP: "10.30.1.78", OwnerID: "staging-edge/pod-shared"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs shared pods: %v", err)
+	}
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID:     "batch-shared-tenants",
+		TenantID:    "prod-core",
+		CommitRevID: rev.Id,
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-prod-shared",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+				Name:        "pod-shared",
+				OwnerID:     "prod-core/pod-shared",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.20.1.78",
+			},
+			{
+				OperationID: "op-staging-shared",
+				TenantID:    "staging-edge",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+				Name:        "pod-shared",
+				OwnerID:     "staging-edge/pod-shared",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP:          "10.30.1.78",
+			},
+		},
+	}, res); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("", "main@sha1:"+rev.Id, false, true, "ApplyFailed"))
+	batchRec, phase, ok := bw.ActiveBatch("batch-shared-tenants")
+	if !ok || phase != "RollingBackRuntime" || batchRec.RollbackRevID == "" {
+		t.Fatalf("expected RollingBackRuntime with RollbackRevID, got (%q, %v, %q)", phase, ok, batchRec.RollbackRevID)
+	}
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+batchRec.RollbackRevID, "", true, false, "ReconciliationSucceeded"))
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelSync()
+	if err := syncer.StartWithSyncTimeout(runCtx, syncCtx); err != nil {
+		t.Fatalf("StartWithSyncTimeout: %v", err)
+	}
+
+	waitUntil(t, func() bool {
+		rec, ph, exists := bw.ActiveBatch("batch-shared-tenants")
+		_, stagingHeld := store.HasIP("10.30.1.78")
+		return exists && ph == "RollingBackRuntime" && len(rec.Members) == 2 && !rec.Members[0].ObservedCutover && rec.Members[1].ObservedCutover && !stagingHeld
+	})
+
+	if bw.IsIPHeldByActiveBatch("10.30.1.78") {
+		t.Fatal("expected IsIPHeldByActiveBatch false for settled absent staging-edge member IP 10.30.1.78")
+	}
+	if owner, ok := store.HasIP("10.20.1.78"); !ok || owner != "prod-core/pod-shared" {
+		t.Fatalf("expected live prod-core IP 10.20.1.78 retained, got (%q, %v)", owner, ok)
+	}
+	if !bw.IsIPHeldByActiveBatch("10.20.1.78") {
+		t.Fatal("expected IsIPHeldByActiveBatch true for live prod-core IP 10.20.1.78")
+	}
+
+	if err := dynClient.Resource(gvrPod).Namespace("prod-core").Delete(runCtx, "pod-shared", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete prod-core/pod-shared: %v", err)
+	}
+	waitUntil(t, func() bool {
+		_, ph, exists := bw.ActiveBatch("batch-shared-tenants")
+		_, prodHeld := store.HasIP("10.20.1.78")
+		return exists && ph == "Reverted" && !prodHeld
+	})
+}
+
+type recordedInformerObs struct {
+	mu   sync.Mutex
+	list []watchdog.WorkloadObservation
+}
+
+func (r *recordedInformerObs) IsIPHeldByActiveBatch(string) bool { return false }
+func (r *recordedInformerObs) OnWorkloadObserved(_ context.Context, obs watchdog.WorkloadObservation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.list = append(r.list, obs)
+}
+func (r *recordedInformerObs) OnWorkloadDeleted(context.Context, string, string, string, arkv1.ResourceKind) {
+}
+func (r *recordedInformerObs) OnFluxKustomizationObserved(context.Context, watchdog.FluxReconcileObservation) {
+}
+func (r *recordedInformerObs) OnRuntimeSyncComplete(context.Context) {}
+
+func (r *recordedInformerObs) snapshot() []watchdog.WorkloadObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]watchdog.WorkloadObservation, len(r.list))
+	copy(out, r.list)
+	return out
+}
+
+func makeGenerationTestVMI(name, uid, vmName, phase, ip string, createdAt *time.Time) *unstructured.Unstructured {
+	meta := map[string]any{
+		"name":      name,
+		"namespace": "prod-core",
+		"labels":    map[string]any{"vm.kubevirt.io/name": vmName},
+		"ownerReferences": []any{
+			map[string]any{"kind": "VirtualMachine", "name": vmName},
+		},
+	}
+	if uid != "" {
+		meta["uid"] = uid
+	}
+	if createdAt != nil {
+		meta["creationTimestamp"] = createdAt.UTC().Format(time.RFC3339)
+	}
+	status := map[string]any{"phase": phase}
+	if ip != "" {
+		status["interfaces"] = []any{map[string]any{"name": "default", "ipAddress": ip}}
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachineInstance",
+		"metadata":   meta,
+		"status":     status,
+	}}
+}
+
+func makeGenerationTestLauncherPod(name, uid, vmiName, vmiUID, vmName, phase, ip string, createdAt *time.Time) *unstructured.Unstructured {
+	meta := map[string]any{
+		"name":      name,
+		"namespace": "prod-core",
+		"labels":    map[string]any{"kubevirt.io": "virt-launcher", "vm.kubevirt.io/name": vmName},
+		"ownerReferences": []any{
+			map[string]any{"kind": "VirtualMachineInstance", "name": vmiName, "uid": vmiUID},
+		},
+	}
+	if uid != "" {
+		meta["uid"] = uid
+	}
+	if createdAt != nil {
+		meta["creationTimestamp"] = createdAt.UTC().Format(time.RFC3339)
+	}
+	status := map[string]any{"phase": phase}
+	if ip != "" {
+		status["podIPs"] = []any{map[string]any{"ip": ip}}
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   meta,
+		"status":     status,
+	}}
+}
+
+func makeGenerationTestVMManifest(vmName, ip string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachine",
+		"metadata": map[string]any{
+			"name":      vmName,
+			"namespace": "prod-core",
+			"uid":       types.UID("vm-" + vmName),
+		},
+		"spec": map[string]any{
+			"vcpu":       int64(2),
+			"memory_mib": int64(2048),
+			"image_ref":  "ubuntu:24.04",
+			"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ip}},
+		},
+		"status": map[string]any{"printableStatus": "Running"},
+	}}
+}
+
+func TestInformerSuppressesSupersededOldVMIFailureWithHealthyReplacement(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	for _, withTimestamps := range []bool{true, false} {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		var tOld, tNew *time.Time
+		if withTimestamps {
+			to := baseTime
+			tn := baseTime.Add(5 * time.Second)
+			tOld, tNew = &to, &tn
+		}
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-gen", "10.20.9.10"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen", "Running", "10.20.9.10", tOld))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-gen", "Running", "10.20.9.20", tNew))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen", "Failed", "10.20.9.10", tOld))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen", "Failed", "10.20.9.10", tOld))
+
+		got := obs.snapshot()
+		for i, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("timestamps=%v obs[%d]: unexpected DEGRADED/Failed for superseded old VMI: %+v", withTimestamps, i, o)
+			}
+		}
+		last := got[len(got)-1]
+		if last.Status != arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING || last.StatusDetail != "Healthy" {
+			t.Fatalf("timestamps=%v last obs = (%v, %q), want RUNNING/Healthy", withTimestamps, last.Status, last.StatusDetail)
+		}
+		if len(last.LiveIPs) != 1 || last.LiveIPs[0] != "10.20.9.20" {
+			t.Fatalf("timestamps=%v last LiveIPs = %v, want [10.20.9.20]", withTimestamps, last.LiveIPs)
+		}
+	}
+
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	if err := store.ReserveIP("10.20.9.10", "vm-vm-gen"); err != nil {
+		t.Fatalf("ReserveIP old: %v", err)
+	}
+	res, err := store.ReserveBatchIPs(
+		[]cache.IPClaim{{IP: "10.20.9.20", OwnerID: "vm-vm-gen"}},
+		[]cache.IPClaim{{IP: "10.20.9.10", OwnerID: "vm-vm-gen"}},
+	)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs: %v", err)
+	}
+	store.MarkBatchReservationCommitted(res)
+	manifestPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-gen")
+	if err != nil {
+		t.Fatalf("ManifestPath: %v", err)
+	}
+	priorY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-gen", map[string]any{
+		"id": "vm-vm-gen", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.10"}},
+	})
+	newY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-gen", map[string]any{
+		"id": "vm-vm-gen", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.20"}},
+	})
+	_, rev, _, err := eng.CommitWithLeaseCheck(ctx, "admin@ark", "127.0.0.1", "prod-core", "", "swap ip",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "",
+		&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1}, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: manifestPath, Content: newY}}}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("CommitWithLeaseCheck: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := NewClusterSyncer(nil, store, "prod-core")
+	syncer.SetBatchObserver(bw)
+	if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID: "b-gen", TenantID: "prod-core", CommitRevID: rev.Id,
+		Members: []watchdog.BatchMember{{
+			OperationID: "op-gen", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Name: "vm-gen", OwnerID: "vm-vm-gen", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+			IP: "10.20.9.20", PriorIP: "10.20.9.10", PriorYAML: priorY,
+		}},
+	}, res); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+	syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-gen", "10.20.9.20"))
+	tOld := baseTime
+	tNew := baseTime.Add(5 * time.Second)
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen", "Running", "10.20.9.10", &tOld))
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-gen", "Running", "10.20.9.20", &tNew))
+	syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+rev.Id, "", true, false, "ReconciliationSucceeded"))
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen", "Failed", "10.20.9.10", &tOld))
+
+	_, ph, exists := bw.ActiveBatch("b-gen")
+	if !exists || ph != "Done" {
+		t.Fatalf("expected batch b-gen settled Done without rollback, got (%q, %v)", ph, exists)
+	}
+	if _, heldOld := store.HasIP("10.20.9.10"); heldOld {
+		t.Fatal("expected old IP 10.20.9.10 freed")
+	}
+	if owner, heldNew := store.HasIP("10.20.9.20"); !heldNew || owner != "vm-vm-gen" {
+		t.Fatalf("expected new IP 10.20.9.20 held by vm-vm-gen, got (%q, %v)", owner, heldNew)
+	}
+}
+
+func TestInformerSuppressesSupersededOldLauncherPodFailure(t *testing.T) {
+	baseTime := time.Date(2026, 12, 6, 12, 10, 0, 0, time.UTC)
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "prod-core")
+	obs := &recordedInformerObs{}
+	syncer.SetBatchObserver(obs)
+
+	tOld := baseTime
+	tNew := baseTime.Add(5 * time.Second)
+	syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod", "10.20.9.30"))
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-pod", "Running", "10.20.9.30", &tOld))
+	syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-pod", "Running", "10.20.9.30", &tOld))
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-pod", "Running", "10.20.9.40", &tNew))
+	syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-pod", "Running", "10.20.9.40", &tNew))
+	syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-pod", "Succeeded", "10.20.9.30", &tOld))
+	syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-pod", "Failed", "10.20.9.30", &tOld))
+
+	got := obs.snapshot()
+	for i, o := range got {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for superseded old launcher pod: %+v", i, o)
+		}
+	}
+	last := got[len(got)-1]
+	if last.Status != arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING || last.StatusDetail != "Healthy" {
+		t.Fatalf("last obs = (%v, %q), want RUNNING/Healthy", last.Status, last.StatusDetail)
+	}
+	if len(last.LiveIPs) != 1 || last.LiveIPs[0] != "10.20.9.40" {
+		t.Fatalf("last LiveIPs = %v, want [10.20.9.40]", last.LiveIPs)
+	}
+
+	store2 := cache.NewStore(true)
+	syncer2 := NewClusterSyncer(nil, store2, "prod-core")
+	obs2 := &recordedInformerObs{}
+	syncer2.SetBatchObserver(obs2)
+	syncer2.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod2", "10.20.9.31"))
+	syncer2.HandleVMIUpsert(makeGenerationTestVMI("vmi-new2", "uid-vmi-new2", "vm-pod2", "Running", "10.20.9.41", nil))
+	syncer2.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-old2", "uid-pod-old2", "vmi-old2", "uid-vmi-old2", "vm-pod2", "Failed", "10.20.9.31", nil))
+	for i, o := range obs2.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("no-timestamp obs[%d]: unexpected DEGRADED/Failed for orphan old launcher pod: %+v", i, o)
+		}
+	}
+}
+
+func TestInformerStillEmitsDegradedOnCurrentAndCandidateVMIFailure(t *testing.T) {
+	baseTime := time.Date(2026, 12, 6, 12, 20, 0, 0, time.UTC)
+
+	{
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-only", "10.20.9.50"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-only", "uid-only", "vm-only", "Failed", "10.20.9.50", &baseTime))
+
+		got := obs.snapshot()
+		if len(got) == 0 || got[len(got)-1].Status != arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED || got[len(got)-1].StatusDetail != "Failed" {
+			t.Fatalf("expected DEGRADED/Failed for single VMI failure, got %+v", got)
+		}
+	}
+
+	{
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		tOld := baseTime
+		tNew := baseTime.Add(5 * time.Second)
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-cand", "10.20.9.60"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-cand-old", "vm-cand", "Running", "10.20.9.60", &tOld))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-cand-new", "vm-cand", "Failed", "10.20.9.61", &tNew))
+
+		got := obs.snapshot()
+		foundDegraded := false
+		for _, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				foundDegraded = true
+				break
+			}
+		}
+		if !foundDegraded {
+			t.Fatalf("expected DEGRADED/Failed when newer candidate VMI fails while older VMI runs, got %+v", got)
+		}
+	}
+}
+
+func TestInformerSameSecondReverseOrderSuppressesOldVMIFailure(t *testing.T) {
+	ctx := context.Background()
+	sameTime := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+
+	t.Run("reverse_initial_list_desired_ip_direct_observer", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-same-sec", "10.20.9.20"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-same-sec", "Running", "10.20.9.20", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+
+		got := obs.snapshot()
+		for i, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for same-second superseded old VMI in reverse order: %+v", i, o)
+			}
+		}
+		last := got[len(got)-1]
+		if last.Status != arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING || last.StatusDetail != "Healthy" {
+			t.Fatalf("last obs = (%v, %q), want RUNNING/Healthy", last.Status, last.StatusDetail)
+		}
+		if len(last.LiveIPs) != 1 || last.LiveIPs[0] != "10.20.9.20" {
+			t.Fatalf("last LiveIPs = %v, want [10.20.9.20]", last.LiveIPs)
+		}
+	})
+
+	t.Run("reverse_initial_list_end_to_end_watchdog_settles_without_rollback", func(t *testing.T) {
+		store := cache.NewStore(true)
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		if err := store.ReserveIP("10.20.9.10", "vm-vm-same-sec"); err != nil {
+			t.Fatalf("ReserveIP old: %v", err)
+		}
+		res, err := store.ReserveBatchIPs(
+			[]cache.IPClaim{{IP: "10.20.9.20", OwnerID: "vm-vm-same-sec"}},
+			[]cache.IPClaim{{IP: "10.20.9.10", OwnerID: "vm-vm-same-sec"}},
+		)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs: %v", err)
+		}
+		store.MarkBatchReservationCommitted(res)
+		manifestPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-same-sec")
+		if err != nil {
+			t.Fatalf("ManifestPath: %v", err)
+		}
+		priorY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-same-sec", map[string]any{
+			"id": "vm-vm-same-sec", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.10"}},
+		})
+		newY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-same-sec", map[string]any{
+			"id": "vm-vm-same-sec", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.20"}},
+		})
+		_, rev, _, err := eng.CommitWithLeaseCheck(ctx, "admin@ark", "127.0.0.1", "prod-core", "", "swap same-sec",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1}, nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: manifestPath, Content: newY}}}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("CommitWithLeaseCheck: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		syncer.SetBatchObserver(bw)
+		if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+			BatchID: "b-same-sec", TenantID: "prod-core", CommitRevID: rev.Id,
+			Members: []watchdog.BatchMember{{
+				OperationID: "op-same-sec", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-same-sec", OwnerID: "vm-vm-same-sec", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: "10.20.9.20", PriorIP: "10.20.9.10", PriorYAML: priorY,
+			}},
+		}, res); err != nil {
+			t.Fatalf("RegisterCommittedBatch: %v", err)
+		}
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-same-sec", "10.20.9.20"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-same-sec", "Running", "10.20.9.20", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+		syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+rev.Id, "", true, false, "ReconciliationSucceeded"))
+
+		_, ph, exists := bw.ActiveBatch("b-same-sec")
+		if !exists || ph != "Done" {
+			t.Fatalf("expected batch b-same-sec settled Done without rollback, got (%q, %v)", ph, exists)
+		}
+		if _, heldOld := store.HasIP("10.20.9.10"); heldOld {
+			t.Fatal("expected old IP 10.20.9.10 freed")
+		}
+		if owner, heldNew := store.HasIP("10.20.9.20"); !heldNew || owner != "vm-vm-same-sec" {
+			t.Fatalf("expected new IP 10.20.9.20 held by vm-vm-same-sec, got (%q, %v)", owner, heldNew)
+		}
+	})
+
+	t.Run("reverse_same_second_generation_label_and_active_uid", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vm := makeGenerationTestVMManifest("vm-gen-lbl", "10.20.9.20")
+		_ = unstructured.SetNestedField(vm.Object, "uid-vmi-new", "status", "vmiUID")
+		syncer.HandleVMUpsert(vm)
+
+		vmiNew := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-gen-lbl", "Running", "10.20.9.10", &sameTime)
+		_ = unstructured.SetNestedField(vmiNew.Object, map[string]any{"vm.kubevirt.io/name": "vm-gen-lbl", "kubevirt.io/vm-generation": "2"}, "metadata", "labels")
+		vmiOld := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen-lbl", "Failed", "10.20.9.10", &sameTime)
+		_ = unstructured.SetNestedField(vmiOld.Object, map[string]any{"vm.kubevirt.io/name": "vm-gen-lbl", "kubevirt.io/vm-generation": "1"}, "metadata", "labels")
+
+		syncer.HandleVMIUpsert(vmiNew)
+		syncer.HandleVMIUpsert(vmiOld)
+
+		for i, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for lower generation VMI: %+v", i, o)
+			}
+		}
+	})
+
+	t.Run("reverse_same_second_launcher_pod_failure", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod-same", "10.20.9.40"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-pod-same", "Running", "10.20.9.40", &sameTime))
+		syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-pod-same", "Running", "10.20.9.40", &sameTime))
+		syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-pod-same", "Failed", "10.20.9.30", &sameTime))
+
+		got := obs.snapshot()
+		for i, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for same-second superseded old launcher pod: %+v", i, o)
+			}
+		}
+	})
+
+	t.Run("same_second_candidate_vmi_failure_still_emits_degraded", func(t *testing.T) {
+		for _, failIP := range []string{"10.20.9.61", ""} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-cand-same", "10.20.9.61"))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-cand-old", "vm-cand-same", "Running", "10.20.9.60", &sameTime))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-cand", "uid-cand-new", "vm-cand-same", "Failed", failIP, &sameTime))
+
+			foundDegraded := false
+			for _, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundDegraded = true
+					break
+				}
+			}
+			if !foundDegraded {
+				t.Fatalf("failIP=%q: expected DEGRADED/Failed when same-second candidate VMI fails while old VMI runs", failIP)
+			}
+		}
+	})
+}
+
+func TestInformerSoleCurrentVMIFailedWithDeletionTimestampTriggersRollback(t *testing.T) {
+	baseTime := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	delTime := metav1.NewTime(baseTime.Add(10 * time.Second))
+
+	t.Run("sole_vmi_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-sole-del", "10.20.9.70"))
+		vmi := makeGenerationTestVMI("vmi-sole", "uid-sole", "vm-sole-del", "Failed", "10.20.9.70", &baseTime)
+		vmi.SetDeletionTimestamp(&delTime)
+		syncer.HandleVMIUpsert(vmi)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for sole Failed VMI with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("newer_failed_vmi_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		tOld := baseTime
+		tNew := baseTime.Add(5 * time.Second)
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-newer-del", "10.20.9.71"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old-run", "vm-newer-del", "Running", "10.20.9.70", &tOld))
+		vmiNew := makeGenerationTestVMI("vmi-new", "uid-new-fail", "vm-newer-del", "Failed", "10.20.9.71", &tNew)
+		vmiNew.SetDeletionTimestamp(&delTime)
+		syncer.HandleVMIUpsert(vmiNew)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for newer Failed VMI with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("failed_launcher_pod_with_deletion_timestamp", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod-del", "10.20.9.72"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-cur", "uid-vmi-cur", "vm-pod-del", "Scheduling", "10.20.9.72", &baseTime))
+		pod := makeGenerationTestLauncherPod("virt-launcher-vmi-cur", "uid-pod-cur", "vmi-cur", "uid-vmi-cur", "vm-pod-del", "Failed", "10.20.9.72", &baseTime)
+		pod.SetDeletionTimestamp(&delTime)
+		syncer.HandlePodUpsert(pod)
+
+		found := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected DEGRADED/Failed for failed launcher pod with deletionTimestamp, got %+v", obs.snapshot())
+		}
+	})
+
+	t.Run("stale_vmi_with_deletion_timestamp_alongside_healthy_replacement", func(t *testing.T) {
+		for _, sameTS := range []bool{false, true} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			tOld := baseTime
+			tNew := baseTime.Add(5 * time.Second)
+			if sameTS {
+				tNew = baseTime
+			}
+			syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-stale-del", "10.20.9.74"))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-stale-new", "vm-stale-del", "Running", "10.20.9.74", &tNew))
+			vmiOld := makeGenerationTestVMI("vmi-old", "uid-stale-old", "vm-stale-del", "Failed", "10.20.9.74", &tOld)
+			vmiOld.SetDeletionTimestamp(&delTime)
+			syncer.HandleVMIUpsert(vmiOld)
+
+			for i, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+					t.Fatalf("sameTS=%v obs[%d]: unexpected DEGRADED for stale VMI with deletionTimestamp: %+v", sameTS, i, o)
+				}
+			}
+		}
+	})
+}
