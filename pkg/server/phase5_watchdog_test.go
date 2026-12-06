@@ -1787,3 +1787,281 @@ func TestRealRPCStagedRegistrationInversionFreesRetiredIPs(t *testing.T) {
 		}
 	}
 }
+
+func TestRealRPCStagedUpdateDeleteRegistrationInversionFreesBothIPs(t *testing.T) {
+	ctx := context.Background()
+
+	for _, settleBeforeLateReg := range []bool{false, true} {
+		ipA, ipB, ipC := "10.20.1.81", "10.20.1.82", "10.20.1.83"
+		repoDir := filepath.Join(t.TempDir(), "staged-upd-del-inv.git")
+		eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+
+		var mu sync.Mutex
+		var pausedBatchID string
+		pausedEntered := make(chan struct{})
+		pausedRelease := make(chan struct{})
+		pauseArmed := false
+		var regOrder []string
+
+		bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+			OnRegister: func(rec watchdog.PendingBatchRecord) {
+				mu.Lock()
+				regOrder = append(regOrder, rec.BatchID)
+				mu.Unlock()
+			},
+		})
+		obs := &regPauseStagedObserver{
+			onCommit: func(batchID, _ string, _ []*arkv1.TransactionOperation) {
+				mu.Lock()
+				armed := pauseArmed
+				if armed {
+					pauseArmed = false
+					pausedBatchID = batchID
+				}
+				mu.Unlock()
+				if armed {
+					close(pausedEntered)
+					<-pausedRelease
+				}
+			},
+		}
+
+		syncer := k8s.NewClusterSyncer(nil, store, "")
+		syncer.SetBatchObserver(bw)
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog:  bw,
+			StagedObserver: obs,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create vm-r1 at A",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-ud-c1",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("c1: %v", err)
+		}
+		syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+		syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-ud-1", "Running", []string{ipA}))
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Resp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+		mu.Lock()
+		pauseArmed = true
+		regOrder = nil
+		mu.Unlock()
+
+		u1Done := make(chan error, 1)
+		go func() {
+			_, uErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update A->B paused before register",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-ud-u1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipB}},
+						}),
+					},
+				},
+			}))
+			u1Done <- uErr
+		}()
+		<-pausedEntered
+
+		d2Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Delete vm-r1 overtaking unwatched update",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-ud-d2",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+				},
+			},
+		}))
+		if err != nil {
+			close(pausedRelease)
+			t.Fatalf("d2 delete: %v", err)
+		}
+		d2Rev := d2Resp.Msg.Receipt.Revision.Id
+
+		mu.Lock()
+		firstReg := append([]string(nil), regOrder...)
+		u1ID := pausedBatchID
+		mu.Unlock()
+		if len(firstReg) != 1 || firstReg[0] == "" || firstReg[0] == u1ID {
+			close(pausedRelease)
+			t.Fatalf("expected delete batch to register before paused u1=%s, got regOrder=%v", u1ID, firstReg)
+		}
+		d2ID := firstReg[0]
+
+		_, recreateErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Recreate vm-r1 while delete unsettled must fail",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-ud-recreate-blocked",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipC}},
+					}),
+				},
+			},
+		}))
+		if recreateErr == nil || connect.CodeOf(recreateErr) != connect.CodeFailedPrecondition {
+			close(pausedRelease)
+			t.Fatalf("expected CodeFailedPrecondition recreating vm-r1 while delete unsettled, got err=%v", recreateErr)
+		}
+
+		applyDeleteStop := func() {
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+d2Rev, "", true, false, "ReconciliationSucceeded"))
+			syncer.HandleVMDelete(makeVMCR("prod-core", "vm-r1", "Stopped", 2))
+			syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-ud-1", "Succeeded", nil))
+		}
+
+		if settleBeforeLateReg {
+			applyDeleteStop()
+			if _, ph, ok := bw.ActiveBatch(d2ID); !ok || ph != "Done" {
+				close(pausedRelease)
+				t.Fatalf("expected d2=%s Done before late u1 reg, got (%q, %v)", d2ID, ph, ok)
+			}
+			close(pausedRelease)
+			if u1Err := <-u1Done; u1Err != nil {
+				t.Fatalf("u1 resumed error: %v", u1Err)
+			}
+			if _, ph, ok := bw.ActiveBatch(u1ID); !ok || ph != "Done" {
+				t.Fatalf("expected late u1=%s auto-settled Done, got (%q, %v)", u1ID, ph, ok)
+			}
+		} else {
+			close(pausedRelease)
+			if u1Err := <-u1Done; u1Err != nil {
+				t.Fatalf("u1 resumed error: %v", u1Err)
+			}
+			applyDeleteStop()
+		}
+
+		if _, ph, ok := bw.ActiveBatch(d2ID); !ok || ph != "Done" {
+			t.Fatalf("settleBeforeLateReg=%v expected d2=%s Done, got (%q, %v)", settleBeforeLateReg, d2ID, ph, ok)
+		}
+		if wLive, ok := store.GetWorkload("prod-core", "vm-r1"); ok {
+			t.Fatalf("settleBeforeLateReg=%v expected deleted vm-r1 absent from store, got %+v", settleBeforeLateReg, wLive)
+		}
+		for _, freed := range []string{ipA, ipB} {
+			if owner, taken := store.HasIP(freed); taken {
+				t.Fatalf("settleBeforeLateReg=%v pre-restart: expected %s freed, still held by %q", settleBeforeLateReg, freed, owner)
+			}
+		}
+
+		eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare restart: %v", err)
+		}
+		store2 := cache.NewStore(true)
+		val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+		bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+		if recovered, err := bw2.RecoverPendingBatches(ctx); err != nil || recovered != 0 {
+			t.Fatalf("RecoverPendingBatches restart = (%d, %v), want (0, nil)", recovered, err)
+		}
+		if err := store2.Seed(ctx, eng2); err != nil {
+			t.Fatalf("Seed restart: %v", err)
+		}
+		if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+			store2.SyncFromGitTree(files, nil)
+		}
+		if unsettled, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettled) != 0 {
+			t.Fatalf("expected 0 unsettled batches after restart recovery, got (%+v, %v)", unsettled, err)
+		}
+		if _, ok := store2.GetWorkload("prod-core", "vm-r1"); ok {
+			t.Fatal("expected deleted vm-r1 absent after restart recovery")
+		}
+		for _, freed := range []string{ipA, ipB} {
+			if owner, taken := store2.HasIP(freed); taken {
+				t.Fatalf("settleBeforeLateReg=%v post-restart: expected %s freed, still held by %q", settleBeforeLateReg, freed, owner)
+			}
+		}
+
+		for idx, reuseIP := range []string{ipA, ipB} {
+			vmName := "vm-ud-reuse-a"
+			if idx == 1 {
+				vmName = "vm-ud-reuse-b"
+			}
+			if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Reuse freed " + reuseIP,
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-ud-reuse-" + vmName,
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  vmName,
+						Spec: makeStruct(t, map[string]any{
+							"id": vmName, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": reuseIP}},
+						}),
+					},
+				},
+			})); err != nil {
+				t.Fatalf("settleBeforeLateReg=%v live RPC reuse of %s failed: %v", settleBeforeLateReg, reuseIP, err)
+			}
+		}
+
+		eng3, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare post-reuse restart: %v", err)
+		}
+		store3 := cache.NewStore(true)
+		val3 := validator.NewValidator(store3, validator.StandaloneDryRunner{})
+		bw3 := watchdog.NewBatchWatchdog(store3, eng3, val3, nil)
+		if recovered, err := bw3.RecoverPendingBatches(ctx); err != nil || recovered != 2 {
+			t.Fatalf("RecoverPendingBatches post-reuse = (%d, %v), want (2, nil)", recovered, err)
+		}
+		if err := store3.Seed(ctx, eng3); err != nil {
+			t.Fatalf("Seed post-reuse: %v", err)
+		}
+		if files, fErr := eng3.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+			store3.SyncFromGitTree(files, nil)
+		}
+		if owner, taken := store3.HasIP(ipA); !taken || owner != "vm-ud-reuse-a" {
+			t.Fatalf("settleBeforeLateReg=%v post-reuse: expected %s reused by vm-ud-reuse-a, got (%q, %v)", settleBeforeLateReg, ipA, owner, taken)
+		}
+		if owner, taken := store3.HasIP(ipB); !taken || owner != "vm-ud-reuse-b" {
+			t.Fatalf("settleBeforeLateReg=%v post-reuse: expected %s reused by vm-ud-reuse-b, got (%q, %v)", settleBeforeLateReg, ipB, owner, taken)
+		}
+	}
+}
