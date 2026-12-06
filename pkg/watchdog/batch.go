@@ -495,6 +495,7 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 	}
 	phase := st.Phase
 	hook := b.hooks.OnRegister
+	hookRec := clonePendingBatchRecord(st.Record)
 	b.mu.Unlock()
 	if b.store != nil && (res != nil || len(supersededHere) > 0) {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
@@ -508,7 +509,7 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 		}
 	}
 	if hook != nil {
-		hook(clonePendingBatchRecord(rec))
+		hook(hookRec)
 	}
 	if standalone && (phase == "Monitoring" || phase == "Degraded") {
 		return b.SettleBatchReconcileSucceeded(context.Background(), rec.BatchID)
