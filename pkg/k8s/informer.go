@@ -35,16 +35,23 @@ var (
 )
 
 type vmiLiveEntry struct {
-	name    string
-	phase   string
-	liveIPs []string
+	uid          string
+	name         string
+	creationTime time.Time
+	seq          uint64
+	phase        string
+	liveIPs      []string
 }
 
 type launcherPodEntry struct {
-	name    string
-	vmiUID  string
-	phase   string
-	liveIPs []string
+	uid          string
+	name         string
+	vmiUID       string
+	vmiName      string
+	creationTime time.Time
+	seq          uint64
+	phase        string
+	liveIPs      []string
 }
 
 type vmRuntimeState struct {
@@ -52,6 +59,9 @@ type vmRuntimeState struct {
 	vmPresent      bool
 	vmDeleted      bool
 	everHadRuntime bool
+	nextRuntimeSeq uint64
+	vmiSeqByKey    map[string]uint64
+	podSeqByKey    map[string]uint64
 	vmis           map[string]vmiLiveEntry
 	launcherPods   map[string]launcherPodEntry
 }
@@ -474,12 +484,33 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	if rt == nil {
 		rt = &vmRuntimeState{
 			ownerID:      vmName,
+			vmiSeqByKey:  make(map[string]uint64),
+			podSeqByKey:  make(map[string]uint64),
 			vmis:         make(map[string]vmiLiveEntry),
 			launcherPods: make(map[string]launcherPodEntry),
 		}
 		s.vmRuntime[key] = rt
 	}
 	return rt
+}
+
+func ensureRuntimeSeqLocked(rt *vmRuntimeState, seqMap *map[string]uint64, key string) uint64 {
+	if *seqMap == nil {
+		*seqMap = make(map[string]uint64)
+	}
+	if seq, ok := (*seqMap)[key]; ok && seq > 0 {
+		return seq
+	}
+	rt.nextRuntimeSeq++
+	(*seqMap)[key] = rt.nextRuntimeSeq
+	return rt.nextRuntimeSeq
+}
+
+func isNewerRuntimeGeneration(candTime time.Time, candSeq uint64, refTime time.Time, refSeq uint64) bool {
+	if !candTime.IsZero() && !refTime.IsZero() && !candTime.Equal(refTime) {
+		return candTime.After(refTime)
+	}
+	return candSeq > refSeq
 }
 
 func summarizeVMRuntimeLocked(rt *vmRuntimeState) (hasActiveVMI bool, aggStatus arkv1.WorkloadStatus, aggDetail string, hasActivePods bool, aggIPs []string) {
@@ -575,6 +606,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	vmName := vmiOwnerVMName(u)
 	vmiKey := runtimeObjKey(u)
+	vmiTime := u.GetCreationTimestamp().Time
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	nodeName, _, _ := unstructured.NestedString(u.Object, "status", "nodeName")
 	vmiIPs := extractVMILiveIPs(u)
@@ -589,16 +621,33 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		rt.ownerID = vmName
 	}
 	ownerID := rt.ownerID
+	vmiSeq := ensureRuntimeSeqLocked(rt, &rt.vmiSeqByKey, vmiKey)
 	if isTerminal {
 		delete(rt.vmis, vmiKey)
 	} else {
 		rt.vmis[vmiKey] = vmiLiveEntry{
-			name:    u.GetName(),
-			phase:   phase,
-			liveIPs: vmiIPs,
+			uid:          vmiKey,
+			name:         u.GetName(),
+			creationTime: vmiTime,
+			seq:          vmiSeq,
+			phase:        phase,
+			liveIPs:      vmiIPs,
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	supersededFailure := false
+	if isFailed && hasActiveVMI {
+		if u.GetDeletionTimestamp() != nil {
+			supersededFailure = true
+		} else {
+			for _, entry := range rt.vmis {
+				if isNewerRuntimeGeneration(entry.creationTime, entry.seq, vmiTime, vmiSeq) {
+					supersededFailure = true
+					break
+				}
+			}
+		}
+	}
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
 	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
@@ -611,7 +660,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	}
 
 	obs := s.getBatchObserver()
-	if isFailed && obs != nil {
+	if isFailed && !supersededFailure && obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
 			Name:         vmName,
@@ -815,6 +864,14 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		return
 	}
 	podKey := runtimeObjKey(u)
+	podTime := u.GetCreationTimestamp().Time
+	var ownerVMIName string
+	for _, ref := range u.GetOwnerReferences() {
+		if ref.Kind == "VirtualMachineInstance" {
+			ownerVMIName = ref.Name
+			break
+		}
+	}
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	podIPs := extractPodLiveIPs(u)
 	isFailed := strings.EqualFold(phase, "Failed")
@@ -828,17 +885,64 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		rt.ownerID = vmName
 	}
 	ownerID := rt.ownerID
+	podSeq := ensureRuntimeSeqLocked(rt, &rt.podSeqByKey, podKey)
 	if isTerminal {
 		delete(rt.launcherPods, podKey)
 	} else {
 		rt.launcherPods[podKey] = launcherPodEntry{
-			name:    u.GetName(),
-			vmiUID:  vmiUID,
-			phase:   phase,
-			liveIPs: podIPs,
+			uid:          podKey,
+			name:         u.GetName(),
+			vmiUID:       vmiUID,
+			vmiName:      ownerVMIName,
+			creationTime: podTime,
+			seq:          podSeq,
+			phase:        phase,
+			liveIPs:      podIPs,
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	supersededFailure := false
+	if isFailed && (hasActiveVMI || hasActivePods) {
+		if u.GetDeletionTimestamp() != nil {
+			supersededFailure = true
+		}
+		if !supersededFailure && vmiUID != "" && hasActiveVMI {
+			ownerSeq := rt.vmiSeqByKey[vmiUID]
+			ownerActive, ownsActive := rt.vmis[vmiUID]
+			for _, entry := range rt.vmis {
+				if entry.uid == vmiUID {
+					continue
+				}
+				if !ownsActive {
+					if (ownerSeq > 0 && entry.seq > ownerSeq) ||
+						(!entry.creationTime.IsZero() && !podTime.IsZero() && entry.creationTime.After(podTime)) ||
+						(strings.EqualFold(entry.phase, "Running") && (entry.creationTime.IsZero() || podTime.IsZero() || !podTime.After(entry.creationTime))) {
+						supersededFailure = true
+						break
+					}
+				} else if isNewerRuntimeGeneration(entry.creationTime, entry.seq, ownerActive.creationTime, ownerActive.seq) {
+					supersededFailure = true
+					break
+				}
+			}
+		}
+		if !supersededFailure {
+			for _, entry := range rt.vmis {
+				if entry.uid != vmiUID && isNewerRuntimeGeneration(entry.creationTime, entry.seq, podTime, podSeq) {
+					supersededFailure = true
+					break
+				}
+			}
+		}
+		if !supersededFailure {
+			for _, entry := range rt.launcherPods {
+				if isNewerRuntimeGeneration(entry.creationTime, entry.seq, podTime, podSeq) {
+					supersededFailure = true
+					break
+				}
+			}
+		}
+	}
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
 	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
@@ -847,7 +951,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	s.mu.Unlock()
 
 	obs := s.getBatchObserver()
-	if isFailed && obs != nil {
+	if isFailed && !supersededFailure && obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
 			Name:         vmName,
