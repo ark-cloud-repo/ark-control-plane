@@ -235,35 +235,41 @@ type stagedRPCTraceBridge struct {
 	txReqSpec       map[string]map[string]int
 	suppressEvents  bool
 	onCommitHandoff func(batchID string)
+	overlapHoldRes  string
+	overlapHoldIP   string
+	deferredRelease []string
 }
 
 func newStagedRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, seedHead string) *stagedRPCTraceBridge {
 	b := &stagedRPCTraceBridge{
-		t:             t,
-		rec:           rec,
-		store:         store,
-		batchToTx:     make(map[string]string),
-		batchTargets:  make(map[string]map[string]bool),
-		lockRemaining: make(map[string]map[string]bool),
-		revMap:        map[string]int{seedHead: 0},
-		txPhase:       map[string]string{"tx1": "Idle", "tx2": "Idle"},
-		txOrigin:      map[string]string{"tx1": "None", "tx2": "None"},
-		txMode:        map[string]string{"tx1": "NONE", "tx2": "NONE"},
-		txActor:       map[string]string{"tx1": "None", "tx2": "None"},
-		txTenant:      map[string]string{"tx1": "None", "tx2": "None"},
-		txSourceG:     map[string]string{"tx1": "None", "tx2": "None"},
-		ghostDraft:    map[string]string{"tx1": "None", "tx2": "None"},
-		ghostConf:     map[string]bool{"tx1": false, "tx2": false},
-		txExpHead:     map[string]int{"tx1": -1, "tx2": -1},
-		txCommitRev:   map[string]int{"tx1": 0, "tx2": 0},
-		txRollback:    map[string]int{"tx1": 0, "tx2": 0},
-		txEdited:      map[string]bool{"tx1": false, "tx2": false},
-		stagedVal:     map[string]bool{"tx1": false, "tx2": false},
-		clusterState:  map[string]string{"r1": "Absent", "r2": "Absent"},
-		liveIP:        map[string]string{"r1": "None", "r2": "None"},
-		desiredIP:     map[string]string{"r1": "None", "r2": "None"},
-		commSpec:      map[string]int{"r1": 0, "r2": 0},
-		resLastRev:    map[string]int{"r1": 0, "r2": 0},
+		t:               t,
+		rec:             rec,
+		store:           store,
+		batchToTx:       make(map[string]string),
+		batchTargets:    make(map[string]map[string]bool),
+		lockRemaining:   make(map[string]map[string]bool),
+		revMap:          map[string]int{seedHead: 0},
+		overlapHoldRes:  "None",
+		overlapHoldIP:   "None",
+		deferredRelease: []string{},
+		txPhase:         map[string]string{"tx1": "Idle", "tx2": "Idle"},
+		txOrigin:        map[string]string{"tx1": "None", "tx2": "None"},
+		txMode:          map[string]string{"tx1": "NONE", "tx2": "NONE"},
+		txActor:         map[string]string{"tx1": "None", "tx2": "None"},
+		txTenant:        map[string]string{"tx1": "None", "tx2": "None"},
+		txSourceG:       map[string]string{"tx1": "None", "tx2": "None"},
+		ghostDraft:      map[string]string{"tx1": "None", "tx2": "None"},
+		ghostConf:       map[string]bool{"tx1": false, "tx2": false},
+		txExpHead:       map[string]int{"tx1": -1, "tx2": -1},
+		txCommitRev:     map[string]int{"tx1": 0, "tx2": 0},
+		txRollback:      map[string]int{"tx1": 0, "tx2": 0},
+		txEdited:        map[string]bool{"tx1": false, "tx2": false},
+		stagedVal:       map[string]bool{"tx1": false, "tx2": false},
+		clusterState:    map[string]string{"r1": "Absent", "r2": "Absent"},
+		liveIP:          map[string]string{"r1": "None", "r2": "None"},
+		desiredIP:       map[string]string{"r1": "None", "r2": "None"},
+		commSpec:        map[string]int{"r1": 0, "r2": 0},
+		resLastRev:      map[string]int{"r1": 0, "r2": 0},
 		txReqSpec: map[string]map[string]int{
 			"tx1": {"r1": 0, "r2": 0},
 			"tx2": {"r1": 0, "r2": 0},
@@ -583,6 +589,43 @@ func (b *stagedRPCTraceBridge) recordCompetingIPClaimDuringHandoff(batchID, othe
 	})
 }
 
+func (b *stagedRPCTraceBridge) recordAcquireOverlappingPriorIPHold(batchID, target, ip string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tx := b.txForBatchLocked(batchID)
+	r := tlaResourceID(target)
+	ipID := tlaIPID(ip)
+	b.overlapHoldRes = r
+	b.overlapHoldIP = ipID
+	b.deferredRelease = []string{}
+	b.record("AcquireOverlappingPriorIPHold", []any{tx, r}, map[string]any{
+		"txPhase":           cloneStrMap(b.txPhase),
+		"overlapProbeUsed":  true,
+		"overlapHoldRes":    r,
+		"overlapHoldIP":     ipID,
+		"deferredReleaseIP": []string{},
+		"ipLock":            b.liveIPLocks(),
+	})
+}
+
+func (b *stagedRPCTraceBridge) recordAbortOverlappingPriorIPHold() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.overlapHoldRes = "None"
+	b.overlapHoldIP = "None"
+	b.deferredRelease = []string{}
+	b.record("AbortOverlappingPriorIPHold", nil, map[string]any{
+		"txPhase":           cloneStrMap(b.txPhase),
+		"overlapHoldRes":    "None",
+		"overlapHoldIP":     "None",
+		"deferredReleaseIP": []string{},
+		"clusterState":      cloneStrMap(b.clusterState),
+		"desiredIP":         cloneStrMap(b.desiredIP),
+		"liveIP":            cloneStrMap(b.liveIP),
+		"ipLock":            b.liveIPLocks(),
+	})
+}
+
 func (b *stagedRPCTraceBridge) OnStartImmediateOp(batchID string, ops []*arkv1.TransactionOperation, headRev string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -702,6 +745,9 @@ func (b *stagedRPCTraceBridge) OnAbortLockConflict(batchID, target string) {
 func (b *stagedRPCTraceBridge) OnAcquireGitLease(batchID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.suppressEvents {
+		return
+	}
 	tx := b.txForBatchLocked(batchID)
 	b.txPhase[tx] = "LeaseHeld"
 	b.record("AcquireGitLease", []any{tx}, map[string]any{
@@ -713,6 +759,9 @@ func (b *stagedRPCTraceBridge) OnAcquireGitLease(batchID string) {
 func (b *stagedRPCTraceBridge) OnStaleHead(batchID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.suppressEvents {
+		return
+	}
 	tx := b.txForBatchLocked(batchID)
 	delete(b.batchToTx, batchID)
 	delete(b.lockRemaining, tx)
@@ -749,6 +798,9 @@ func (b *stagedRPCTraceBridge) OnStaleHead(batchID string) {
 func (b *stagedRPCTraceBridge) OnAbortGitCommitFailure(batchID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.suppressEvents {
+		return
+	}
 	tx := b.txForBatchLocked(batchID)
 	delete(b.batchToTx, batchID)
 	b.ghostConf[tx] = false
@@ -765,6 +817,10 @@ func (b *stagedRPCTraceBridge) OnAbortGitCommitFailure(batchID string) {
 
 func (b *stagedRPCTraceBridge) OnCommitBatchUnderLease(batchID, commitRevID string, ops []*arkv1.TransactionOperation) {
 	b.mu.Lock()
+	if b.suppressEvents {
+		b.mu.Unlock()
+		return
+	}
 	tx := b.txForBatchLocked(batchID)
 	b.lastBatchID = batchID
 	b.lastRevID = commitRevID
@@ -834,6 +890,9 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 		OnRegister: func(rec watchdog.PendingBatchRecord) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if b.suppressEvents {
+				return
+			}
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.lastBatchID = rec.BatchID
 			b.txPhase[tx] = "Monitoring"
@@ -916,7 +975,7 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 				b.txTenant[tx] = "None"
 				b.txReqSpec[tx] = map[string]int{"r1": 0, "r2": 0}
 			}
-			b.record("BatchReconcileSucceeds", []any{tx}, map[string]any{
+			settleState := map[string]any{
 				"txPhase":       cloneStrMap(b.txPhase),
 				"txEdited":      cloneBoolMap(b.txEdited),
 				"txOrigin":      cloneStrMap(b.txOrigin),
@@ -926,7 +985,14 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 				"txReqSpec":     b.txReqSpecSnapshot(),
 				"ipLock":        b.liveIPLocks(),
 				"committedSpec": cloneIntMap(b.commSpec),
-			})
+			}
+			if b.overlapHoldIP != "None" {
+				b.deferredRelease = []string{b.overlapHoldIP}
+				settleState["overlapHoldRes"] = b.overlapHoldRes
+				settleState["overlapHoldIP"] = b.overlapHoldIP
+				settleState["deferredReleaseIP"] = append([]string(nil), b.deferredRelease...)
+			}
+			b.record("BatchReconcileSucceeds", []any{tx}, settleState)
 		},
 		OnFatalTrigger: func(rec watchdog.PendingBatchRecord) {
 			b.mu.Lock()
@@ -2480,4 +2546,183 @@ func TestRealRPCStagedConformPriorPodDeleteDuringHandoff(t *testing.T) {
 		"../../../ark-planning/specs/tla/StagedTransaction.tla",
 		tracePath,
 	)
+}
+
+func TestRealRPCStagedConformPriorSettleWhileOverlappingRequestAborts(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_staged_deferred_release.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	lease := newBlockingRollbackLease()
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), lease)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+	bridge := newStagedRPCTraceBridge(t, rec, store, seedHead)
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	bw.SetRuntimeHooks(bridge.watchdogHooks())
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:  bw,
+		StagedObserver: bridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.71",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-sc-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	})
+	c1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	c1Resp, err := txClient.CommitTransaction(ctx, c1Req)
+	if err != nil {
+		t.Fatalf("c1 CommitTransaction: %v", err)
+	}
+	rev1 := c1Resp.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-sc-1", "Running", []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+
+	swapReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Update vm-r1 to 10.20.1.72",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-sc-swap",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	})
+	swapReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	swapResp, err := txClient.CommitTransaction(ctx, swapReq)
+	if err != nil {
+		t.Fatalf("swap CommitTransaction: %v", err)
+	}
+	rev2 := swapResp.Msg.Receipt.Revision.Id
+
+	bridge.mu.Lock()
+	swapBatchID := bridge.lastBatchID
+	bridge.mu.Unlock()
+
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-sc-2", "Running", []string{"10.20.1.72"}))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-sc-1", "Succeeded", nil))
+
+	bridge.setSuppressEvents(true)
+	lease.ArmBlockAndFailNext(errors.New("simulated git lease outage"))
+	req2ErrCh := make(chan error, 1)
+	go func() {
+		ovlReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Overlapping update back to 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-sc-ovl",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		})
+		ovlReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		_, rErr := txClient.CommitTransaction(ctx, ovlReq)
+		req2ErrCh <- rErr
+	}()
+
+	<-lease.acquireCalled
+	bridge.setSuppressEvents(false)
+	bridge.recordAcquireOverlappingPriorIPHold(swapBatchID, "vm-r1", "10.20.1.71")
+
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev2, "", true, false, "ReconciliationSucceeded"))
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected retired IP 10.20.1.71 still protected while overlap holds, got (%q, %v)", owner, taken)
+	}
+
+	bridge.setSuppressEvents(true)
+	close(lease.unblockCh)
+	if rErr := <-req2ErrCh; rErr == nil || connect.CodeOf(rErr) != connect.CodeInternal {
+		t.Fatalf("expected overlapping lease abort CodeInternal, got %v", rErr)
+	}
+	bridge.setSuppressEvents(false)
+
+	if owner, taken := store.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected deferred retired IP 10.20.1.71 released after overlap abort, held by %q", owner)
+	}
+	if owner, taken := store.HasIP("10.20.1.72"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected active IP 10.20.1.72 preserved for vm-r1, got (%q, %v)", owner, taken)
+	}
+	bridge.recordAbortOverlappingPriorIPHold()
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/StagedTransaction.cfg",
+		"../../../ark-planning/specs/tla/StagedTransaction.tla",
+		tracePath,
+	)
+
+	bridge.setSuppressEvents(true)
+	reuseReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Reuse freed 10.20.1.71 for vm-r2",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-sc-reuse",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r2",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	})
+	reuseReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+	if _, err := txClient.CommitTransaction(ctx, reuseReq); err != nil {
+		t.Fatalf("expected reuse of freed IP 10.20.1.71 after conform, got %v", err)
+	}
 }
