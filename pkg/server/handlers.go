@@ -1084,6 +1084,65 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 }
 
 var ErrWatchdogRequired = errors.New("WATCHDOG_REQUIRED: staged, ghost, partial-NIC, and multi-op mutating commits require BatchWatchdog runtime IP retention")
+var ErrUnsettledDeletePending = errors.New("RESOURCE_UNSETTLED_DELETE: target resource has an unsettled delete transaction")
+var ErrUnsettledTransactionPending = errors.New("RESOURCE_UNSETTLED_TX: target resource has an unsettled transaction")
+
+func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation) (string, error) {
+	if s.batchWatchdog == nil || s.engine == nil {
+		return "", nil
+	}
+	unsettled, err := s.engine.ListUnsettledPendingBatches()
+	if err != nil {
+		return "", err
+	}
+	if len(unsettled) == 0 {
+		return "", nil
+	}
+	for _, entry := range unsettled {
+		_, phase, active := s.batchWatchdog.ActiveBatch(entry.BatchID)
+		if active && (phase == "Done" || phase == "Reverted") {
+			continue
+		}
+		inRollback := active && (phase == "Restoring" || phase == "RollingBackRuntime" || phase == "RollbackConflict")
+		var rec watchdog.PendingBatchRecord
+		if len(entry.Payload) == 0 || json.Unmarshal(entry.Payload, &rec) != nil {
+			continue
+		}
+		for _, m := range rec.Members {
+			mTenant := adapters.NormalizeTenant(m.TenantID)
+			for _, op := range ops {
+				if op == nil {
+					continue
+				}
+				if adapters.NormalizeTenant(op.TenantId) != mTenant || m.Kind != op.Kind || !strings.EqualFold(m.Name, op.TargetName) {
+					continue
+				}
+				switch op.Action {
+				case arkv1.OperationAction_OPERATION_ACTION_CREATE:
+					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
+					}
+					return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+				case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
+					if inRollback {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+					}
+					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
+					}
+				case arkv1.OperationAction_OPERATION_ACTION_DELETE:
+					if inRollback {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+					}
+					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
+					}
+				}
+			}
+		}
+	}
+	return "", nil
+}
 
 func requiresBatchWatchdog(mode arkv1.TransactionMode, draftID string, ops []*arkv1.TransactionOperation) bool {
 	if mode == arkv1.TransactionMode_TRANSACTION_MODE_STAGED || strings.TrimSpace(draftID) != "" || len(ops) > 1 {
@@ -1283,6 +1342,13 @@ func (s *services) applyTransactionCore(
 		}
 	}
 
+	if conflictTarget, uErr := s.findUnsettledTargetConflict(orderedOps); uErr != nil {
+		if s.stagedObserver != nil && conflictTarget != "" {
+			s.stagedObserver.OnAbortLockConflict(batchID, conflictTarget)
+		}
+		return nil, false, connect.NewError(connect.CodeFailedPrecondition, uErr)
+	}
+
 	newClaims, oldRetained := s.collectBatchIPClaims(orderedOps)
 	batchRes, err := s.store.ReserveBatchIPs(newClaims, oldRetained)
 	if err != nil {
@@ -1352,10 +1418,12 @@ func (s *services) applyTransactionCore(
 	var committedPaths []string
 	reconcileStart := time.Now()
 
+	var leaseUnsettledErr error
 	onLeaseAcquired := func() {
 		if s.stagedObserver != nil {
 			s.stagedObserver.OnAcquireGitLease(batchID)
 		}
+		_, leaseUnsettledErr = s.findUnsettledTargetConflict(orderedOps)
 	}
 
 	ev, rev, preHead, err := s.engine.CommitWithLeaseCheck(
@@ -1370,6 +1438,9 @@ func (s *services) applyTransactionCore(
 		timing,
 		onLeaseAcquired,
 		func(curHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if leaseUnsettledErr != nil {
+				return nil, leaseUnsettledErr
+			}
 			var bundleOps []gitengine.BundleOp
 			var actions []*arkv1.ActionItem
 			var members []watchdog.BatchMember
@@ -1546,7 +1617,7 @@ func (s *services) applyTransactionCore(
 	)
 	if err != nil {
 		s.store.AbortBatchReservation(batchRes)
-		if errors.Is(err, ErrWatchdogRequired) {
+		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) || errors.Is(err, gitengine.ErrResourceRevisionConflict) {
@@ -1720,6 +1791,20 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 				s.store.DeleteWorkload(existing.Id)
 			}
 			return
+		}
+		if s.engine != nil && rev != nil && strings.TrimSpace(rev.Id) != "" {
+			targetRev := strings.TrimSpace(rev.Id)
+			if curHead, hErr := s.engine.HeadRevision(); hErr == nil && curHead != "" && curHead != targetRev {
+				if newer, cErr := s.engine.RevisionContainsCommit(curHead, targetRev, nil); cErr == nil && newer {
+					if manifestPath, pErr := adapters.ManifestPath(tenant, op.Kind, op.TargetName); pErr == nil {
+						if files, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
+							if _, exists := files[manifestPath]; !exists {
+								return
+							}
+						}
+					}
+				}
+			}
 		}
 		kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
 		if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
