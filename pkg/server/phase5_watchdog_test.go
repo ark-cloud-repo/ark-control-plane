@@ -988,3 +988,266 @@ func TestPriorSettleWhileOverlappingRequestAbortsReleasesRetiredIP(t *testing.T)
 		t.Fatal("expected revision receipt for vm-r2 reuse")
 	}
 }
+
+func TestRealRPCOverlappingUpdatesOutOfOrderSettleReleasesInitialIP(t *testing.T) {
+	runCase := func(t *testing.T, iter int) {
+		t.Helper()
+		ctx := context.Background()
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+
+		newHarness := func(tag string) (*gitengine.Engine, *cache.Store, *watchdog.BatchWatchdog, *k8s.ClusterSyncer, arkv1connect.TransactionServiceClient, func() string) {
+			eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), tag+".git"), gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("OpenBare %s: %v", tag, err)
+			}
+			store := cache.NewStore(true)
+			if err := store.Seed(ctx, eng); err != nil {
+				t.Fatalf("Seed %s: %v", tag, err)
+			}
+			val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+			bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+			var mu sync.Mutex
+			var lastID string
+			bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+				OnRegister: func(rec watchdog.PendingBatchRecord) {
+					mu.Lock()
+					lastID = rec.BatchID
+					mu.Unlock()
+				},
+			})
+			syncer := k8s.NewClusterSyncer(nil, store, "")
+			syncer.SetBatchObserver(bw)
+			srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+				BatchWatchdog: bw,
+			})
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+			return eng, store, bw, syncer, arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL), func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return lastID
+			}
+		}
+
+		{
+			_, store, bw, syncer, txClient, getLastBatch := newHarness("3ip")
+			c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Create vm-r1 at A",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-c1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d create: %v", iter, err)
+			}
+			syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-1", "Running", []string{ipA}))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Resp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+			u1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update vm-r1 A->B",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-u1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipB}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d u1: %v", iter, err)
+			}
+			_ = u1Resp
+			b1ID := getLastBatch()
+			if _, phase, ok := bw.ActiveBatch(b1ID); !ok || phase != "Monitoring" {
+				t.Fatalf("iter %d expected b1 Monitoring, got (%q, %v)", iter, phase, ok)
+			}
+
+			u2Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update vm-r1 B->C",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-u2",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipC}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d u2: %v", iter, err)
+			}
+			b2ID := getLastBatch()
+			b2Rev := u2Resp.Msg.Receipt.Revision.Id
+
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-3", "Running", []string{ipC}))
+			syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-1", "Succeeded", nil))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+b2Rev, "", true, false, "ReconciliationSucceeded"))
+
+			if _, phase, ok := bw.ActiveBatch(b2ID); !ok || phase != "Done" {
+				t.Fatalf("iter %d expected b2 Done first, got (%q, %v)", iter, phase, ok)
+			}
+			if owner, taken := store.HasIP(ipA); taken {
+				t.Fatalf("iter %d: expected %s freed immediately after b2 settled, held by %q", iter, ipA, owner)
+			}
+			if owner, taken := store.HasIP(ipB); taken {
+				t.Fatalf("iter %d: expected %s freed immediately after b2 settled, held by %q", iter, ipB, owner)
+			}
+			if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+				t.Fatalf("iter %d: expected %s held for vm-r1, got (%q, %v)", iter, ipC, owner, taken)
+			}
+
+			if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
+				t.Fatalf("iter %d settle b1: %v", iter, err)
+			}
+			if owner, taken := store.HasIP(ipA); taken {
+				t.Fatalf("iter %d: expected %s free after b1 settled, held by %q", iter, ipA, owner)
+			}
+			if owner, taken := store.HasIP(ipB); taken {
+				t.Fatalf("iter %d: expected %s free after b1 settled, held by %q", iter, ipB, owner)
+			}
+			if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+				t.Fatalf("iter %d: expected %s retained after b1 settled, got (%q, %v)", iter, ipC, owner, taken)
+			}
+
+			reuseResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Reuse freed A for vm-r2",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-reuse",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r2",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d reuse %s via RPC failed: %v", iter, ipA, err)
+			}
+			if reuseResp.Msg.GetReceipt().GetRevision().GetId() == "" {
+				t.Fatalf("iter %d expected revision receipt for reuse", iter)
+			}
+		}
+
+		{
+			_, store, bw, syncer, txClient, getLastBatch := newHarness("2ip-bounce")
+			c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Create vm-r1 at A",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-2c1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d bounce create: %v", iter, err)
+			}
+			syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-b1", "Running", []string{ipA}))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+c1Resp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+			if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update vm-r1 A->B",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-2u1",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipB}},
+						}),
+					},
+				},
+			})); err != nil {
+				t.Fatalf("iter %d bounce u1: %v", iter, err)
+			}
+			b1ID := getLastBatch()
+
+			u2Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update vm-r1 B->A",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-oo-2u2",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+						}),
+					},
+				},
+			}))
+			if err != nil {
+				t.Fatalf("iter %d bounce u2: %v", iter, err)
+			}
+			b2ID := getLastBatch()
+			b2Rev := u2Resp.Msg.Receipt.Revision.Id
+
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-b1-recheck", "Running", []string{ipA}))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+b2Rev, "", true, false, "ReconciliationSucceeded"))
+
+			if _, phase, ok := bw.ActiveBatch(b2ID); !ok || phase != "Done" {
+				t.Fatalf("iter %d bounce expected b2 Done first, got (%q, %v)", iter, phase, ok)
+			}
+			if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
+				t.Fatalf("iter %d bounce settle b1: %v", iter, err)
+			}
+			if owner, taken := store.HasIP(ipB); taken {
+				t.Fatalf("iter %d bounce expected retired %s freed, held by %q", iter, ipB, owner)
+			}
+			if owner, taken := store.HasIP(ipA); !taken || owner != "vm-r1" {
+				t.Fatalf("iter %d bounce expected restored %s retained for vm-r1, got (%q, %v)", iter, ipA, owner, taken)
+			}
+		}
+	}
+
+	for iter := 0; iter < 3; iter++ {
+		runCase(t, iter)
+	}
+}
