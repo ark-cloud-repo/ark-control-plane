@@ -1705,8 +1705,18 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 
 	switch op.Kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+		existing, ok := s.store.GetWorkload(tenant, op.TargetName)
+		if ok && existing != nil && s.engine != nil && rev != nil && strings.TrimSpace(rev.Id) != "" {
+			existingRev := strings.TrimSpace(existing.GetRevision().GetId())
+			targetRev := strings.TrimSpace(rev.Id)
+			if existingRev != "" && existingRev != targetRev {
+				if newer, err := s.engine.RevisionContainsCommit(existingRev, targetRev, nil); err == nil && newer {
+					return
+				}
+			}
+		}
 		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
-			if existing, ok := s.store.GetWorkload(tenant, op.TargetName); ok {
+			if ok {
 				s.store.DeleteWorkload(existing.Id)
 			}
 			return
