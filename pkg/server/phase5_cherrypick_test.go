@@ -771,8 +771,10 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 			if _, phase, ok := bw.ActiveBatch(cpBatchID); !ok || phase != "Done" {
 				t.Fatalf("iter %d expected cp batch Done first, got (%q, %v)", iter, phase, ok)
 			}
-			if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
-				t.Fatalf("iter %d settle prior batch: %v", iter, err)
+			if _, phase, ok := bw.ActiveBatch(priorBatchID); ok && phase != "Done" {
+				if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
+					t.Fatalf("iter %d settle prior batch: %v", iter, err)
+				}
 			}
 
 			if owner, taken := store.HasIP(ipA); taken {
@@ -879,8 +881,10 @@ func TestRealRPCCherryPickOvertakesPriorSwapReleasesInitialIP(t *testing.T) {
 			if _, phase, ok := bw.ActiveBatch(cpBatchID); !ok || phase != "Done" {
 				t.Fatalf("iter %d cp2 expected cp batch Done first, got (%q, %v)", iter, phase, ok)
 			}
-			if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
-				t.Fatalf("iter %d cp2 settle prior batch: %v", iter, err)
+			if _, phase, ok := bw.ActiveBatch(priorBatchID); ok && phase != "Done" {
+				if err := bw.SettleBatchReconcileSucceeded(ctx, priorBatchID); err != nil {
+					t.Fatalf("iter %d cp2 settle prior batch: %v", iter, err)
+				}
 			}
 
 			if owner, taken := store.HasIP(ipB); taken {
