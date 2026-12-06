@@ -35,6 +35,7 @@ type services struct {
 	arkv1connect.UnimplementedNetworkDiagnosticsServiceHandler
 	arkv1connect.UnimplementedPatchBayServiceHandler
 	arkv1connect.UnimplementedActivityServiceHandler
+	arkv1connect.UnimplementedTimeMachineServiceHandler
 	arkv1connect.UnimplementedTransactionServiceHandler
 	arkv1connect.UnimplementedIntentServiceHandler
 	store                       *cache.Store
@@ -49,6 +50,7 @@ type services struct {
 	ghostDrafts                 *GhostDraftStore
 	batchWatchdog               *watchdog.BatchWatchdog
 	stagedObserver              StagedTraceObserver
+	cpObserver                  CherryPickTraceObserver
 	simulateCrashBeforeWatchdog *atomic.Bool
 }
 
@@ -871,16 +873,23 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 }
 
 func (s *services) GetRevisionSnapshot(_ context.Context, req *connect.Request[arkv1.GetRevisionSnapshotRequest]) (*connect.Response[arkv1.GetRevisionSnapshotResponse], error) {
-	revID, entries, err := s.engine.GetRevisionSnapshot(req.Msg.TenantId, req.Msg.RevisionId)
+	meta, err := s.engine.GetRevisionSnapshotDetailed(req.Msg.TenantId, req.Msg.RevisionId)
 	if errors.Is(err, gitengine.ErrRevisionNotFound) {
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	}
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	if s.cpObserver != nil {
+		s.cpObserver.OnScrubRevisionSnapshot(meta.RevisionID, meta.HeadRevisionID)
+	}
 	return connect.NewResponse(&arkv1.GetRevisionSnapshotResponse{
-		RevisionId: revID,
-		Resources:  entries,
+		RevisionId:     meta.RevisionID,
+		Resources:      meta.Resources,
+		CommittedAt:    meta.CommittedAt,
+		Title:          meta.Title,
+		Actor:          meta.Actor,
+		HeadRevisionId: meta.HeadRevisionID,
 	}), nil
 }
 
