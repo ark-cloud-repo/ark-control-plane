@@ -778,3 +778,173 @@ func TestInformerStillEmitsDegradedOnCurrentAndCandidateVMIFailure(t *testing.T)
 		}
 	}
 }
+
+func TestInformerSameSecondReverseOrderSuppressesOldVMIFailure(t *testing.T) {
+	ctx := context.Background()
+	sameTime := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+
+	t.Run("reverse_initial_list_desired_ip_direct_observer", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-same-sec", "10.20.9.20"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-same-sec", "Running", "10.20.9.20", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+
+		got := obs.snapshot()
+		for i, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for same-second superseded old VMI in reverse order: %+v", i, o)
+			}
+		}
+		last := got[len(got)-1]
+		if last.Status != arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING || last.StatusDetail != "Healthy" {
+			t.Fatalf("last obs = (%v, %q), want RUNNING/Healthy", last.Status, last.StatusDetail)
+		}
+		if len(last.LiveIPs) != 1 || last.LiveIPs[0] != "10.20.9.20" {
+			t.Fatalf("last LiveIPs = %v, want [10.20.9.20]", last.LiveIPs)
+		}
+	})
+
+	t.Run("reverse_initial_list_end_to_end_watchdog_settles_without_rollback", func(t *testing.T) {
+		store := cache.NewStore(true)
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		if err := store.ReserveIP("10.20.9.10", "vm-vm-same-sec"); err != nil {
+			t.Fatalf("ReserveIP old: %v", err)
+		}
+		res, err := store.ReserveBatchIPs(
+			[]cache.IPClaim{{IP: "10.20.9.20", OwnerID: "vm-vm-same-sec"}},
+			[]cache.IPClaim{{IP: "10.20.9.10", OwnerID: "vm-vm-same-sec"}},
+		)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs: %v", err)
+		}
+		store.MarkBatchReservationCommitted(res)
+		manifestPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-same-sec")
+		if err != nil {
+			t.Fatalf("ManifestPath: %v", err)
+		}
+		priorY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-same-sec", map[string]any{
+			"id": "vm-vm-same-sec", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.10"}},
+		})
+		newY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-same-sec", map[string]any{
+			"id": "vm-vm-same-sec", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.9.20"}},
+		})
+		_, rev, _, err := eng.CommitWithLeaseCheck(ctx, "admin@ark", "127.0.0.1", "prod-core", "", "swap same-sec",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1}, nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: manifestPath, Content: newY}}}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("CommitWithLeaseCheck: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		syncer.SetBatchObserver(bw)
+		if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+			BatchID: "b-same-sec", TenantID: "prod-core", CommitRevID: rev.Id,
+			Members: []watchdog.BatchMember{{
+				OperationID: "op-same-sec", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-same-sec", OwnerID: "vm-vm-same-sec", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: "10.20.9.20", PriorIP: "10.20.9.10", PriorYAML: priorY,
+			}},
+		}, res); err != nil {
+			t.Fatalf("RegisterCommittedBatch: %v", err)
+		}
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-same-sec", "10.20.9.20"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-same-sec", "Running", "10.20.9.20", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-same-sec", "Failed", "10.20.9.10", &sameTime))
+		syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+rev.Id, "", true, false, "ReconciliationSucceeded"))
+
+		_, ph, exists := bw.ActiveBatch("b-same-sec")
+		if !exists || ph != "Done" {
+			t.Fatalf("expected batch b-same-sec settled Done without rollback, got (%q, %v)", ph, exists)
+		}
+		if _, heldOld := store.HasIP("10.20.9.10"); heldOld {
+			t.Fatal("expected old IP 10.20.9.10 freed")
+		}
+		if owner, heldNew := store.HasIP("10.20.9.20"); !heldNew || owner != "vm-vm-same-sec" {
+			t.Fatalf("expected new IP 10.20.9.20 held by vm-vm-same-sec, got (%q, %v)", owner, heldNew)
+		}
+	})
+
+	t.Run("reverse_same_second_generation_label_and_active_uid", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vm := makeGenerationTestVMManifest("vm-gen-lbl", "10.20.9.20")
+		_ = unstructured.SetNestedField(vm.Object, "uid-vmi-new", "status", "vmiUID")
+		syncer.HandleVMUpsert(vm)
+
+		vmiNew := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-gen-lbl", "Running", "10.20.9.10", &sameTime)
+		_ = unstructured.SetNestedField(vmiNew.Object, map[string]any{"vm.kubevirt.io/name": "vm-gen-lbl", "kubevirt.io/vm-generation": "2"}, "metadata", "labels")
+		vmiOld := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-gen-lbl", "Failed", "10.20.9.10", &sameTime)
+		_ = unstructured.SetNestedField(vmiOld.Object, map[string]any{"vm.kubevirt.io/name": "vm-gen-lbl", "kubevirt.io/vm-generation": "1"}, "metadata", "labels")
+
+		syncer.HandleVMIUpsert(vmiNew)
+		syncer.HandleVMIUpsert(vmiOld)
+
+		for i, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for lower generation VMI: %+v", i, o)
+			}
+		}
+	})
+
+	t.Run("reverse_same_second_launcher_pod_failure", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-pod-same", "10.20.9.40"))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-pod-same", "Running", "10.20.9.40", &sameTime))
+		syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-pod-same", "Running", "10.20.9.40", &sameTime))
+		syncer.HandlePodUpsert(makeGenerationTestLauncherPod("virt-launcher-vmi-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-pod-same", "Failed", "10.20.9.30", &sameTime))
+
+		got := obs.snapshot()
+		for i, o := range got {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED/Failed for same-second superseded old launcher pod: %+v", i, o)
+			}
+		}
+	})
+
+	t.Run("same_second_candidate_vmi_failure_still_emits_degraded", func(t *testing.T) {
+		for _, failIP := range []string{"10.20.9.61", ""} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			syncer.HandleVMUpsert(makeGenerationTestVMManifest("vm-cand-same", "10.20.9.61"))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-cand-old", "vm-cand-same", "Running", "10.20.9.60", &sameTime))
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-cand", "uid-cand-new", "vm-cand-same", "Failed", failIP, &sameTime))
+
+			foundDegraded := false
+			for _, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundDegraded = true
+					break
+				}
+			}
+			if !foundDegraded {
+				t.Fatalf("failIP=%q: expected DEGRADED/Failed when same-second candidate VMI fails while old VMI runs", failIP)
+			}
+		}
+	})
+}

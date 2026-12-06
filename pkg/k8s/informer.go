@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,9 +38,22 @@ var (
 type vmiLiveEntry struct {
 	uid          string
 	name         string
+	ownerVMUID   string
+	vmGen        int64
+	vcpu         uint32
 	creationTime time.Time
 	seq          uint64
 	phase        string
+	liveIPs      []string
+}
+
+type vmiRuntimeMeta struct {
+	uid          string
+	name         string
+	ownerVMUID   string
+	vmGen        int64
+	vcpu         uint32
+	creationTime time.Time
 	liveIPs      []string
 }
 
@@ -48,6 +62,8 @@ type launcherPodEntry struct {
 	name         string
 	vmiUID       string
 	vmiName      string
+	ownerVMUID   string
+	vmGen        int64
 	creationTime time.Time
 	seq          uint64
 	phase        string
@@ -55,15 +71,25 @@ type launcherPodEntry struct {
 }
 
 type vmRuntimeState struct {
-	ownerID        string
-	vmPresent      bool
-	vmDeleted      bool
-	everHadRuntime bool
-	nextRuntimeSeq uint64
-	vmiSeqByKey    map[string]uint64
-	podSeqByKey    map[string]uint64
-	vmis           map[string]vmiLiveEntry
-	launcherPods   map[string]launcherPodEntry
+	ownerID              string
+	vmUID                string
+	vmGeneration         int64
+	activeVMIUID         string
+	activeVMIName        string
+	desiredIPs           []string
+	desiredVCPU          uint32
+	synthesizedStoreNICs bool
+	vmPresent            bool
+	vmDeleted            bool
+	everHadRuntime       bool
+	nextRuntimeSeq       uint64
+	vmiSeqByKey          map[string]uint64
+	podSeqByKey          map[string]uint64
+	everActiveVMI        map[string]bool
+	everActivePod        map[string]bool
+	vmiMetaByKey         map[string]vmiRuntimeMeta
+	vmis                 map[string]vmiLiveEntry
+	launcherPods         map[string]launcherPodEntry
 }
 
 type ClusterSyncer struct {
@@ -483,13 +509,25 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	rt := s.vmRuntime[key]
 	if rt == nil {
 		rt = &vmRuntimeState{
-			ownerID:      vmName,
-			vmiSeqByKey:  make(map[string]uint64),
-			podSeqByKey:  make(map[string]uint64),
-			vmis:         make(map[string]vmiLiveEntry),
-			launcherPods: make(map[string]launcherPodEntry),
+			ownerID:       vmName,
+			vmiSeqByKey:   make(map[string]uint64),
+			podSeqByKey:   make(map[string]uint64),
+			everActiveVMI: make(map[string]bool),
+			everActivePod: make(map[string]bool),
+			vmiMetaByKey:  make(map[string]vmiRuntimeMeta),
+			vmis:          make(map[string]vmiLiveEntry),
+			launcherPods:  make(map[string]launcherPodEntry),
 		}
 		s.vmRuntime[key] = rt
+	}
+	if rt.everActiveVMI == nil {
+		rt.everActiveVMI = make(map[string]bool)
+	}
+	if rt.everActivePod == nil {
+		rt.everActivePod = make(map[string]bool)
+	}
+	if rt.vmiMetaByKey == nil {
+		rt.vmiMetaByKey = make(map[string]vmiRuntimeMeta)
 	}
 	return rt
 }
@@ -511,6 +549,246 @@ func isNewerRuntimeGeneration(candTime time.Time, candSeq uint64, refTime time.T
 		return candTime.After(refTime)
 	}
 	return candSeq > refSeq
+}
+
+func parsePositiveInt64(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func extractRuntimeGeneration(u *unstructured.Unstructured) int64 {
+	if u == nil {
+		return 0
+	}
+	keys := []string{
+		"kubevirt.io/vm-generation",
+		"vm.kubevirt.io/generation",
+		"ark.cloud/vm-generation",
+		"ark.cloud/generation",
+	}
+	if labels := u.GetLabels(); labels != nil {
+		for _, k := range keys {
+			if v := parsePositiveInt64(labels[k]); v > 0 {
+				return v
+			}
+		}
+	}
+	if anns := u.GetAnnotations(); anns != nil {
+		for _, k := range keys {
+			if v := parsePositiveInt64(anns[k]); v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func extractOwnerUIDByKind(u *unstructured.Unstructured, kind string) string {
+	if u == nil {
+		return ""
+	}
+	for _, ref := range u.GetOwnerReferences() {
+		if ref.Kind == kind && ref.UID != "" {
+			return string(ref.UID)
+		}
+	}
+	return ""
+}
+
+func extractVMIVCPU(u *unstructured.Unstructured) uint32 {
+	if u == nil {
+		return 0
+	}
+	if c := nestedUint32(u.Object, "spec", "domain", "cpu", "cores"); c > 0 {
+		return c
+	}
+	return nestedUint32(u.Object, "spec", "vcpu")
+}
+
+func extractVMActiveVMIIdentity(u *unstructured.Unstructured) (string, string) {
+	if u == nil {
+		return "", ""
+	}
+	uid, _, _ := unstructured.NestedString(u.Object, "status", "vmiUID")
+	if uid == "" {
+		uid, _, _ = unstructured.NestedString(u.Object, "status", "activeVmiUID")
+	}
+	name, _, _ := unstructured.NestedString(u.Object, "status", "vmiName")
+	if name == "" {
+		name, _, _ = unstructured.NestedString(u.Object, "status", "activeVmiName")
+	}
+	if anns := u.GetAnnotations(); anns != nil {
+		if uid == "" {
+			uid = strings.TrimSpace(anns["ark.cloud/active-vmi-uid"])
+		}
+		if name == "" {
+			name = strings.TrimSpace(anns["ark.cloud/active-vmi-name"])
+		}
+	}
+	return strings.TrimSpace(uid), strings.TrimSpace(name)
+}
+
+func appendCleanedIPs(dst []string, seen map[string]bool, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		cleaned := strings.TrimSpace(strings.SplitN(strings.TrimSpace(part), "/", 2)[0])
+		if cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			dst = append(dst, cleaned)
+		}
+	}
+	return dst
+}
+
+func extractVMDesiredIPs(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	var ips []string
+	seen := make(map[string]bool)
+	for _, nic := range extractSpecNicsOnly(u) {
+		if nic.IpAddress != "" {
+			ips = appendCleanedIPs(ips, seen, nic.IpAddress)
+		}
+	}
+	if tmplAnns, ok, _ := unstructured.NestedStringMap(u.Object, "spec", "template", "metadata", "annotations"); ok {
+		if raw := tmplAnns["ovn.kubernetes.io/ip_address"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+		for k, v := range tmplAnns {
+			if strings.HasSuffix(k, ".ovn.kubernetes.io/ip_address") && v != "" {
+				ips = appendCleanedIPs(ips, seen, v)
+			}
+		}
+	}
+	if anns := u.GetAnnotations(); anns != nil {
+		if raw := anns["ovn.kubernetes.io/ip_address"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+		for k, v := range anns {
+			if strings.HasSuffix(k, ".ovn.kubernetes.io/ip_address") && v != "" {
+				ips = appendCleanedIPs(ips, seen, v)
+			}
+		}
+	}
+	return ips
+}
+
+func hasAllIPs(live []string, desired []string) bool {
+	if len(desired) == 0 || len(live) < len(desired) {
+		return false
+	}
+	liveSet := make(map[string]bool, len(live))
+	for _, ip := range live {
+		if ip != "" {
+			liveSet[ip] = true
+		}
+	}
+	for _, want := range desired {
+		if !liveSet[want] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32) {
+	var desiredIPs []string
+	var desiredVCPU uint32
+	if rt != nil {
+		desiredIPs = rt.desiredIPs
+		desiredVCPU = rt.desiredVCPU
+	}
+	if s.store != nil && (len(desiredIPs) == 0 || desiredVCPU == 0) {
+		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
+			if len(desiredIPs) == 0 && (rt == nil || !rt.synthesizedStoreNICs) {
+				seen := make(map[string]bool, len(w.Spec.Nics))
+				for _, nic := range w.Spec.Nics {
+					if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
+						seen[nic.IpAddress] = true
+						desiredIPs = append(desiredIPs, nic.IpAddress)
+					}
+				}
+			}
+			if desiredVCPU == 0 && w.Spec.Vcpu > 0 {
+				desiredVCPU = w.Spec.Vcpu
+			}
+		}
+	}
+	return desiredIPs, desiredVCPU
+}
+
+func isVMIFailureSupersededByEntry(
+	rt *vmRuntimeState,
+	failDeletion bool,
+	failKey string,
+	failName string,
+	failOwnerVMUID string,
+	failTime time.Time,
+	failGen int64,
+	failVCPU uint32,
+	failIPs []string,
+	failSeq uint64,
+	failEverActive bool,
+	desiredIPs []string,
+	desiredVCPU uint32,
+	entry vmiLiveEntry,
+) bool {
+	if failDeletion {
+		return true
+	}
+	if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
+		return entry.creationTime.After(failTime)
+	}
+	if entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
+		return entry.vmGen > failGen
+	}
+	if rt.vmUID != "" && entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID {
+		return entry.ownerVMUID == rt.vmUID
+	}
+	if rt.activeVMIUID != "" {
+		if entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID {
+			return true
+		}
+		if failKey == rt.activeVMIUID && entry.uid != rt.activeVMIUID {
+			return false
+		}
+	} else if rt.activeVMIName != "" {
+		if entry.name == rt.activeVMIName && failName != rt.activeVMIName {
+			return true
+		}
+		if failName == rt.activeVMIName && entry.name != rt.activeVMIName {
+			return false
+		}
+	}
+	if len(desiredIPs) > 0 {
+		entryHealthyDesired := strings.EqualFold(entry.phase, "Running") && hasAllIPs(entry.liveIPs, desiredIPs)
+		failMatchesDesired := len(failIPs) > 0 && hasAllIPs(failIPs, desiredIPs)
+		if entryHealthyDesired && !failMatchesDesired {
+			return true
+		}
+		if failMatchesDesired && !entryHealthyDesired && !failEverActive {
+			return false
+		}
+	}
+	if desiredVCPU > 0 && entry.vcpu > 0 && failVCPU > 0 && entry.vcpu != failVCPU {
+		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU {
+			return true
+		}
+		if failVCPU == desiredVCPU && !failEverActive {
+			return false
+		}
+	}
+	if failEverActive {
+		return entry.seq > failSeq
+	}
+	return false
 }
 
 func summarizeVMRuntimeLocked(rt *vmRuntimeState) (hasActiveVMI bool, aggStatus arkv1.WorkloadStatus, aggDetail string, hasActivePods bool, aggIPs []string) {
@@ -585,6 +863,16 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
 	rt.ownerID = id
+	rt.vmUID = string(u.GetUID())
+	rt.vmGeneration = u.GetGeneration()
+	rt.activeVMIUID, rt.activeVMIName = extractVMActiveVMIIdentity(u)
+	if vcpu > 0 {
+		rt.desiredVCPU = vcpu
+	}
+	if desiredIPs := extractVMDesiredIPs(u); len(desiredIPs) > 0 {
+		rt.desiredIPs = desiredIPs
+		rt.synthesizedStoreNICs = false
+	}
 	rt.vmPresent = true
 	rt.vmDeleted = false
 	s.mu.Unlock()
@@ -607,6 +895,10 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	vmName := vmiOwnerVMName(u)
 	vmiKey := runtimeObjKey(u)
 	vmiTime := u.GetCreationTimestamp().Time
+	failDeletion := u.GetDeletionTimestamp() != nil
+	ownerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
+	vmiGen := extractRuntimeGeneration(u)
+	vmiVCPU := extractVMIVCPU(u)
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	nodeName, _, _ := unstructured.NestedString(u.Object, "status", "nodeName")
 	vmiIPs := extractVMILiveIPs(u)
@@ -622,12 +914,42 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	}
 	ownerID := rt.ownerID
 	vmiSeq := ensureRuntimeSeqLocked(rt, &rt.vmiSeqByKey, vmiKey)
+	prevMeta, hasMeta := rt.vmiMetaByKey[vmiKey]
+	if ownerVMUID == "" && hasMeta {
+		ownerVMUID = prevMeta.ownerVMUID
+	}
+	if vmiGen == 0 && hasMeta {
+		vmiGen = prevMeta.vmGen
+	}
+	if vmiVCPU == 0 && hasMeta {
+		vmiVCPU = prevMeta.vcpu
+	}
+	if len(vmiIPs) == 0 && hasMeta && len(prevMeta.liveIPs) > 0 {
+		vmiIPs = prevMeta.liveIPs
+	}
+	if vmiTime.IsZero() && hasMeta {
+		vmiTime = prevMeta.creationTime
+	}
+	rt.vmiMetaByKey[vmiKey] = vmiRuntimeMeta{
+		uid:          vmiKey,
+		name:         u.GetName(),
+		ownerVMUID:   ownerVMUID,
+		vmGen:        vmiGen,
+		vcpu:         vmiVCPU,
+		creationTime: vmiTime,
+		liveIPs:      vmiIPs,
+	}
+	wasEverActive := rt.everActiveVMI[vmiKey]
 	if isTerminal {
 		delete(rt.vmis, vmiKey)
 	} else {
+		rt.everActiveVMI[vmiKey] = true
 		rt.vmis[vmiKey] = vmiLiveEntry{
 			uid:          vmiKey,
 			name:         u.GetName(),
+			ownerVMUID:   ownerVMUID,
+			vmGen:        vmiGen,
+			vcpu:         vmiVCPU,
 			creationTime: vmiTime,
 			seq:          vmiSeq,
 			phase:        phase,
@@ -635,13 +957,23 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
-	if isFailed && hasActiveVMI {
-		if u.GetDeletionTimestamp() != nil {
+	if isFailed {
+		if failDeletion {
 			supersededFailure = true
+		} else if !hasActiveVMI {
+			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
+				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) ||
+				(rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
+				supersededFailure = true
+			}
 		} else {
 			for _, entry := range rt.vmis {
-				if isNewerRuntimeGeneration(entry.creationTime, entry.seq, vmiTime, vmiSeq) {
+				if isVMIFailureSupersededByEntry(
+					rt, failDeletion, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, vmiSeq, wasEverActive,
+					desiredIPs, desiredVCPU, entry,
+				) {
 					supersededFailure = true
 					break
 				}
@@ -656,7 +988,13 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	s.mu.Unlock()
 
 	if !isTerminal && len(vmiIPs) > 0 {
-		s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs)
+		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs); synthesized {
+			s.mu.Lock()
+			if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {
+				curRT.synthesizedStoreNICs = true
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	obs := s.getBatchObserver()
@@ -742,13 +1080,13 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 	}
 }
 
-func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string) {
+func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string) bool {
 	if s.store == nil {
-		return
+		return false
 	}
 	cur, ok := s.store.GetWorkload(tenant, vmName)
 	if !ok || cur == nil {
-		return
+		return false
 	}
 	if nodeName != "" {
 		cur.NodeName = nodeName
@@ -759,7 +1097,9 @@ func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiI
 	if cur.Spec == nil {
 		cur.Spec = &arkv1.WorkloadSpec{}
 	}
+	synthesized := false
 	if len(cur.Spec.Nics) == 0 {
+		synthesized = true
 		for idx, ip := range vmiIPs {
 			nicName := fmt.Sprintf("eth%d", idx)
 			cur.Spec.Nics = append(cur.Spec.Nics, &arkv1.NetworkAttachment{
@@ -769,6 +1109,7 @@ func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiI
 		}
 	}
 	s.store.UpsertWorkload(cur)
+	return synthesized
 }
 
 func (s *ClusterSyncer) finishVMRuntimeDeletion(tenant, vmName, ownerID string, obs watchdog.RuntimeEventObserver) {
@@ -865,6 +1206,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	}
 	podKey := runtimeObjKey(u)
 	podTime := u.GetCreationTimestamp().Time
+	failDeletion := u.GetDeletionTimestamp() != nil
+	podGen := extractRuntimeGeneration(u)
 	var ownerVMIName string
 	for _, ref := range u.GetOwnerReferences() {
 		if ref.Kind == "VirtualMachineInstance" {
@@ -886,14 +1229,36 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	}
 	ownerID := rt.ownerID
 	podSeq := ensureRuntimeSeqLocked(rt, &rt.podSeqByKey, podKey)
+	wasEverActive := rt.everActivePod[podKey]
+
+	ownerMeta, hasOwnerMeta := rt.vmiMetaByKey[vmiUID]
+	ownerActive, ownsActive := rt.vmis[vmiUID]
+	ownerVMUID := ""
+	ownerVCPU := uint32(0)
+	if ownsActive {
+		ownerVMUID = ownerActive.ownerVMUID
+		ownerVCPU = ownerActive.vcpu
+		if podGen == 0 {
+			podGen = ownerActive.vmGen
+		}
+	} else if hasOwnerMeta {
+		ownerVMUID = ownerMeta.ownerVMUID
+		ownerVCPU = ownerMeta.vcpu
+		if podGen == 0 {
+			podGen = ownerMeta.vmGen
+		}
+	}
 	if isTerminal {
 		delete(rt.launcherPods, podKey)
 	} else {
+		rt.everActivePod[podKey] = true
 		rt.launcherPods[podKey] = launcherPodEntry{
 			uid:          podKey,
 			name:         u.GetName(),
 			vmiUID:       vmiUID,
 			vmiName:      ownerVMIName,
+			ownerVMUID:   ownerVMUID,
+			vmGen:        podGen,
 			creationTime: podTime,
 			seq:          podSeq,
 			phase:        phase,
@@ -901,34 +1266,53 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed && (hasActiveVMI || hasActivePods) {
-		if u.GetDeletionTimestamp() != nil {
+		if failDeletion {
 			supersededFailure = true
 		}
-		if !supersededFailure && vmiUID != "" && hasActiveVMI {
+		if !supersededFailure && hasActiveVMI {
 			ownerSeq := rt.vmiSeqByKey[vmiUID]
-			ownerActive, ownsActive := rt.vmis[vmiUID]
+			refTime := podTime
+			refName := ownerVMIName
+			refIPs := podIPs
+			refEverActive := wasEverActive || rt.everActiveVMI[vmiUID]
+			if ownsActive {
+				if !ownerActive.creationTime.IsZero() {
+					refTime = ownerActive.creationTime
+				}
+				if ownerActive.name != "" {
+					refName = ownerActive.name
+				}
+				if len(refIPs) == 0 {
+					refIPs = ownerActive.liveIPs
+				}
+			} else if hasOwnerMeta {
+				if !ownerMeta.creationTime.IsZero() {
+					refTime = ownerMeta.creationTime
+				}
+				if ownerMeta.name != "" {
+					refName = ownerMeta.name
+				}
+				if len(refIPs) == 0 {
+					refIPs = ownerMeta.liveIPs
+				}
+			}
 			for _, entry := range rt.vmis {
 				if entry.uid == vmiUID {
 					continue
 				}
-				if !ownsActive {
-					if (ownerSeq > 0 && entry.seq > ownerSeq) ||
-						(!entry.creationTime.IsZero() && !podTime.IsZero() && entry.creationTime.After(podTime)) ||
-						(strings.EqualFold(entry.phase, "Running") && (entry.creationTime.IsZero() || podTime.IsZero() || !podTime.After(entry.creationTime))) {
-						supersededFailure = true
-						break
-					}
-				} else if isNewerRuntimeGeneration(entry.creationTime, entry.seq, ownerActive.creationTime, ownerActive.seq) {
+				if isVMIFailureSupersededByEntry(
+					rt, failDeletion, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
+					desiredIPs, desiredVCPU, entry,
+				) {
 					supersededFailure = true
 					break
 				}
-			}
-		}
-		if !supersededFailure {
-			for _, entry := range rt.vmis {
-				if entry.uid != vmiUID && isNewerRuntimeGeneration(entry.creationTime, entry.seq, podTime, podSeq) {
+				if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
+					(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
+					!(entry.vmGen > 0 && podGen > 0 && podGen > entry.vmGen) {
 					supersededFailure = true
 					break
 				}
@@ -936,7 +1320,30 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 		if !supersededFailure {
 			for _, entry := range rt.launcherPods {
-				if isNewerRuntimeGeneration(entry.creationTime, entry.seq, podTime, podSeq) {
+				if entry.vmiUID == vmiUID && vmiUID != "" {
+					continue
+				}
+				if !entry.creationTime.IsZero() && !podTime.IsZero() && !entry.creationTime.Equal(podTime) {
+					if entry.creationTime.After(podTime) {
+						supersededFailure = true
+						break
+					}
+					continue
+				}
+				if entry.vmGen > 0 && podGen > 0 && entry.vmGen != podGen {
+					if entry.vmGen > podGen {
+						supersededFailure = true
+						break
+					}
+					continue
+				}
+				if len(desiredIPs) > 0 && strings.EqualFold(entry.phase, "Running") &&
+					hasAllIPs(entry.liveIPs, desiredIPs) &&
+					!(len(podIPs) > 0 && hasAllIPs(podIPs, desiredIPs)) {
+					supersededFailure = true
+					break
+				}
+				if wasEverActive && entry.seq > podSeq {
 					supersededFailure = true
 					break
 				}
