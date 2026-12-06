@@ -30,10 +30,12 @@ type Store struct {
 	plugins           map[string]*arkv1.PluginManifest
 	activities        []*arkv1.ActivityEvent
 
-	ipMu            sync.Mutex
-	ipLocks         map[string]string
-	ipPendingTokens map[string]uint64
-	nextIPToken     uint64
+	ipMu               sync.Mutex
+	ipLocks            map[string]string
+	ipPendingTokens    map[string]uint64
+	ipHandoffHoldCount map[string]int
+	ipProtectEpoch     uint64
+	nextIPToken        uint64
 
 	broker *Broker
 }
@@ -68,18 +70,19 @@ func newBroker() *Broker {
 
 func NewStore(singleNode bool) *Store {
 	return &Store{
-		singleNodeCluster: singleNode,
-		workloads:         make(map[string]*arkv1.Workload),
-		vpcs:              make(map[string]*arkv1.Vpc),
-		subnets:           make(map[string]*arkv1.Subnet),
-		volumes:           make(map[string]*arkv1.Volume),
-		snapshots:         make(map[string]*arkv1.VolumeSnapshot),
-		pools:             make(map[string]*arkv1.StoragePool),
-		nodes:             make(map[string]*arkv1.Node),
-		plugins:           make(map[string]*arkv1.PluginManifest),
-		ipLocks:           make(map[string]string),
-		ipPendingTokens:   make(map[string]uint64),
-		broker:            newBroker(),
+		singleNodeCluster:  singleNode,
+		workloads:          make(map[string]*arkv1.Workload),
+		vpcs:               make(map[string]*arkv1.Vpc),
+		subnets:            make(map[string]*arkv1.Subnet),
+		volumes:            make(map[string]*arkv1.Volume),
+		snapshots:          make(map[string]*arkv1.VolumeSnapshot),
+		pools:              make(map[string]*arkv1.StoragePool),
+		nodes:              make(map[string]*arkv1.Node),
+		plugins:            make(map[string]*arkv1.PluginManifest),
+		ipLocks:            make(map[string]string),
+		ipPendingTokens:    make(map[string]uint64),
+		ipHandoffHoldCount: make(map[string]int),
+		broker:             newBroker(),
 	}
 }
 
@@ -111,13 +114,17 @@ func (s *Store) ReserveIP(ip, owner string) error {
 	return nil
 }
 
+func (s *Store) isIPProtectedLocked(ip string) bool {
+	return s.ipPendingTokens[ip] != 0 || s.ipHandoffHoldCount[ip] > 0
+}
+
 func (s *Store) ReleaseIP(ip, owner string) {
 	if strings.TrimSpace(ip) == "" {
 		return
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
-	if s.ipPendingTokens[ip] != 0 {
+	if s.isIPProtectedLocked(ip) {
 		return
 	}
 	if owner == "" || s.ipLocks[ip] == owner {
@@ -144,30 +151,62 @@ func (s *Store) ReleaseUnprotectedWorkloadIPs(ownerID, name string, isProtected 
 			candidates = append(candidates, ip)
 		}
 	}
-	s.ipMu.Unlock()
 	if len(candidates) == 0 {
+		s.ipMu.Unlock()
 		return
 	}
-	var toDelete []string
+	epoch := s.ipProtectEpoch
+	var check []string
 	for _, ip := range candidates {
-		if isProtected == nil || !isProtected(ip) {
-			toDelete = append(toDelete, ip)
+		if !s.isIPProtectedLocked(ip) {
+			check = append(check, ip)
 		}
 	}
-	if len(toDelete) == 0 {
+	s.ipMu.Unlock()
+	if len(check) == 0 {
 		return
 	}
-	s.ipMu.Lock()
-	defer s.ipMu.Unlock()
-	for _, ip := range toDelete {
-		if s.ipPendingTokens[ip] != 0 {
-			continue
-		}
-		if lockedOwner, ok := s.ipLocks[ip]; ok {
-			if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
-				delete(s.ipLocks, ip)
+	for {
+		var toDelete []string
+		for _, ip := range check {
+			if isProtected == nil || !isProtected(ip) {
+				toDelete = append(toDelete, ip)
 			}
 		}
+		if len(toDelete) == 0 {
+			return
+		}
+		s.ipMu.Lock()
+		if s.ipProtectEpoch == epoch {
+			for _, ip := range toDelete {
+				if s.isIPProtectedLocked(ip) {
+					continue
+				}
+				if lockedOwner, ok := s.ipLocks[ip]; ok {
+					if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+						delete(s.ipLocks, ip)
+					}
+				}
+			}
+			s.ipMu.Unlock()
+			return
+		}
+		epoch = s.ipProtectEpoch
+		var retry []string
+		for _, ip := range toDelete {
+			if lockedOwner, ok := s.ipLocks[ip]; ok {
+				if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+					if !s.isIPProtectedLocked(ip) {
+						retry = append(retry, ip)
+					}
+				}
+			}
+		}
+		s.ipMu.Unlock()
+		if len(retry) == 0 {
+			return
+		}
+		check = retry
 	}
 }
 
@@ -178,7 +217,7 @@ func (s *Store) ReleaseIPsByOwner(owner string) {
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	for ip, lockedOwner := range s.ipLocks {
-		if s.ipPendingTokens[ip] != 0 {
+		if s.isIPProtectedLocked(ip) {
 			continue
 		}
 		if lockedOwner == owner {

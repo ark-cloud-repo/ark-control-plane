@@ -203,7 +203,11 @@ func (s *services) ExecuteCherryPickRestore(
 
 	pendingRec.PreBatchRevID = preHead
 	pendingRec.CommitRevID = rev.Id
-	s.store.CommitBatchReservation(batchRes)
+	if s.batchWatchdog != nil {
+		s.store.MarkBatchReservationCommitted(batchRes)
+	} else {
+		s.store.CommitBatchReservation(batchRes)
+	}
 	s.applyOpToStore(op, rev)
 	committed = true
 

@@ -19,6 +19,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"net/http/httptest"
 )
 
@@ -537,6 +538,299 @@ func TestConcurrentSameWorkloadSameIPReservationIsolation(t *testing.T) {
 		store.AbortBatchReservation(res)
 		if owner, taken := store.HasIP("10.20.1.189"); !taken || owner != "vm-iso-keep" {
 			t.Fatalf("expected 10.20.1.189 retained after Commit+Abort, got (%q, %v)", owner, taken)
+		}
+	})
+}
+
+type handoffTestStagedObserver struct {
+	mu          sync.Mutex
+	lastBatchID string
+	hookFired   bool
+	onCommit    func(batchID string)
+}
+
+func (o *handoffTestStagedObserver) OnCompileGhostIntent(string, string, string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnValidateGhostBlueprint(string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnRevalidateGhostDraft(string, string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnRejectGhostWithoutID(string, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnConfirmGhostBeginCommit(string) {
+}
+func (o *handoffTestStagedObserver) OnStartImmediateOp(string, []*arkv1.TransactionOperation, string) {
+}
+func (o *handoffTestStagedObserver) OnSubmitStagedCart(string, []*arkv1.TransactionOperation, string) {
+}
+func (o *handoffTestStagedObserver) OnAcquireOpLock(string, string, *cache.BatchReservation, []*arkv1.TransactionOperation) {
+}
+func (o *handoffTestStagedObserver) OnAbortLockConflict(string, string) {
+}
+func (o *handoffTestStagedObserver) OnAcquireGitLease(string) {
+}
+func (o *handoffTestStagedObserver) OnStaleHead(string) {
+}
+func (o *handoffTestStagedObserver) OnAbortGitCommitFailure(string) {
+}
+func (o *handoffTestStagedObserver) OnPostCommitCrashBeforeWatchdog(string) {
+}
+func (o *handoffTestStagedObserver) OnCommitBatchUnderLease(batchID, _ string, _ []*arkv1.TransactionOperation) {
+	o.mu.Lock()
+	o.lastBatchID = batchID
+	fn := o.onCommit
+	if fn != nil {
+		o.hookFired = true
+	}
+	o.mu.Unlock()
+	if fn != nil {
+		fn(batchID)
+	}
+}
+
+func TestPriorPodDeleteDuringCommitToWatchdogHandoffPreservesReplacementIP(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("prior_pod_delete_during_commit_handoff_preserves_new_and_prior_ips", func(t *testing.T) {
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		syncer := k8s.NewClusterSyncer(nil, store, "")
+		syncer.SetBatchObserver(bw)
+		obs := &handoffTestStagedObserver{}
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog:  bw,
+			StagedObserver: obs,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+		c1Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create pod-handoff at 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-handoff-create",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-handoff",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-handoff", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		})
+		c1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, c1Req); err != nil {
+			t.Fatalf("initial CommitTransaction failed: %v", err)
+		}
+
+		obs.mu.Lock()
+		initialBatchID := obs.lastBatchID
+		obs.mu.Unlock()
+		bw.OnWorkloadObserved(ctx, watchdog.WorkloadObservation{
+			TenantID: "prod-core",
+			Name:     "pod-handoff",
+			OwnerID:  "pod-handoff",
+			Kind:     arkv1.ResourceKind_RESOURCE_KIND_POD,
+			Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+			LiveIPs:  []string{"10.20.1.71"},
+		})
+		if err := bw.SettleBatchReconcileSucceeded(ctx, initialBatchID); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded(%s): %v", initialBatchID, err)
+		}
+		owner1, taken := store.HasIP("10.20.1.71")
+		if !taken || owner1 == "" {
+			t.Fatalf("expected 10.20.1.71 locked after initial create, got (%q, %v)", owner1, taken)
+		}
+
+		var handoffErr string
+		obs.mu.Lock()
+		obs.onCommit = func(batchID string) {
+			if _, _, active := bw.ActiveBatch(batchID); active {
+				handoffErr = "expected batch unregistered during OnCommitBatchUnderLease handoff window"
+				return
+			}
+			syncer.HandlePodDelete(&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata": map[string]any{
+					"name":        "pod-handoff",
+					"namespace":   "prod-core",
+					"annotations": map[string]any{"ark.cloud/resource-id": owner1},
+					"labels":      map[string]any{"ark.io/tenant": "prod-core"},
+				},
+			}})
+			store.ReleaseUnprotectedWorkloadIPs(owner1, "pod-handoff", bw.IsIPHeldByActiveBatch)
+			if o, ok := store.HasIP("10.20.1.72"); !ok || o == "" {
+				handoffErr = "replacement IP 10.20.1.72 released during handoff window"
+				return
+			}
+			if o, ok := store.HasIP("10.20.1.71"); !ok || o == "" {
+				handoffErr = "prior IP 10.20.1.71 released during handoff window"
+				return
+			}
+		}
+		obs.mu.Unlock()
+
+		uReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Update pod-handoff IP to 10.20.1.72",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-handoff-update",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-handoff",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-handoff", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+					}),
+				},
+			},
+		})
+		uReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, uReq); err != nil {
+			t.Fatalf("update CommitTransaction failed: %v", err)
+		}
+
+		obs.mu.Lock()
+		fired := obs.hookFired
+		updateBatchID := obs.lastBatchID
+		obs.mu.Unlock()
+		if !fired {
+			t.Fatal("expected OnCommitBatchUnderLease hook to fire")
+		}
+		if handoffErr != "" {
+			t.Fatal(handoffErr)
+		}
+		if _, phase, active := bw.ActiveBatch(updateBatchID); !active || phase == "" {
+			t.Fatalf("expected active watchdog batch %s after CommitTransaction, got (%q, %v)", updateBatchID, phase, active)
+		}
+		if !bw.IsIPHeldByActiveBatch("10.20.1.72") {
+			t.Fatal("expected IsIPHeldByActiveBatch true for 10.20.1.72")
+		}
+		if !bw.IsIPHeldByActiveBatch("10.20.1.71") {
+			t.Fatal("expected IsIPHeldByActiveBatch true for 10.20.1.71")
+		}
+		if _, ok := store.HasIP("10.20.1.72"); !ok {
+			t.Fatal("expected 10.20.1.72 locked after handoff")
+		}
+		if _, ok := store.HasIP("10.20.1.71"); !ok {
+			t.Fatal("expected 10.20.1.71 locked after handoff")
+		}
+
+		rivalNew := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival new IP 10.20.1.72",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-rival-new",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-rival-new",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-rival-new", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+					}),
+				},
+			},
+		})
+		rivalNew.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, rivalNew); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival new IP CodeAlreadyExists, got %v", err)
+		}
+
+		rivalOld := connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Rival old IP 10.20.1.71",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-rival-old",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+					TenantId:    "prod-core",
+					TargetName:  "pod-rival-old",
+					Spec: makeStruct(t, map[string]any{
+						"id": "pod-rival-old", "vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.27",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+					}),
+				},
+			},
+		})
+		rivalOld.Header().Set("Authorization", "Bearer user:alice@ark.io")
+		if _, err := txClient.CommitTransaction(ctx, rivalOld); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("expected rival old IP CodeAlreadyExists, got %v", err)
+		}
+	})
+
+	t.Run("concurrent_epoch_retry_across_register_handoff_preserves_ip", func(t *testing.T) {
+		store := cache.NewStore(true)
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		bw := watchdog.NewBatchWatchdog(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), nil)
+		if err := store.ReserveIP("10.20.1.195", "pod-race"); err != nil {
+			t.Fatalf("ReserveIP: %v", err)
+		}
+
+		calls := 0
+		store.ReleaseUnprotectedWorkloadIPs("pod-race", "pod-race", func(ip string) bool {
+			calls++
+			if calls == 1 {
+				res, rErr := store.ReserveBatchIPs(
+					[]cache.IPClaim{{IP: "10.20.1.196", OwnerID: "pod-race"}},
+					[]cache.IPClaim{{IP: "10.20.1.195", OwnerID: "pod-race"}},
+				)
+				if rErr != nil {
+					t.Fatalf("ReserveBatchIPs: %v", rErr)
+				}
+				rec := watchdog.PendingBatchRecord{
+					BatchID:  "batch-epoch-race",
+					TenantID: "prod-core",
+					Members: []watchdog.BatchMember{
+						{
+							OperationID: "op-epoch-race",
+							TenantID:    "prod-core",
+							Kind:        arkv1.ResourceKind_RESOURCE_KIND_POD,
+							Name:        "pod-race",
+							OwnerID:     "pod-race",
+							Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+							IP:          "10.20.1.196",
+							PriorIP:     "10.20.1.195",
+						},
+					},
+				}
+				if err := bw.RegisterCommittedBatch(rec, res); err != nil {
+					t.Fatalf("RegisterCommittedBatch: %v", err)
+				}
+				return false
+			}
+			return bw.IsIPHeldByActiveBatch(ip)
+		})
+
+		if calls < 2 {
+			t.Fatalf("expected epoch-retry to recheck isProtected at least twice, got %d", calls)
+		}
+		if owner, taken := store.HasIP("10.20.1.195"); !taken || owner != "pod-race" {
+			t.Fatalf("expected prior IP 10.20.1.195 preserved for pod-race, got (%q, %v)", owner, taken)
+		}
+		if owner, taken := store.HasIP("10.20.1.196"); !taken || owner != "pod-race" {
+			t.Fatalf("expected new IP 10.20.1.196 preserved for pod-race, got (%q, %v)", owner, taken)
 		}
 	})
 }

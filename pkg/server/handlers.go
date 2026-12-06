@@ -1569,7 +1569,11 @@ func (s *services) applyTransactionCore(
 	pendingRec.PreBatchRevID = preHead
 	pendingRec.CommitRevID = rev.Id
 
-	s.store.CommitBatchReservation(batchRes)
+	if s.batchWatchdog != nil {
+		s.store.MarkBatchReservationCommitted(batchRes)
+	} else {
+		s.store.CommitBatchReservation(batchRes)
+	}
 	for _, op := range mergedOps {
 		s.applyOpToStore(op, rev)
 	}
