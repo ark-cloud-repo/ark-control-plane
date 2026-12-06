@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,15 @@ type UnsettledPendingBatch struct {
 	CommitRevID   string
 	PreBatchRevID string
 	Payload       json.RawMessage
+}
+
+type PendingBatchHistoryEntry struct {
+	BatchID       string
+	CommitRevID   string
+	PreBatchRevID string
+	Payload       json.RawMessage
+	Settled       bool
+	Reverted      bool
 }
 
 type trailerPayload struct {
@@ -1439,6 +1449,17 @@ func settledRefName(batchID string) plumbing.ReferenceName {
 	return plumbing.ReferenceName("refs/ark/settled/" + safe)
 }
 
+func revertedRefName(batchID string) plumbing.ReferenceName {
+	safe := strings.NewReplacer("/", "-", "..", "-", " ", "-").Replace(strings.TrimSpace(batchID))
+	return plumbing.ReferenceName("refs/ark/settled-reverted/" + safe)
+}
+
+func supersededMemberRefName(batchID, memberKey string) plumbing.ReferenceName {
+	safe := strings.NewReplacer("/", "-", "..", "-", " ", "-").Replace(strings.TrimSpace(batchID))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(memberKey)))
+	return plumbing.ReferenceName("refs/ark/superseded/" + safe + "/" + hex.EncodeToString(sum[:16]))
+}
+
 func (e *Engine) MarkPendingBatchSettled(batchID string) error {
 	if strings.TrimSpace(batchID) == "" {
 		return nil
@@ -1451,6 +1472,95 @@ func (e *Engine) MarkPendingBatchSettled(batchID string) error {
 	}
 	ref := plumbing.NewHashReference(settledRefName(batchID), head.Hash())
 	return e.repo.Storer.SetReference(ref)
+}
+
+func (e *Engine) MarkPendingBatchReverted(batchID string) error {
+	if strings.TrimSpace(batchID) == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	head, err := e.repo.Head()
+	if err != nil {
+		return err
+	}
+	if err := e.repo.Storer.SetReference(plumbing.NewHashReference(settledRefName(batchID), head.Hash())); err != nil {
+		return err
+	}
+	return e.repo.Storer.SetReference(plumbing.NewHashReference(revertedRefName(batchID), head.Hash()))
+}
+
+func (e *Engine) MarkPendingBatchMemberSuperseded(batchID, memberKey string) error {
+	if strings.TrimSpace(batchID) == "" || strings.TrimSpace(memberKey) == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	head, err := e.repo.Head()
+	if err != nil {
+		return err
+	}
+	ref := plumbing.NewHashReference(supersededMemberRefName(batchID, memberKey), head.Hash())
+	return e.repo.Storer.SetReference(ref)
+}
+
+func (e *Engine) IsPendingBatchMemberSuperseded(batchID, memberKey string) bool {
+	if strings.TrimSpace(batchID) == "" || strings.TrimSpace(memberKey) == "" {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	_, err := e.repo.Storer.Reference(supersededMemberRefName(batchID, memberKey))
+	return err == nil
+}
+
+func (e *Engine) ListPendingBatches() ([]PendingBatchHistoryEntry, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var out []PendingBatchHistoryEntry
+	seen := make(map[string]bool)
+	err = iter.ForEach(func(c *object.Commit) error {
+		payload, ok := parseCommitTrailer(c)
+		if !ok || payload.PendingBatchID == "" || len(payload.PendingBatch) == 0 {
+			return nil
+		}
+		if seen[payload.PendingBatchID] {
+			return nil
+		}
+		seen[payload.PendingBatchID] = true
+		_, settledErr := e.repo.Storer.Reference(settledRefName(payload.PendingBatchID))
+		_, revertedErr := e.repo.Storer.Reference(revertedRefName(payload.PendingBatchID))
+		copied := make([]byte, len(payload.PendingBatch))
+		copy(copied, payload.PendingBatch)
+		out = append(out, PendingBatchHistoryEntry{
+			BatchID:       payload.PendingBatchID,
+			CommitRevID:   c.Hash.String(),
+			PreBatchRevID: payload.PreBatchRevisionID,
+			Payload:       copied,
+			Settled:       settledErr == nil,
+			Reverted:      revertedErr == nil,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 func (e *Engine) ListUnsettledPendingBatches() ([]UnsettledPendingBatch, error) {
