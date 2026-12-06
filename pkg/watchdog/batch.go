@@ -565,6 +565,9 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 	snapshot := clonePendingBatchRecord(st.Record)
 	hook := b.hooks.OnObserveCutover
 	b.mu.Unlock()
+	if phase == "Reverted" && b.store != nil {
+		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+	}
 	if phase == "Reverted" && b.engine != nil {
 		_ = b.engine.MarkPendingBatchSettled(batchID)
 	}
@@ -829,6 +832,9 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 	hook := b.hooks.OnRollbackComplete
 	b.mu.Unlock()
 
+	if phase == "Reverted" && b.store != nil {
+		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+	}
 	if phase == "Reverted" && b.engine != nil {
 		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
 			return "", err
@@ -1554,12 +1560,17 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 		_ = b.ObserveMemberCutoverOrStop(ctx, batchID, m.OperationID, m.TenantID, m.Kind, m.Name)
 	}
 	if allObserved {
+		reverted := false
 		b.mu.Lock()
 		st2, ok := b.runtime[batchID]
 		if ok && st2 != nil && st2.Phase == "RollingBackRuntime" {
 			st2.Phase = "Reverted"
+			reverted = true
 		}
 		b.mu.Unlock()
+		if reverted && b.store != nil {
+			b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+		}
 		if b.engine != nil {
 			_ = b.engine.MarkPendingBatchSettled(batchID)
 		}
