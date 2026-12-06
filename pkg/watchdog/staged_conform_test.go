@@ -330,3 +330,223 @@ func TestWatchdogSettleDefersReleaseWhileOverlappingReservationHoldsAndFlushesOn
 		t.Fatalf("expected active batch-swap-4 to retain 10.20.1.72 when batch-swap-3 settles, got (%q, %v)", owner, taken)
 	}
 }
+
+func TestWatchdogOutOfOrderSupersededSettleReleasesRetiredIPs(t *testing.T) {
+	ctx := context.Background()
+
+	newStoreAndWatchdog := func() (*cache.Store, *BatchWatchdog) {
+		store := cache.NewStore(true)
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := NewBatchWatchdog(store, nil, val, nil)
+		return store, bw
+	}
+
+	commitUpdateBatch := func(t *testing.T, store *cache.Store, bw *BatchWatchdog, batchID, revID, name, oldIP, newIP string) {
+		t.Helper()
+		res, err := store.ReserveBatchIPs(
+			[]cache.IPClaim{{IP: newIP, OwnerID: name}},
+			[]cache.IPClaim{{IP: oldIP, OwnerID: name}},
+		)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs %s (%s->%s): %v", batchID, oldIP, newIP, err)
+		}
+		store.MarkBatchReservationCommitted(res)
+		rec := PendingBatchRecord{
+			BatchID:     batchID,
+			TenantID:    "prod-core",
+			CommitRevID: revID,
+			Members: []BatchMember{
+				{
+					OperationID: "op-" + batchID,
+					TenantID:    "prod-core",
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					Name:        name,
+					OwnerID:     name,
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					IP:          newIP,
+					PriorIP:     oldIP,
+					PriorYAML:   []byte("name: " + name + "\n"),
+				},
+			},
+		}
+		if err := bw.RegisterCommittedBatch(rec, res); err != nil {
+			t.Fatalf("RegisterCommittedBatch %s: %v", batchID, err)
+		}
+	}
+
+	{
+		store, bw := newStoreAndWatchdog()
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitUpdateBatch(t, store, bw, "b1", "rev-1", "vm-r1", ipA, ipB)
+		commitUpdateBatch(t, store, bw, "b2", "rev-2", "vm-r1", ipB, ipC)
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+		if owner, taken := store.HasIP(ipA); taken {
+			t.Fatalf("case1: expected %s freed immediately when b2 settles first, held by %q", ipA, owner)
+		}
+		if owner, taken := store.HasIP(ipB); taken {
+			t.Fatalf("case1: expected %s freed immediately when b2 settles first, held by %q", ipB, owner)
+		}
+		if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case1: expected active %s retained, got (%q, %v)", ipC, owner, taken)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b1"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b1: %v", err)
+		}
+		if owner, taken := store.HasIP(ipA); taken {
+			t.Fatalf("case1: expected %s free after b1 settles, held by %q", ipA, owner)
+		}
+		if owner, taken := store.HasIP(ipB); taken {
+			t.Fatalf("case1: expected %s free after b1 settles, held by %q", ipB, owner)
+		}
+		if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case1: expected %s retained after b1 settles, got (%q, %v)", ipC, owner, taken)
+		}
+	}
+
+	{
+		store, bw := newStoreAndWatchdog()
+		ipA, ipB := "10.20.1.71", "10.20.1.72"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitUpdateBatch(t, store, bw, "b1", "rev-1", "vm-r1", ipA, ipB)
+		commitUpdateBatch(t, store, bw, "b2", "rev-2", "vm-r1", ipB, ipA)
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b1"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b1: %v", err)
+		}
+		if owner, taken := store.HasIP(ipB); taken {
+			t.Fatalf("case2: expected retired %s freed, held by %q", ipB, owner)
+		}
+		if owner, taken := store.HasIP(ipA); !taken || owner != "vm-r1" {
+			t.Fatalf("case2: expected restored %s retained for vm-r1, got (%q, %v)", ipA, owner, taken)
+		}
+	}
+
+	{
+		store, bw := newStoreAndWatchdog()
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitUpdateBatch(t, store, bw, "b1", "rev-1", "vm-r1", ipA, ipB)
+		commitUpdateBatch(t, store, bw, "b2", "rev-2", "vm-r1", ipB, ipC)
+		commitUpdateBatch(t, store, bw, "b3", "rev-3", "vm-r1", ipC, ipA)
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+		if owner, taken := store.HasIP(ipB); taken {
+			t.Fatalf("case3: expected retired %s freed when b2 settles, held by %q", ipB, owner)
+		}
+		if owner, taken := store.HasIP(ipA); !taken || owner != "vm-r1" {
+			t.Fatalf("case3: expected %s retained while active b3 targets %s, got (%q, %v)", ipA, ipA, owner, taken)
+		}
+		if err := bw.TriggerBatchFatalRollback("b3"); err != nil {
+			t.Fatalf("TriggerBatchFatalRollback b3: %v", err)
+		}
+		if _, err := bw.CompleteRuntimeBatchRollback(ctx, "b3"); err != nil {
+			t.Fatalf("CompleteRuntimeBatchRollback b3: %v", err)
+		}
+		if err := bw.ObserveMemberCutoverOrStop(ctx, "b3", "op-b3", "prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-r1"); err != nil {
+			t.Fatalf("ObserveMemberCutoverOrStop b3: %v", err)
+		}
+		if owner, taken := store.HasIP(ipA); taken {
+			t.Fatalf("case3: expected %s freed after b3 rolls back to %s, held by %q", ipA, ipC, owner)
+		}
+		if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case3: expected %s retained after b3 rollback, got (%q, %v)", ipC, owner, taken)
+		}
+	}
+
+	{
+		store, bw := newStoreAndWatchdog()
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitUpdateBatch(t, store, bw, "b1", "rev-1", "vm-r1", ipA, ipB)
+		commitUpdateBatch(t, store, bw, "b2", "rev-2", "vm-r1", ipB, ipC)
+		res3, err := store.ReserveBatchIPs(
+			[]cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}},
+			[]cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}},
+		)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs res3: %v", err)
+		}
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+		if owner, taken := store.HasIP(ipA); !taken || owner != "vm-r1" {
+			t.Fatalf("case4: expected %s held while pre-commit res3 is active, got (%q, %v)", ipA, owner, taken)
+		}
+		store.AbortBatchReservation(res3)
+		if owner, taken := store.HasIP(ipA); taken {
+			t.Fatalf("case4: expected deferred %s freed once res3 aborts, held by %q", ipA, owner)
+		}
+		if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case4: expected %s retained, got (%q, %v)", ipC, owner, taken)
+		}
+	}
+
+	{
+		store, bw := newStoreAndWatchdog()
+		ipA, ipB := "10.20.1.71", "10.20.1.72"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitUpdateBatch(t, store, bw, "b1", "rev-1", "vm-r1", ipA, ipB)
+		delRes, err := store.ReserveBatchIPs(nil, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}})
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs delRes: %v", err)
+		}
+		store.MarkBatchReservationCommitted(delRes)
+		delRec := PendingBatchRecord{
+			BatchID:     "b2-del",
+			TenantID:    "prod-core",
+			CommitRevID: "rev-2-del",
+			Members: []BatchMember{
+				{
+					OperationID:     "op-b2-del",
+					TenantID:        "prod-core",
+					Kind:            arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					Name:            "vm-r1",
+					OwnerID:         "vm-r1",
+					Action:          arkv1.OperationAction_OPERATION_ACTION_DELETE,
+					PriorIP:         ipB,
+					ObservedCutover: true,
+				},
+			},
+		}
+		if err := bw.RegisterCommittedBatch(delRec, delRes); err != nil {
+			t.Fatalf("RegisterCommittedBatch delRec: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-del"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2-del: %v", err)
+		}
+		if owner, taken := store.HasIP(ipA); taken {
+			t.Fatalf("case5: expected superseded %s freed on delete settle, held by %q", ipA, owner)
+		}
+		if owner, taken := store.HasIP(ipB); taken {
+			t.Fatalf("case5: expected %s freed on delete settle, held by %q", ipB, owner)
+		}
+	}
+}

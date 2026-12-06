@@ -591,17 +591,33 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 			return fmt.Errorf("member %s has not completed observed runtime cutover or stop", m.Name)
 		}
 	}
-	b.markSupersededPriorMembersLocked(st)
+	superseded := b.markSupersededPriorMembersLocked(st)
 	st.Phase = "Done"
+	settledActiveIPs := make(map[batchTargetKey]map[string]bool)
 	for _, m := range st.Record.Members {
 		if m.Superseded {
 			continue
 		}
+		if m.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			key := makeBatchTargetKey(m.TenantID, m.Kind, m.Name)
+			if settledActiveIPs[key] == nil {
+				settledActiveIPs[key] = make(map[string]bool)
+			}
+			for _, ip := range memberNewIPs(m) {
+				if ip != "" {
+					settledActiveIPs[key][ip] = true
+				}
+			}
+		}
 		b.releaseMemberPriorIPsLocked(m)
 	}
+	b.releaseSupersededPriorMembersLocked(superseded, settledActiveIPs)
 	snapshot := clonePendingBatchRecord(st.Record)
 	hook := b.hooks.OnSettle
 	b.mu.Unlock()
+	if b.store != nil {
+		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+	}
 	if b.engine != nil {
 		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
 			return err
@@ -834,10 +850,25 @@ func (b *BatchWatchdog) ActiveBatch(batchID string) (PendingBatchRecord, string,
 	return clonePendingBatchRecord(st.Record), st.Phase, true
 }
 
-func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) {
-	if settled == nil {
-		return
+type batchTargetKey struct {
+	tenant string
+	kind   arkv1.ResourceKind
+	name   string
+}
+
+func makeBatchTargetKey(tenant string, kind arkv1.ResourceKind, name string) batchTargetKey {
+	return batchTargetKey{
+		tenant: adapters.NormalizeTenant(tenant),
+		kind:   kind,
+		name:   name,
 	}
+}
+
+func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) []BatchMember {
+	if settled == nil {
+		return nil
+	}
+	var superseded []BatchMember
 	for _, other := range b.runtime {
 		if other == nil || other == settled || other.CommitSeq >= settled.CommitSeq {
 			continue
@@ -846,12 +877,60 @@ func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchSt
 			continue
 		}
 		for _, sm := range settled.Record.Members {
+			if sm.Superseded {
+				continue
+			}
 			for j := range other.Record.Members {
 				om := &other.Record.Members[j]
+				if om.Superseded {
+					continue
+				}
 				if om.Kind == sm.Kind && om.Name == sm.Name &&
 					adapters.NormalizeTenant(om.TenantID) == adapters.NormalizeTenant(sm.TenantID) {
 					om.Superseded = true
+					superseded = append(superseded, *om)
 				}
+			}
+		}
+	}
+	return superseded
+}
+
+func (b *BatchWatchdog) releaseSupersededPriorMembersLocked(superseded []BatchMember, settledActiveIPs map[batchTargetKey]map[string]bool) {
+	if b.store == nil || len(superseded) == 0 {
+		return
+	}
+	for _, om := range superseded {
+		owner := om.OwnerID
+		if owner == "" {
+			owner = om.Name
+		}
+		key := makeBatchTargetKey(om.TenantID, om.Kind, om.Name)
+		keep := settledActiveIPs[key]
+		seen := make(map[string]bool)
+		var candidates []string
+		for _, ip := range memberPriorIPs(om) {
+			if ip != "" && !seen[ip] {
+				seen[ip] = true
+				candidates = append(candidates, ip)
+			}
+		}
+		for _, ip := range memberNewIPs(om) {
+			if ip != "" && !seen[ip] {
+				seen[ip] = true
+				candidates = append(candidates, ip)
+			}
+		}
+		for _, ip := range candidates {
+			if keep != nil && keep[ip] {
+				continue
+			}
+			if b.isIPHeldByActiveBatchLocked(ip) {
+				continue
+			}
+			b.store.ReleaseObservedPriorIP(owner, ip)
+			if om.Name != "" && om.Name != owner {
+				b.store.ReleaseObservedPriorIP(om.Name, ip)
 			}
 		}
 	}
