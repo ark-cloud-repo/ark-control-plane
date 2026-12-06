@@ -972,9 +972,35 @@ func (b *stagedRPCTraceBridge) watchdogHooks() watchdog.RuntimeBatchHooks {
 			}
 			tx := b.txForBatchLocked(rec.BatchID)
 			b.lastBatchID = rec.BatchID
+			if rec.Phase == "Done" {
+				b.txPhase[tx] = "Done"
+				b.txEdited[tx] = false
+				b.stagedVal[tx] = false
+				if b.ghostDraft[tx] == "None" {
+					b.txOrigin[tx] = "None"
+					b.txMode[tx] = "NONE"
+					b.txActor[tx] = "None"
+					b.txTenant[tx] = "None"
+					b.txReqSpec[tx] = b.zeroResIntMap()
+				}
+				b.record("RegisterBatchWatchdog", []any{tx}, map[string]any{
+					"txPhase":     cloneStrMap(b.txPhase),
+					"txCommitRev": cloneIntMap(b.txCommitRev),
+					"txEdited":    cloneBoolMap(b.txEdited),
+					"txOrigin":    cloneStrMap(b.txOrigin),
+					"txMode":      cloneStrMap(b.txMode),
+					"txActor":     cloneStrMap(b.txActor),
+					"txTenant":    cloneStrMap(b.txTenant),
+					"txReqSpec":   b.txReqSpecSnapshot(),
+					"ipLock":      b.liveIPLocks(),
+				})
+				return
+			}
 			b.txPhase[tx] = "Monitoring"
 			b.record("RegisterBatchWatchdog", []any{tx}, map[string]any{
-				"txPhase": cloneStrMap(b.txPhase),
+				"txPhase":     cloneStrMap(b.txPhase),
+				"txCommitRev": cloneIntMap(b.txCommitRev),
+				"ipLock":      b.liveIPLocks(),
 			})
 		},
 		OnRecover: func(rec watchdog.PendingBatchRecord) {
@@ -3337,5 +3363,282 @@ func TestRealRPCStagedConformOverlap3IPRollbackThenRestart(t *testing.T) {
 		if _, err := txClient2.CommitTransaction(ctx, reuse); err != nil {
 			t.Fatalf("expected reuse of freed IP %s for %s after conform rollback restart, got %v", ip, name, err)
 		}
+	}
+}
+
+func TestRealRPCStagedConformOverlap3IPRegistrationInversion(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name                string
+		settleBeforeLateReg bool
+	}{
+		{name: "prior_registers_before_tx2_settle", settleBeforeLateReg: false},
+		{name: "prior_registers_after_tx2_settle", settleBeforeLateReg: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tracePath := filepath.Join(tmpDir, "rpc_staged_overlap_3ip_reg_inversion.ndjson")
+			rec, err := trace.NewFileRecorder(tracePath)
+			if err != nil {
+				t.Fatalf("NewFileRecorder: %v", err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			repoDir := filepath.Join(tmpDir, "state.git")
+			eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("OpenBare: %v", err)
+			}
+			store := cache.NewStore(true)
+			if err := store.Seed(ctx, eng); err != nil {
+				t.Fatalf("Seed: %v", err)
+			}
+			seedHead, err := eng.HeadRevision()
+			if err != nil {
+				t.Fatalf("HeadRevision: %v", err)
+			}
+			bridge := newStagedRPCTraceBridge3IP(t, rec, store, seedHead)
+
+			val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+			bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+			bw.SetRuntimeHooks(bridge.watchdogHooks())
+			syncer := k8s.NewClusterSyncer(nil, store, "")
+			syncer.SetBatchObserver(bw)
+			srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+				BatchWatchdog:  bw,
+				StagedObserver: bridge,
+			})
+			ts := httptest.NewServer(srv.Handler())
+			defer ts.Close()
+
+			txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+			bridge.setSuppressEvents(true)
+			seedReq := connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Seed vm-r1 at 10.20.1.71",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-3ip-reginv-seed",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+						}),
+					},
+				},
+			})
+			seedReq.Header().Set("Authorization", "Bearer user:alice@ark.io")
+			seedResp, err := txClient.CommitTransaction(ctx, seedReq)
+			if err != nil {
+				t.Fatalf("seed create vm-r1: %v", err)
+			}
+			rev1 := seedResp.Msg.Receipt.Revision.Id
+			syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-reginv-1", "Running", []string{"10.20.1.71"}))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+			bridge.setSuppressEvents(false)
+			bridge.recordSeedRunningWorkload(rev1, "vm-r1", "10.20.1.71", 1)
+
+			tx1Committed := make(chan struct{})
+			releaseTx1Reg := make(chan struct{})
+			var tx1BatchID string
+			bridge.setOnCommitHandoff(func(batchID string) {
+				bridge.setOnCommitHandoff(nil)
+				tx1BatchID = batchID
+				close(tx1Committed)
+				<-releaseTx1Reg
+			})
+
+			tx1ErrCh := make(chan error, 1)
+			go func() {
+				tx1Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+					Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+					Comment: "Update vm-r1 to 10.20.1.72",
+					Operations: []*arkv1.TransactionOperation{
+						{
+							OperationId: "op-3ip-reginv-tx1",
+							Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+							Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+							TenantId:    "prod-core",
+							TargetName:  "vm-r1",
+							Spec: makeStruct(t, map[string]any{
+								"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+								"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+							}),
+						},
+					},
+				})
+				tx1Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+				_, uErr := txClient.CommitTransaction(ctx, tx1Req)
+				tx1ErrCh <- uErr
+			}()
+			<-tx1Committed
+
+			tx2Req := connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Update vm-r1 to 10.20.1.73",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-3ip-reginv-tx2",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.73"}},
+						}),
+					},
+				},
+			})
+			tx2Req.Header().Set("Authorization", "Bearer user:alice@ark.io")
+			tx2Resp, err := txClient.CommitTransaction(ctx, tx2Req)
+			if err != nil {
+				close(releaseTx1Reg)
+				t.Fatalf("tx2 update vm-r1: %v", err)
+			}
+			rev3 := tx2Resp.Msg.Receipt.Revision.Id
+			bridge.mu.Lock()
+			tx2BatchID := bridge.lastBatchID
+			bridge.mu.Unlock()
+			if tx2BatchID == "" || tx2BatchID == tx1BatchID {
+				close(releaseTx1Reg)
+				t.Fatalf("expected tx2 to register before paused tx1=%q, got tx2=%q", tx1BatchID, tx2BatchID)
+			}
+
+			applyCutover := func() {
+				syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev3, "", true, false, "ReconciliationSucceeded"))
+				syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-reginv-3", "Running", []string{"10.20.1.73"}))
+				syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-reginv-1", "Succeeded", nil))
+			}
+
+			if tc.settleBeforeLateReg {
+				applyCutover()
+				if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Done" {
+					close(releaseTx1Reg)
+					t.Fatalf("expected tx2 Done before late tx1 reg, got (%q, %v)", phase, ok)
+				}
+				close(releaseTx1Reg)
+				if uErr := <-tx1ErrCh; uErr != nil {
+					t.Fatalf("late tx1 resume: %v", uErr)
+				}
+			} else {
+				close(releaseTx1Reg)
+				if uErr := <-tx1ErrCh; uErr != nil {
+					t.Fatalf("late tx1 resume: %v", uErr)
+				}
+				applyCutover()
+			}
+
+			if _, phase, ok := bw.ActiveBatch(tx2BatchID); !ok || phase != "Done" {
+				t.Fatalf("expected tx2 settled Done, got (%q, %v)", phase, ok)
+			}
+			if tc.settleBeforeLateReg {
+				if _, phase, ok := bw.ActiveBatch(tx1BatchID); !ok || phase != "Done" {
+					t.Fatalf("expected late tx1 auto-settled Done, got (%q, %v)", phase, ok)
+				}
+				if unsettledBefore, err := eng.ListUnsettledPendingBatches(); err != nil || len(unsettledBefore) != 0 {
+					t.Fatalf("expected 0 unsettled batches after auto-settled late tx1, got (%+v, %v)", unsettledBefore, err)
+				}
+			} else {
+				if _, phase, ok := bw.ActiveBatch(tx1BatchID); !ok || phase == "Done" {
+					t.Fatalf("expected tx1 still unsettled in Git before restart, got (%q, %v)", phase, ok)
+				}
+				if unsettledBefore, err := eng.ListUnsettledPendingBatches(); err != nil || len(unsettledBefore) != 1 || unsettledBefore[0].BatchID != tx1BatchID {
+					t.Fatalf("expected only %s unsettled before restart, got (%+v, %v)", tx1BatchID, unsettledBefore, err)
+				}
+			}
+			if owner, taken := store.HasIP("10.20.1.71"); taken {
+				t.Fatalf("expected retired IP 10.20.1.71 released, held by %q", owner)
+			}
+			if owner, taken := store.HasIP("10.20.1.72"); taken {
+				t.Fatalf("expected superseded IP 10.20.1.72 released, held by %q", owner)
+			}
+			if owner, taken := store.HasIP("10.20.1.73"); !taken || owner != "vm-r1" {
+				t.Fatalf("expected active IP 10.20.1.73 preserved for vm-r1, got (%q, %v)", owner, taken)
+			}
+
+			eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("OpenBare restart: %v", err)
+			}
+			store2 := cache.NewStore(true)
+			val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+			bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+			recovered, err := bw2.RecoverPendingBatches(ctx)
+			if err != nil || recovered != 0 {
+				t.Fatalf("RecoverPendingBatches restart = (%d, %v), want (0, nil)", recovered, err)
+			}
+			if err := store2.Seed(ctx, eng2); err != nil {
+				t.Fatalf("Seed restart: %v", err)
+			}
+			if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+				store2.SyncFromGitTree(files, nil)
+			}
+			if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+				t.Fatalf("expected 0 unsettled batches after restart recovery, got (%+v, %v)", unsettledAfter, err)
+			}
+			if owner, taken := store2.HasIP("10.20.1.71"); taken {
+				t.Fatalf("expected retired IP 10.20.1.71 still free after restart, held by %q", owner)
+			}
+			if owner, taken := store2.HasIP("10.20.1.72"); taken {
+				t.Fatalf("expected retired IP 10.20.1.72 still free after restart, held by %q", owner)
+			}
+			if owner, taken := store2.HasIP("10.20.1.73"); !taken || owner != "vm-r1" {
+				t.Fatalf("expected active IP 10.20.1.73 retained after restart, got (%q, %v)", owner, taken)
+			}
+			if !tc.settleBeforeLateReg {
+				bridge.recordPostSettleRestartRecover(store2, "tx1", "vm-r1")
+			}
+
+			_ = rec.Close()
+			runServerEverystateConform(
+				t,
+				"../../../ark-planning/specs/tla/StagedTransactionOverlap3IP.cfg",
+				"../../../ark-planning/specs/tla/StagedTransaction.tla",
+				tracePath,
+			)
+
+			srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+				BatchWatchdog: bw2,
+			})
+			ts2 := httptest.NewServer(srv2.Handler())
+			defer ts2.Close()
+			txClient2 := arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
+
+			bridge.setSuppressEvents(true)
+			for i, ip := range []string{"10.20.1.71", "10.20.1.72"} {
+				name := "vm-reginv-reuse-a"
+				if i == 1 {
+					name = "vm-reginv-reuse-b"
+				}
+				reuse := connect.NewRequest(&arkv1.CommitTransactionRequest{
+					Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+					Comment: "Reuse freed " + ip,
+					Operations: []*arkv1.TransactionOperation{
+						{
+							OperationId: "op-3ip-reginv-reuse-" + name,
+							Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+							Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+							TenantId:    "prod-core",
+							TargetName:  name,
+							Spec: makeStruct(t, map[string]any{
+								"id": name, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+								"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ip}},
+							}),
+						},
+					},
+				})
+				reuse.Header().Set("Authorization", "Bearer user:alice@ark.io")
+				if _, err := txClient2.CommitTransaction(ctx, reuse); err != nil {
+					t.Fatalf("expected reuse of freed IP %s for %s after conform restart, got %v", ip, name, err)
+				}
+			}
+		})
 	}
 }
