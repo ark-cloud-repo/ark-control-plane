@@ -309,44 +309,208 @@ func (b *BatchWatchdog) RollbackStatus(batchID string) (attempts int, lastErr st
 	return st.RollbackAttempts, st.LastRollbackErr, true
 }
 
+func batchReferenceRev(rec PendingBatchRecord) string {
+	if rev := strings.TrimSpace(rec.CommitRevID); rev != "" {
+		return rev
+	}
+	return strings.TrimSpace(rec.RollbackRevID)
+}
+
 func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cache.BatchReservation) error {
 	if strings.TrimSpace(rec.BatchID) == "" {
 		return fmt.Errorf("batch_id is required")
 	}
-	b.mu.Lock()
 	storedRec := clonePendingBatchRecord(rec)
 	if strings.TrimSpace(storedRec.Phase) == "" {
 		storedRec.Phase = "Monitoring"
 	}
+
+	engine := b.engine
+	recRev := strings.TrimSpace(storedRec.CommitRevID)
+	supersededOnEngine := make(map[string]bool, len(storedRec.Members))
+	if engine != nil {
+		for _, m := range storedRec.Members {
+			key := memberSupersededKey(m)
+			if engine.IsPendingBatchMemberSuperseded(rec.BatchID, key) {
+				supersededOnEngine[key] = true
+			}
+		}
+	}
+
+	type batchCommitRef struct {
+		batchID   string
+		revID     string
+		preRevID  string
+	}
+	descendantOfRec := make(map[string]bool)
+	for {
+		b.mu.Lock()
+		var missing []batchCommitRef
+		for id, other := range b.runtime {
+			if other == nil || id == rec.BatchID {
+				continue
+			}
+			if _, ok := descendantOfRec[id]; ok {
+				continue
+			}
+			refRev := batchReferenceRev(other.Record)
+			preRev := strings.TrimSpace(other.Record.PreBatchRevID)
+			if recRev != "" && preRev == recRev && refRev != recRev {
+				descendantOfRec[id] = true
+				continue
+			}
+			missing = append(missing, batchCommitRef{batchID: id, revID: refRev, preRevID: preRev})
+		}
+		if len(missing) == 0 || engine == nil || recRev == "" {
+			for _, item := range missing {
+				descendantOfRec[item.batchID] = false
+			}
+			break
+		}
+		b.mu.Unlock()
+		for _, item := range missing {
+			isDesc := false
+			if item.revID != "" && item.revID != recRev {
+				if ok, err := engine.RevisionContainsCommit(item.revID, recRev, nil); err == nil && ok {
+					isDesc = true
+				}
+			}
+			descendantOfRec[item.batchID] = isDesc
+		}
+	}
+
+	var minDescSeq uint64
+	for id, other := range b.runtime {
+		if other == nil || id == rec.BatchID {
+			continue
+		}
+		if descendantOfRec[id] && (minDescSeq == 0 || other.CommitSeq < minDescSeq) {
+			minDescSeq = other.CommitSeq
+		}
+	}
+	var assignedSeq uint64
+	if minDescSeq > 0 {
+		for _, other := range b.runtime {
+			if other != nil && other.CommitSeq >= minDescSeq {
+				other.CommitSeq++
+			}
+		}
+		b.nextCommitSeq++
+		assignedSeq = minDescSeq
+	} else {
+		b.nextCommitSeq++
+		assignedSeq = b.nextCommitSeq
+	}
+
+	var supersededHere []supersededMemberRef
+	keptActiveIPs := make(map[batchTargetKey]map[string]bool)
+	activeMembers := 0
+	for i := range storedRec.Members {
+		m := &storedRec.Members[i]
+		if !m.Superseded {
+			var bestOther *RuntimeBatchState
+			var bestMember BatchMember
+			targetTenant := adapters.NormalizeTenant(m.TenantID)
+			for _, other := range b.runtime {
+				if other == nil || other.CommitSeq <= assignedSeq {
+					continue
+				}
+				if other.Phase != "Done" && other.Phase != "Reverted" {
+					continue
+				}
+				for _, om := range other.Record.Members {
+					if om.Superseded {
+						continue
+					}
+					if om.Kind == m.Kind && om.Name == m.Name && adapters.NormalizeTenant(om.TenantID) == targetTenant {
+						if bestOther == nil || other.CommitSeq > bestOther.CommitSeq {
+							bestOther = other
+							bestMember = om
+						}
+					}
+				}
+			}
+			if bestOther != nil || supersededOnEngine[memberSupersededKey(*m)] {
+				m.Superseded = true
+				supersededHere = append(supersededHere, supersededMemberRef{
+					batchID: rec.BatchID,
+					member:  *m,
+				})
+				if bestOther != nil {
+					key := makeBatchTargetKey(m.TenantID, m.Kind, m.Name)
+					if keptActiveIPs[key] == nil {
+						keptActiveIPs[key] = make(map[string]bool)
+					}
+					if bestOther.Phase == "Done" {
+						if bestMember.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+							for _, ip := range memberNewIPs(bestMember) {
+								if ip != "" {
+									keptActiveIPs[key][ip] = true
+								}
+							}
+						}
+					} else if bestOther.Phase == "Reverted" {
+						if bestMember.Action != arkv1.OperationAction_OPERATION_ACTION_CREATE {
+							for _, ip := range memberPriorIPs(bestMember) {
+								if ip != "" {
+									keptActiveIPs[key][ip] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if !m.Superseded {
+			activeMembers++
+		}
+	}
+
 	standalone := b.standaloneAutoSettle
-	b.nextCommitSeq++
 	st := &RuntimeBatchState{
 		Record:      storedRec,
-		CommitSeq:   b.nextCommitSeq,
+		CommitSeq:   assignedSeq,
 		Phase:       storedRec.Phase,
 		Reservation: res,
 		WasDegraded: storedRec.WasDegraded,
 	}
-	if standalone && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
+	if len(storedRec.Members) > 0 && activeMembers == 0 && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
+		st.Phase = "Done"
+		st.Record.Phase = "Done"
+	} else if standalone && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
 		st.FluxApplied = true
 		st.FluxRev = storedRec.CommitRevID
 		for i := range st.Record.Members {
-			st.Record.Members[i].ObservedCutover = true
+			if !st.Record.Members[i].Superseded {
+				st.Record.Members[i].ObservedCutover = true
+			}
 		}
 	}
 	b.runtime[rec.BatchID] = st
 	if b.store != nil && res != nil {
 		b.store.CompleteBatchHandoff(res)
 	}
+	if len(supersededHere) > 0 {
+		b.releaseSupersededPriorMembersLocked(supersededHere, keptActiveIPs)
+	}
+	phase := st.Phase
 	hook := b.hooks.OnRegister
 	b.mu.Unlock()
-	if b.store != nil && res != nil {
+	if b.store != nil && (res != nil || len(supersededHere) > 0) {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+	}
+	if engine != nil {
+		for _, sup := range supersededHere {
+			_ = engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
+		}
+		if phase == "Done" && len(supersededHere) > 0 {
+			_ = engine.MarkPendingBatchSettled(rec.BatchID)
+		}
 	}
 	if hook != nil {
 		hook(clonePendingBatchRecord(rec))
 	}
-	if standalone && (st.Phase == "Monitoring" || st.Phase == "Degraded") {
+	if standalone && (phase == "Monitoring" || phase == "Degraded") {
 		return b.SettleBatchReconcileSucceeded(context.Background(), rec.BatchID)
 	}
 	return nil
