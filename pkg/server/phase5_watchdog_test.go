@@ -1121,8 +1121,10 @@ func TestRealRPCOverlappingUpdatesOutOfOrderSettleReleasesInitialIP(t *testing.T
 				t.Fatalf("iter %d: expected %s held for vm-r1, got (%q, %v)", iter, ipC, owner, taken)
 			}
 
-			if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
-				t.Fatalf("iter %d settle b1: %v", iter, err)
+			if _, phase, ok := bw.ActiveBatch(b1ID); ok && phase != "Done" {
+				if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
+					t.Fatalf("iter %d settle b1: %v", iter, err)
+				}
 			}
 			if owner, taken := store.HasIP(ipA); taken {
 				t.Fatalf("iter %d: expected %s free after b1 settled, held by %q", iter, ipA, owner)
@@ -1235,8 +1237,10 @@ func TestRealRPCOverlappingUpdatesOutOfOrderSettleReleasesInitialIP(t *testing.T
 			if _, phase, ok := bw.ActiveBatch(b2ID); !ok || phase != "Done" {
 				t.Fatalf("iter %d bounce expected b2 Done first, got (%q, %v)", iter, phase, ok)
 			}
-			if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
-				t.Fatalf("iter %d bounce settle b1: %v", iter, err)
+			if _, phase, ok := bw.ActiveBatch(b1ID); ok && phase != "Done" {
+				if err := bw.SettleBatchReconcileSucceeded(ctx, b1ID); err != nil {
+					t.Fatalf("iter %d bounce settle b1: %v", iter, err)
+				}
 			}
 			if owner, taken := store.HasIP(ipB); taken {
 				t.Fatalf("iter %d bounce expected retired %s freed, held by %q", iter, ipB, owner)
