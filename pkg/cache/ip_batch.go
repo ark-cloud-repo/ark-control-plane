@@ -13,10 +13,12 @@ type IPClaim struct {
 }
 
 type BatchReservation struct {
-	Token       uint64
-	Committed   bool
-	NewlyLocked []IPClaim
-	DualHeldOld []IPClaim
+	Token          uint64
+	Committed      bool
+	HandoffDone    bool
+	NewlyLocked    []IPClaim
+	DualHeldOld    []IPClaim
+	HandoffHeldIPs []string
 }
 
 func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReservation, error) {
@@ -43,12 +45,17 @@ func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReserva
 		}
 	}
 
+	if s.ipHandoffHoldCount == nil {
+		s.ipHandoffHoldCount = make(map[string]int)
+	}
 	s.nextIPToken++
 	tok := s.nextIPToken
 	res := &BatchReservation{Token: tok}
 	newSet := make(map[string]bool, len(sorted))
+	heldSet := make(map[string]bool, len(sorted)+len(oldRetained))
 	for _, claim := range sorted {
 		newSet[claim.IP+"|"+claim.OwnerID] = true
+		heldSet[claim.IP] = true
 		if existing, taken := s.ipLocks[claim.IP]; !taken || existing != claim.OwnerID {
 			s.ipLocks[claim.IP] = claim.OwnerID
 			s.ipPendingTokens[claim.IP] = tok
@@ -56,14 +63,46 @@ func (s *Store) ReserveBatchIPs(newClaims, oldRetained []IPClaim) (*BatchReserva
 		}
 	}
 	for _, old := range normalizeClaims(oldRetained) {
+		heldSet[old.IP] = true
 		if !newSet[old.IP+"|"+old.OwnerID] {
 			res.DualHeldOld = append(res.DualHeldOld, old)
 		}
 	}
+	for ip := range heldSet {
+		res.HandoffHeldIPs = append(res.HandoffHeldIPs, ip)
+		s.ipHandoffHoldCount[ip]++
+	}
+	sort.Strings(res.HandoffHeldIPs)
+	s.ipProtectEpoch++
 	return res, nil
 }
 
-func (s *Store) CommitBatchReservation(res *BatchReservation) {
+func (s *Store) releaseHandoffHoldsLocked(res *BatchReservation) {
+	if res == nil || res.HandoffDone {
+		return
+	}
+	res.HandoffDone = true
+	for _, ip := range res.HandoffHeldIPs {
+		if cnt := s.ipHandoffHoldCount[ip]; cnt <= 1 {
+			delete(s.ipHandoffHoldCount, ip)
+		} else {
+			s.ipHandoffHoldCount[ip] = cnt - 1
+		}
+	}
+	s.ipProtectEpoch++
+}
+
+func (s *Store) MarkBatchReservationCommitted(res *BatchReservation) {
+	if res == nil || res.Token == 0 {
+		return
+	}
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	res.Committed = true
+	s.ipProtectEpoch++
+}
+
+func (s *Store) CompleteBatchHandoff(res *BatchReservation) {
 	if res == nil || res.Token == 0 {
 		return
 	}
@@ -75,10 +114,15 @@ func (s *Store) CommitBatchReservation(res *BatchReservation) {
 			delete(s.ipPendingTokens, claim.IP)
 		}
 	}
+	s.releaseHandoffHoldsLocked(res)
+}
+
+func (s *Store) CommitBatchReservation(res *BatchReservation) {
+	s.CompleteBatchHandoff(res)
 }
 
 func (s *Store) AbortBatchReservation(res *BatchReservation) {
-	if res == nil || res.Token == 0 || len(res.NewlyLocked) == 0 {
+	if res == nil || res.Token == 0 {
 		return
 	}
 	s.ipMu.Lock()
@@ -94,6 +138,7 @@ func (s *Store) AbortBatchReservation(res *BatchReservation) {
 			}
 		}
 	}
+	s.releaseHandoffHoldsLocked(res)
 }
 
 func (s *Store) FinalizeBatchReservation(res *BatchReservation) {
@@ -103,6 +148,9 @@ func (s *Store) FinalizeBatchReservation(res *BatchReservation) {
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	for _, old := range res.DualHeldOld {
+		if s.isIPProtectedLocked(old.IP) {
+			continue
+		}
 		if s.ipLocks[old.IP] == old.OwnerID {
 			delete(s.ipLocks, old.IP)
 		}
