@@ -1762,6 +1762,8 @@ type cpRPCTraceBridge struct {
 	priorSwapActive bool
 	priorSwapOldIP  string
 	onLeaseAcquired func()
+	singleRes3IP    bool
+	snapIPByRev     map[int]string
 }
 
 func newCPRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, seedHead string) *cpRPCTraceBridge {
@@ -1770,6 +1772,7 @@ func newCPRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, 
 		rec:            rec,
 		store:          store,
 		revMap:         map[string]int{seedHead: 0},
+		snapIPByRev:    make(map[int]string),
 		desiredPresent: map[string]bool{"r1": false, "r2": false},
 		desiredIP:      map[string]string{"r1": "None", "r2": "None"},
 		desiredSpec:    map[string]int{"r1": 0, "r2": 0},
@@ -1798,6 +1801,48 @@ func newCPRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, 
 	return b
 }
 
+func newCPRPCTraceBridge3IP(t *testing.T, rec *trace.Recorder, store *cache.Store, seedHead string) *cpRPCTraceBridge {
+	b := &cpRPCTraceBridge{
+		t:              t,
+		rec:            rec,
+		store:          store,
+		singleRes3IP:   true,
+		revMap:         map[string]int{seedHead: 0},
+		snapIPByRev:    make(map[int]string),
+		desiredPresent: map[string]bool{"r1": false},
+		desiredIP:      map[string]string{"r1": "None"},
+		desiredSpec:    map[string]int{"r1": 0},
+		liveState:      map[string]string{"r1": "Absent"},
+		liveIP:         map[string]string{"r1": "None"},
+		liveSpec:       map[string]int{"r1": 0},
+		cpTarget:       "None",
+		cpDesiredIP:    "None",
+		cpPrevIP:       "None",
+		cpClaimedNewIP: "None",
+		priorSwapOldIP: "None",
+	}
+	b.record("", nil, map[string]any{
+		"rev":                 0,
+		"commitCount":         0,
+		"cpPhase":             "Idle",
+		"gitLease":            "Free",
+		"ipLock":              b.liveIPLocks(),
+		"desiredPresent":      cloneBoolMap(b.desiredPresent),
+		"desiredIP":           cloneStrMap(b.desiredIP),
+		"desiredSpec":         cloneIntMap(b.desiredSpec),
+		"liveState":           cloneStrMap(b.liveState),
+		"liveIP":              cloneStrMap(b.liveIP),
+		"liveSpec":            cloneIntMap(b.liveSpec),
+		"priorSwapRes":        "None",
+		"priorSwapOldIP":      "None",
+		"priorSwapNewIP":      "None",
+		"priorSwapActive":     false,
+		"cpDeferredReleaseIP": "None",
+		"priorSwapUsed":       false,
+	})
+	return b
+}
+
 func (b *cpRPCTraceBridge) liveIPLocks() map[string]string {
 	ownerFor := func(ip string) string {
 		if owner, taken := b.store.HasIP(ip); taken {
@@ -1805,10 +1850,14 @@ func (b *cpRPCTraceBridge) liveIPLocks() map[string]string {
 		}
 		return "Free"
 	}
-	return map[string]string{
+	locks := map[string]string{
 		"ip1": ownerFor("10.20.1.71"),
 		"ip2": ownerFor("10.20.1.72"),
 	}
+	if b.singleRes3IP {
+		locks["ip3"] = ownerFor("10.20.1.73")
+	}
+	return locks
 }
 
 func (b *cpRPCTraceBridge) record(action string, params any, state map[string]any) {
@@ -1832,6 +1881,7 @@ func (b *cpRPCTraceBridge) recordLiveCreate(revSHA, target, ip string, sp int) {
 	b.liveState[r] = "Running"
 	b.liveIP[r] = tIP
 	b.liveSpec[r] = sp
+	b.snapIPByRev[b.nextRev] = tIP
 	b.record("LiveCreate", []any{r, tIP, sp}, map[string]any{
 		"rev":            b.nextRev,
 		"commitCount":    b.commitCount,
@@ -1901,6 +1951,30 @@ func (b *cpRPCTraceBridge) recordLiveBeginIPSwap(revSHA, target, newIP string) {
 	})
 }
 
+func (b *cpRPCTraceBridge) recordLiveSwapSettledIP(revSHA, target, newIP string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextRev++
+	b.revMap[revSHA] = b.nextRev
+	b.commitCount++
+	r := tlaResourceID(target)
+	nIP := tlaIPID(newIP)
+	b.desiredIP[r] = nIP
+	b.liveIP[r] = nIP
+	b.snapIPByRev[b.nextRev] = nIP
+	b.record("LiveSwapSettledIP", []any{r, nIP}, map[string]any{
+		"rev":            b.nextRev,
+		"commitCount":    b.commitCount,
+		"desiredPresent": cloneBoolMap(b.desiredPresent),
+		"desiredIP":      cloneStrMap(b.desiredIP),
+		"desiredSpec":    cloneIntMap(b.desiredSpec),
+		"liveState":      cloneStrMap(b.liveState),
+		"liveIP":         cloneStrMap(b.liveIP),
+		"liveSpec":       cloneIntMap(b.liveSpec),
+		"ipLock":         b.liveIPLocks(),
+	})
+}
+
 func (b *cpRPCTraceBridge) recordSettleLiveIPSwap(target, oldIP, newIP string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1964,8 +2038,12 @@ func (b *cpRPCTraceBridge) OnScrubRevisionSnapshot(sourceRevID, _ string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	k := b.revMap[sourceRevID]
+	ip := b.snapIPByRev[k]
+	if ip == "" {
+		ip = "ip1"
+	}
 	b.cpTarget = "r1"
-	b.cpDesiredIP = "ip1"
+	b.cpDesiredIP = ip
 	b.cpDesiredSpec = 1
 	b.record("ScrubRevisionSnapshot", []any{k, "r1"}, map[string]any{
 		"cpPhase":       "Scrubbed",
@@ -1997,7 +2075,12 @@ func (b *cpRPCTraceBridge) OnAcquireCherryPickLease(target, desiredIP, _ string)
 		b.cpPrevPresent = b.desiredPresent[r]
 		b.cpPrevIP = b.desiredIP[r]
 		b.cpPrevSpec = b.desiredSpec[r]
-		b.cpClaimedNewIP = "None"
+		tDesired := tlaIPID(desiredIP)
+		if tDesired != "None" && tDesired != b.priorSwapOldIP && tDesired != b.desiredIP[r] {
+			b.cpClaimedNewIP = tDesired
+		} else {
+			b.cpClaimedNewIP = "None"
+		}
 	} else {
 		b.cpPrevPresent = (b.liveState[r] == "Running")
 		b.cpPrevIP = b.liveIP[r]
@@ -2080,7 +2163,7 @@ func (b *cpRPCTraceBridge) OnCommitCherryPickUnderLease(target, commitRevID stri
 	b.desiredPresent[r] = true
 	b.desiredIP[r] = b.cpDesiredIP
 	b.desiredSpec[r] = b.cpDesiredSpec
-	b.record("CommitCherryPickUnderLease", nil, map[string]any{
+	state := map[string]any{
 		"rev":            b.nextRev,
 		"commitCount":    b.commitCount,
 		"cpCommitRev":    b.nextRev,
@@ -2093,7 +2176,13 @@ func (b *cpRPCTraceBridge) OnCommitCherryPickUnderLease(target, commitRevID stri
 		"liveIP":         cloneStrMap(b.liveIP),
 		"liveSpec":       cloneIntMap(b.liveSpec),
 		"ipLock":         b.liveIPLocks(),
-	})
+	}
+	if b.priorSwapActive {
+		state["priorSwapActive"] = true
+		state["cpClaimedNewIP"] = b.cpClaimedNewIP
+		state["cpDeferredReleaseIP"] = "None"
+	}
+	b.record("CommitCherryPickUnderLease", nil, state)
 	fn := b.onCommitHandoff
 	b.mu.Unlock()
 	if fn != nil {
@@ -2114,31 +2203,53 @@ func (b *cpRPCTraceBridge) OnPostCommitCrashBeforeWatchdog(batchID string) {
 func (b *cpRPCTraceBridge) liveHooks(targetStore *cache.Store) watchdog.RuntimeBatchHooks {
 	return watchdog.RuntimeBatchHooks{
 		OnRegister: func(rec watchdog.PendingBatchRecord) {
+			if !rec.IsCherryPick {
+				return
+			}
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			b.store = targetStore
 			b.lastBatchID = rec.BatchID
-			b.record("RegisterCherryPickWatchdog", nil, map[string]any{
+			state := map[string]any{
 				"cpPhase": "Reconciling",
 				"ipLock":  b.liveIPLocks(),
-			})
+			}
+			if b.priorSwapActive {
+				state["priorSwapActive"] = true
+			}
+			b.record("RegisterCherryPickWatchdog", nil, state)
 		},
-		OnSettle: func(_ watchdog.PendingBatchRecord) {
+		OnSettle: func(rec watchdog.PendingBatchRecord) {
+			if !rec.IsCherryPick {
+				return
+			}
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			r := b.cpTarget
+			wasPriorSwap := b.priorSwapActive
+			b.priorSwapActive = false
+			b.priorSwapOldIP = "None"
 			b.cpClaimedNewIP = "None"
 			b.liveState[r] = "Running"
 			b.liveIP[r] = b.cpDesiredIP
 			b.liveSpec[r] = b.cpDesiredSpec
-			b.record("ObserveCherryPickCutover", nil, map[string]any{
+			state := map[string]any{
 				"cpPhase":        "Completed",
 				"cpClaimedNewIP": "None",
 				"liveState":      cloneStrMap(b.liveState),
 				"liveIP":         cloneStrMap(b.liveIP),
 				"liveSpec":       cloneIntMap(b.liveSpec),
 				"ipLock":         b.liveIPLocks(),
-			})
+			}
+			if wasPriorSwap {
+				state["desiredIP"] = cloneStrMap(b.desiredIP)
+				state["cpDeferredReleaseIP"] = "None"
+				state["priorSwapActive"] = false
+				state["priorSwapRes"] = "None"
+				state["priorSwapOldIP"] = "None"
+				state["priorSwapNewIP"] = "None"
+			}
+			b.record("ObserveCherryPickCutover", nil, state)
 		},
 	}
 }
@@ -4792,6 +4903,357 @@ func TestRealRPCStagedConformOverlap3IPOutOfOrderSettle(t *testing.T) {
 		reuse.Header().Set("Authorization", "Bearer user:alice@ark.io")
 		if _, err := txClient.CommitTransaction(ctx, reuse); err != nil {
 			t.Fatalf("expected reuse of freed IP %s for %s after conform, got %v", ip, name, err)
+		}
+	}
+}
+
+func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_cherrypick_overlap_commit.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+
+	cpBridge := newCPRPCTraceBridge(t, rec, store, seedHead)
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:      bw,
+		CherryPickObserver: cpBridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+	tmClient := arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL)
+
+	c1, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.71",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpovl-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c1 create vm-r1: %v", err)
+	}
+	rev1 := c1.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpovl-1", "Running", []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev1, "vm-r1", "10.20.1.71", 1)
+
+	swapResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Swap vm-r1 to 10.20.1.72 (kept Monitoring)",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpovl-swap",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("swap vm-r1: %v", err)
+	}
+	rev2 := swapResp.Msg.Receipt.Revision.Id
+	cpBridge.recordLiveBeginIPSwap(rev2, "vm-r1", "10.20.1.72")
+
+	if _, err := actClient.GetRevisionSnapshot(ctx, connect.NewRequest(&arkv1.GetRevisionSnapshotRequest{
+		TenantId:   "prod-core",
+		RevisionId: rev1,
+	})); err != nil {
+		t.Fatalf("GetRevisionSnapshot: %v", err)
+	}
+	simResp, err := tmClient.SimulateCherryPickRestore(ctx, connect.NewRequest(&arkv1.SimulateCherryPickRestoreRequest{
+		TenantId:         "prod-core",
+		SourceRevisionId: rev1,
+		ResourceKind:     "virtual-machine",
+		TargetName:       "vm-r1",
+	}))
+	if err != nil || !simResp.Msg.Impact.GetSafeDryRunPassed() {
+		t.Fatalf("SimulateCherryPickRestore = (%+v, %v)", simResp, err)
+	}
+
+	bw.SetRuntimeHooks(cpBridge.liveHooks(store))
+	execResp, err := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "prod-core",
+		SourceRevisionId:       rev1,
+		ResourceKind:           "virtual-machine",
+		TargetName:             "vm-r1",
+		ExpectedHeadRevisionId: rev2,
+	}))
+	if err != nil {
+		t.Fatalf("ExecuteCherryPickRestore while prior swap Monitoring failed: %v", err)
+	}
+
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpovl-1", "Running", []string{"10.20.1.71"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+	if owner, taken := store.HasIP("10.20.1.71"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected restored IP 10.20.1.71 kept for vm-r1, got (%q, %v)", owner, taken)
+	}
+	if owner, taken := store.HasIP("10.20.1.72"); taken {
+		t.Fatalf("expected overtaken swap IP 10.20.1.72 released on cutover, held by %q", owner)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/CherryPickRestore.cfg",
+		"../../../ark-planning/specs/tla/CherryPickRestore.tla",
+		tracePath,
+	)
+
+	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{})
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Reuse freed 10.20.1.72 after CherryPick cutover",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cpovl-reuse",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r2",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r2", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	})); err != nil {
+		t.Fatalf("expected reuse of freed IP 10.20.1.72 after CherryPick conform, got %v", err)
+	}
+}
+
+func TestRealRPCCherryPickConformOverlap3IPOvertakeReleasesBothPriorIPs(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "rpc_cherrypick_overlap_3ip.ndjson")
+	rec, err := trace.NewFileRecorder(tracePath)
+	if err != nil {
+		t.Fatalf("NewFileRecorder: %v", err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+
+	eng, err := gitengine.OpenBare(filepath.Join(tmpDir, "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	seedHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision: %v", err)
+	}
+
+	cpBridge := newCPRPCTraceBridge3IP(t, rec, store, seedHead)
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog:      bw,
+		CherryPickObserver: cpBridge,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+	tmClient := arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL)
+
+	c1, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Create vm-r1 at 10.20.1.73",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cp3-c1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.73"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("c1 create vm-r1: %v", err)
+	}
+	rev1 := c1.Msg.Receipt.Revision.Id
+	syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-1", "Running", []string{"10.20.1.73"}))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveCreate(rev1, "vm-r1", "10.20.1.73", 1)
+
+	swap1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Swap vm-r1 to 10.20.1.71 and settle",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cp3-s1",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.71"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("swap1 vm-r1: %v", err)
+	}
+	rev2 := swap1Resp.Msg.Receipt.Revision.Id
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-2", "Running", []string{"10.20.1.71"}))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-1", "Succeeded", nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev2, "", true, false, "ReconciliationSucceeded"))
+	cpBridge.recordLiveSwapSettledIP(rev2, "vm-r1", "10.20.1.71")
+
+	swap2Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Begin swap vm-r1 to 10.20.1.72 (Monitoring)",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-cp3-s2",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-r1",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.72"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("swap2 vm-r1: %v", err)
+	}
+	rev3 := swap2Resp.Msg.Receipt.Revision.Id
+	cpBridge.recordLiveBeginIPSwap(rev3, "vm-r1", "10.20.1.72")
+
+	if _, err := actClient.GetRevisionSnapshot(ctx, connect.NewRequest(&arkv1.GetRevisionSnapshotRequest{
+		TenantId:   "prod-core",
+		RevisionId: rev1,
+	})); err != nil {
+		t.Fatalf("GetRevisionSnapshot: %v", err)
+	}
+	simResp, err := tmClient.SimulateCherryPickRestore(ctx, connect.NewRequest(&arkv1.SimulateCherryPickRestoreRequest{
+		TenantId:         "prod-core",
+		SourceRevisionId: rev1,
+		ResourceKind:     "virtual-machine",
+		TargetName:       "vm-r1",
+	}))
+	if err != nil || !simResp.Msg.Impact.GetSafeDryRunPassed() {
+		t.Fatalf("SimulateCherryPickRestore = (%+v, %v)", simResp, err)
+	}
+
+	bw.SetRuntimeHooks(cpBridge.liveHooks(store))
+	execResp, err := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "prod-core",
+		SourceRevisionId:       rev1,
+		ResourceKind:           "virtual-machine",
+		TargetName:             "vm-r1",
+		ExpectedHeadRevisionId: rev3,
+	}))
+	if err != nil {
+		t.Fatalf("ExecuteCherryPickRestore(rev1/10.20.1.73): %v", err)
+	}
+
+	syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-3", "Running", []string{"10.20.1.73"}))
+	syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cp3-2", "Succeeded", nil))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+execResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+	if owner, taken := store.HasIP("10.20.1.71"); taken {
+		t.Fatalf("expected prior swap old IP 10.20.1.71 released on overtake, held by %q", owner)
+	}
+	if owner, taken := store.HasIP("10.20.1.72"); taken {
+		t.Fatalf("expected prior swap new IP 10.20.1.72 released on overtake, held by %q", owner)
+	}
+	if owner, taken := store.HasIP("10.20.1.73"); !taken || owner != "vm-r1" {
+		t.Fatalf("expected restored IP 10.20.1.73 kept for vm-r1, got (%q, %v)", owner, taken)
+	}
+
+	_ = rec.Close()
+	runServerEverystateConform(
+		t,
+		"../../../ark-planning/specs/tla/CherryPickRestoreOverlap3IP.cfg",
+		"../../../ark-planning/specs/tla/CherryPickRestore.tla",
+		tracePath,
+	)
+
+	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{})
+	for i, ip := range []string{"10.20.1.71", "10.20.1.72"} {
+		name := "vm-cp3-reuse-a"
+		if i == 1 {
+			name = "vm-cp3-reuse-b"
+		}
+		if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Reuse freed " + ip,
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-cp3-reuse-" + name,
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  name,
+					Spec: makeStruct(t, map[string]any{
+						"id": name, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ip}},
+					}),
+				},
+			},
+		})); err != nil {
+			t.Fatalf("expected reuse of freed IP %s for %s after 3-IP conform, got %v", ip, name, err)
 		}
 	}
 }
