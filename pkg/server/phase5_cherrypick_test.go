@@ -1199,3 +1199,258 @@ func TestRealRPCCherryPickRollbackOvertakenPriorSwapRestartFreesBothRetiredIPs(t
 		}
 	}
 }
+
+func TestRealRPCCherryPickPriorSwapRegistrationInversionFreesRetiredIPs(t *testing.T) {
+	ctx := context.Background()
+
+	for _, settleBeforeLateReg := range []bool{false, true} {
+		ipA, ipB, ipC := "10.20.1.91", "10.20.1.92", "10.20.1.93"
+		repoDir := filepath.Join(t.TempDir(), "cp-reg-inv.git")
+		eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+
+		var mu sync.Mutex
+		var pausedBatchID string
+		var pausedRevID string
+		pausedEntered := make(chan struct{})
+		pausedRelease := make(chan struct{})
+		pauseArmed := false
+		var regOrder []string
+
+		bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+			OnRegister: func(rec watchdog.PendingBatchRecord) {
+				mu.Lock()
+				regOrder = append(regOrder, rec.BatchID)
+				mu.Unlock()
+			},
+		})
+		obs := &regPauseStagedObserver{
+			onCommit: func(batchID, commitRevID string, _ []*arkv1.TransactionOperation) {
+				mu.Lock()
+				armed := pauseArmed
+				if armed {
+					pauseArmed = false
+					pausedBatchID = batchID
+					pausedRevID = commitRevID
+				}
+				mu.Unlock()
+				if armed {
+					close(pausedEntered)
+					<-pausedRelease
+				}
+			},
+		}
+
+		syncer := k8s.NewClusterSyncer(nil, store, "")
+		syncer.SetBatchObserver(bw)
+		srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+			BatchWatchdog:  bw,
+			StagedObserver: obs,
+		})
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+		tmClient := arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL)
+
+		c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Create vm-r1 at C",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-cpinv-c1",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipC}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("c1: %v", err)
+		}
+		rev1 := c1Resp.Msg.Receipt.Revision.Id
+		syncer.HandleVMUpsert(makeVMCR("prod-core", "vm-r1", "Running", 2))
+		syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpinv-1", "Running", []string{ipC}))
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rev1, "", true, false, "ReconciliationSucceeded"))
+
+		s1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Swap vm-r1 to A and settle",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: "op-cpinv-s1",
+					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-r1",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipA}},
+					}),
+				},
+			},
+		}))
+		if err != nil {
+			t.Fatalf("s1: %v", err)
+		}
+		syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpinv-2", "Running", []string{ipA}))
+		syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpinv-1", "Succeeded", nil))
+		syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+s1Resp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+
+		mu.Lock()
+		pauseArmed = true
+		regOrder = nil
+		mu.Unlock()
+
+		s2Done := make(chan error, 1)
+		go func() {
+			_, sErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Swap vm-r1 A->B (paused before register)",
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-cpinv-s2",
+						Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  "vm-r1",
+						Spec: makeStruct(t, map[string]any{
+							"id": "vm-r1", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ipB}},
+						}),
+					},
+				},
+			}))
+			s2Done <- sErr
+		}()
+		<-pausedEntered
+
+		mu.Lock()
+		rev3 := pausedRevID
+		priorBatchID := pausedBatchID
+		mu.Unlock()
+
+		cpResp, err := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+			TenantId:               "prod-core",
+			SourceRevisionId:       rev1,
+			ResourceKind:           "virtual-machine",
+			TargetName:             "vm-r1",
+			ExpectedHeadRevisionId: rev3,
+		}))
+		if err != nil {
+			t.Fatalf("ExecuteCherryPickRestore: %v", err)
+		}
+		cpRev := cpResp.Msg.Receipt.Revision.Id
+
+		mu.Lock()
+		firstReg := append([]string(nil), regOrder...)
+		mu.Unlock()
+		if len(firstReg) != 1 || firstReg[0] == "" || firstReg[0] == priorBatchID {
+			t.Fatalf("expected CP batch to register before paused prior=%s, got regOrder=%v", priorBatchID, firstReg)
+		}
+		cpBatchID := firstReg[0]
+
+		applyCutover := func() {
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpinv-3", "Running", []string{ipC}))
+			syncer.HandleVMIDelete(makeVMIUnstructured("prod-core", "vm-r1", "vmi-cpinv-2", "Succeeded", nil))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+cpRev, "", true, false, "ReconciliationSucceeded"))
+		}
+
+		if settleBeforeLateReg {
+			applyCutover()
+			close(pausedRelease)
+			if s2Err := <-s2Done; s2Err != nil {
+				t.Fatalf("s2 resumed error: %v", s2Err)
+			}
+		} else {
+			close(pausedRelease)
+			if s2Err := <-s2Done; s2Err != nil {
+				t.Fatalf("s2 resumed error: %v", s2Err)
+			}
+			applyCutover()
+		}
+
+		if _, ph, ok := bw.ActiveBatch(cpBatchID); !ok || ph != "Done" {
+			t.Fatalf("settleBeforeLateReg=%v expected cpBatch=%s Done, got (%q, %v)", settleBeforeLateReg, cpBatchID, ph, ok)
+		}
+		for _, freed := range []string{ipA, ipB} {
+			if owner, taken := store.HasIP(freed); taken {
+				t.Fatalf("settleBeforeLateReg=%v pre-restart: expected %s freed, still held by %q", settleBeforeLateReg, freed, owner)
+			}
+		}
+		if owner, taken := store.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("settleBeforeLateReg=%v pre-restart: expected %s held by vm-r1, got (%q, %v)", settleBeforeLateReg, ipC, owner, taken)
+		}
+
+		for idx, reuseIP := range []string{ipA, ipB} {
+			vmName := "vm-cpinv-reuse-a"
+			if idx == 1 {
+				vmName = "vm-cpinv-reuse-b"
+			}
+			rResp, rErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+				Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+				Comment: "Reuse freed " + reuseIP,
+				Operations: []*arkv1.TransactionOperation{
+					{
+						OperationId: "op-cpinv-reuse-" + vmName,
+						Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+						Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+						TenantId:    "prod-core",
+						TargetName:  vmName,
+						Spec: makeStruct(t, map[string]any{
+							"id": vmName, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+							"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": reuseIP}},
+						}),
+					},
+				},
+			}))
+			if rErr != nil {
+				t.Fatalf("settleBeforeLateReg=%v live RPC reuse of %s failed: %v", settleBeforeLateReg, reuseIP, rErr)
+			}
+			syncer.HandleVMUpsert(makeVMCR("prod-core", vmName, "Running", 2))
+			syncer.HandleVMIUpsert(makeVMIUnstructured("prod-core", vmName, "vmi-reuse-"+vmName, "Running", []string{reuseIP}))
+			syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+rResp.Msg.Receipt.Revision.Id, "", true, false, "ReconciliationSucceeded"))
+		}
+
+		eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare restart: %v", err)
+		}
+		store2 := cache.NewStore(true)
+		val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+		bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+		if _, err := bw2.RecoverPendingBatches(ctx); err != nil {
+			t.Fatalf("RecoverPendingBatches restart: %v", err)
+		}
+		if err := store2.Seed(ctx, eng2); err != nil {
+			t.Fatalf("Seed restart: %v", err)
+		}
+		if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+			store2.SyncFromGitTree(files, nil)
+		}
+		if unsettledAfter, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettledAfter) != 0 {
+			t.Fatalf("settleBeforeLateReg=%v expected 0 unsettled batches after restart, got (%+v, %v)", settleBeforeLateReg, unsettledAfter, err)
+		}
+		if owner, taken := store2.HasIP(ipA); !taken || owner != "vm-cpinv-reuse-a" {
+			t.Fatalf("settleBeforeLateReg=%v post-restart: expected %s reused, got (%q, %v)", settleBeforeLateReg, ipA, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipB); !taken || owner != "vm-cpinv-reuse-b" {
+			t.Fatalf("settleBeforeLateReg=%v post-restart: expected %s reused, got (%q, %v)", settleBeforeLateReg, ipB, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("settleBeforeLateReg=%v post-restart: expected %s held by vm-r1, got (%q, %v)", settleBeforeLateReg, ipC, owner, taken)
+		}
+	}
+}
