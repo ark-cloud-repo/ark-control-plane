@@ -2,9 +2,11 @@ package watchdog
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
@@ -547,6 +549,493 @@ func TestWatchdogOutOfOrderSupersededSettleReleasesRetiredIPs(t *testing.T) {
 		}
 		if owner, taken := store.HasIP(ipB); taken {
 			t.Fatalf("case5: expected %s freed on delete settle, held by %q", ipB, owner)
+		}
+	}
+}
+
+func TestWatchdogRestartAfterSupersededSettleDoesNotReReserveRetiredIPs(t *testing.T) {
+	ctx := context.Background()
+
+	newEngineAndStore := func(t *testing.T, repoDir string) (*gitengine.Engine, *cache.Store, *BatchWatchdog) {
+		t.Helper()
+		eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare %s: %v", repoDir, err)
+		}
+		store := cache.NewStore(true)
+		if err := store.Seed(ctx, eng); err != nil {
+			t.Fatalf("Seed %s: %v", repoDir, err)
+		}
+		if files, fErr := eng.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+			store.SyncFromGitTree(files, nil)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := NewBatchWatchdog(store, eng, val, nil)
+		return eng, store, bw
+	}
+
+	commitRecordWithPendingTrailer := func(t *testing.T, eng *gitengine.Engine, store *cache.Store, bw *BatchWatchdog, rec PendingBatchRecord, ipsToReserve []cache.IPClaim, priorClaims []cache.IPClaim, manifestOps []gitengine.BundleOp) {
+		t.Helper()
+		res, err := store.ReserveBatchIPs(ipsToReserve, priorClaims)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs %s: %v", rec.BatchID, err)
+		}
+		store.MarkBatchReservationCommitted(res)
+		rawPending, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", rec.BatchID, err)
+		}
+		_, rev, _, err := eng.CommitWithLeaseCheck(
+			ctx,
+			"admin@ark",
+			"127.0.0.1",
+			"prod-core",
+			"",
+			"Commit "+rec.BatchID,
+			arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING,
+			"",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+			nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{
+					Ops:            manifestOps,
+					PendingBatchID: rec.BatchID,
+					PendingBatch:   rawPending,
+				}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("CommitWithLeaseCheck %s: %v", rec.BatchID, err)
+		}
+		rec.CommitRevID = rev.Id
+		if err := bw.RegisterCommittedBatch(rec, res); err != nil {
+			t.Fatalf("RegisterCommittedBatch %s: %v", rec.BatchID, err)
+		}
+	}
+
+	buildVMManifestOp := func(name, ip string) gitengine.BundleOp {
+		p, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, name)
+		if err != nil {
+			t.Fatalf("ManifestPath %s: %v", name, err)
+		}
+		y, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", name, map[string]any{
+			"id": name, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": ip}},
+		})
+		if err != nil {
+			t.Fatalf("BuildManifest %s: %v", name, err)
+		}
+		return gitengine.BundleOp{Path: p, Content: y}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "3ip-restart.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-3ip", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: b1\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-3ip", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipC, PriorIP: ipB, PriorYAML: []byte("prior: b2\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipC)})
+
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2-3ip", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-3ip"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+
+		eng2, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 0 {
+			t.Fatalf("case1 seeded RecoverPendingBatches = (%d, %v), want (0, nil)", recCount, err)
+		}
+		if owner, taken := store2.HasIP(ipA); taken {
+			t.Fatalf("case1 seeded: retired %s re-reserved after restart by %q", ipA, owner)
+		}
+		if owner, taken := store2.HasIP(ipB); taken {
+			t.Fatalf("case1 seeded: retired %s re-reserved after restart by %q", ipB, owner)
+		}
+		if owner, taken := store2.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case1 seeded: expected active %s held by vm-r1, got (%q, %v)", ipC, owner, taken)
+		}
+		if bw2.IsIPHeldByActiveBatch(ipA) || bw2.IsIPHeldByActiveBatch(ipB) {
+			t.Fatal("case1 seeded: active batch must not hold retired IPs after restart")
+		}
+		if unsettled, err := eng2.ListUnsettledPendingBatches(); err != nil || len(unsettled) != 0 {
+			t.Fatalf("case1 seeded: expected 0 unsettled batches after auto-settle, got (%d, %v)", len(unsettled), err)
+		}
+
+		eng3, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare unseeded: %v", err)
+		}
+		store3 := cache.NewStore(true)
+		bw3 := NewBatchWatchdog(store3, eng3, nil, nil)
+		if rec3, err := bw3.RecoverPendingBatches(ctx); err != nil || rec3 != 0 {
+			t.Fatalf("case1 k8s-mode RecoverPendingBatches = (%d, %v), want (0, nil)", rec3, err)
+		}
+		if owner, taken := store3.HasIP(ipA); taken {
+			t.Fatalf("case1 k8s-mode: retired %s re-reserved by %q", ipA, owner)
+		}
+		if owner, taken := store3.HasIP(ipB); taken {
+			t.Fatalf("case1 k8s-mode: retired %s re-reserved by %q", ipB, owner)
+		}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "2ip-bounce.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB := "10.20.1.71", "10.20.1.72"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-bounce", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: b1\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-bounce", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipA, PriorIP: ipB, PriorYAML: []byte("prior: b2\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipA)})
+
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2-bounce", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop bounce: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-bounce"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded bounce: %v", err)
+		}
+
+		eng2, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 0 {
+			t.Fatalf("case2 RecoverPendingBatches = (%d, %v), want (0, nil)", recCount, err)
+		}
+		if owner, taken := store2.HasIP(ipB); taken {
+			t.Fatalf("case2: retired %s re-reserved after restart by %q", ipB, owner)
+		}
+		if owner, taken := store2.HasIP(ipA); !taken || owner != "vm-r1" {
+			t.Fatalf("case2: expected restored %s held by vm-r1, got (%q, %v)", ipA, owner, taken)
+		}
+		_ = eng2
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "partial-multi.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB, ipC, ipD, ipE := "10.20.1.71", "10.20.1.72", "10.20.1.73", "10.20.1.74", "10.20.1.75"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP vm-r1: %v", err)
+		}
+		if err := store.ReserveIP(ipD, "vm-r2"); err != nil {
+			t.Fatalf("ReserveIP vm-r2: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-multi", TenantID: "prod-core",
+			Members: []BatchMember{
+				{
+					OperationID: "op-m-r1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: r1\n"),
+				},
+				{
+					OperationID: "op-m-r2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					Name: "vm-r2", OwnerID: "vm-r2", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+					IP: ipE, PriorIP: ipD, PriorYAML: []byte("prior: r2\n"),
+				},
+			},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}, {IP: ipE, OwnerID: "vm-r2"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}, {IP: ipD, OwnerID: "vm-r2"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB), buildVMManifestOp("vm-r2", ipE)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-multi-r1", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2-r1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipC, PriorIP: ipB, PriorYAML: []byte("prior: r1-b2\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipC)})
+
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2-multi-r1", "vm-r1"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop b2: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-multi-r1"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b2: %v", err)
+		}
+
+		_, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 1 {
+			t.Fatalf("case3 RecoverPendingBatches = (%d, %v), want (1, nil)", recCount, err)
+		}
+		if owner, taken := store2.HasIP(ipA); taken {
+			t.Fatalf("case3: superseded retired %s re-reserved after restart by %q", ipA, owner)
+		}
+		if owner, taken := store2.HasIP(ipB); taken {
+			t.Fatalf("case3: superseded retired %s re-reserved after restart by %q", ipB, owner)
+		}
+		if owner, taken := store2.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case3: expected active %s retained for vm-r1, got (%q, %v)", ipC, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipD); !taken || owner != "vm-r2" {
+			t.Fatalf("case3: expected non-superseded prior %s protected for vm-r2, got (%q, %v)", ipD, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipE); !taken || owner != "vm-r2" {
+			t.Fatalf("case3: expected non-superseded new %s protected for vm-r2, got (%q, %v)", ipE, owner, taken)
+		}
+		recB1, phaseB1, ok := bw2.ActiveBatch("b1-multi")
+		if !ok || phaseB1 != "Monitoring" {
+			t.Fatalf("case3: expected b1-multi Monitoring, got (%q, %v)", phaseB1, ok)
+		}
+		if !recB1.Members[0].Superseded || recB1.Members[1].Superseded {
+			t.Fatalf("case3: expected vm-r1 Superseded=true & vm-r2 Superseded=false, got %+v", recB1.Members)
+		}
+		if err := bw2.ObserveNicCutoverOrStop(ctx, "b1-multi", "vm-r2"); err != nil {
+			t.Fatalf("ObserveNicCutoverOrStop vm-r2: %v", err)
+		}
+		if err := bw2.SettleBatchReconcileSucceeded(ctx, "b1-multi"); err != nil {
+			t.Fatalf("SettleBatchReconcileSucceeded b1-multi: %v", err)
+		}
+		if owner, taken := store2.HasIP(ipD); taken {
+			t.Fatalf("case3: expected %s freed after vm-r2 settle, held by %q", ipD, owner)
+		}
+		if owner, taken := store2.HasIP(ipE); !taken || owner != "vm-r2" {
+			t.Fatalf("case3: expected %s kept for vm-r2, got (%q, %v)", ipE, owner, taken)
+		}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "both-unsettled.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-un", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: b1\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-un", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipC, PriorIP: ipB, PriorYAML: []byte("prior: b2\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipC)})
+
+		_, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 2 {
+			t.Fatalf("case4 RecoverPendingBatches = (%d, %v), want (2, nil)", recCount, err)
+		}
+		for _, ip := range []string{ipA, ipB, ipC} {
+			if owner, taken := store2.HasIP(ip); !taken || owner != "vm-r1" {
+				t.Fatalf("case4: expected unsettled %s protected, got (%q, %v)", ip, owner, taken)
+			}
+		}
+		if err := bw2.ObserveNicCutoverOrStop(ctx, "b2-un", "vm-r1"); err != nil {
+			t.Fatalf("case4 Observe b2-un: %v", err)
+		}
+		if err := bw2.SettleBatchReconcileSucceeded(ctx, "b2-un"); err != nil {
+			t.Fatalf("case4 Settle b2-un: %v", err)
+		}
+		if owner, taken := store2.HasIP(ipA); taken {
+			t.Fatalf("case4: expected %s freed on post-restart b2 settle, held by %q", ipA, owner)
+		}
+		if owner, taken := store2.HasIP(ipB); taken {
+			t.Fatalf("case4: expected %s freed on post-restart b2 settle, held by %q", ipB, owner)
+		}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "reverted-later.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		b1YAML := buildVMManifestOp("vm-r1", ipB).Content
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-rev", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: buildVMManifestOp("vm-r1", ipA).Content,
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-rev", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipC, PriorIP: ipB, PriorYAML: b1YAML,
+			}},
+		}, []cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipC)})
+
+		if err := bw.TriggerBatchFatalRollback("b2-rev"); err != nil {
+			t.Fatalf("case5 TriggerBatchFatalRollback: %v", err)
+		}
+		if _, err := bw.CompleteRuntimeBatchRollback(ctx, "b2-rev"); err != nil {
+			t.Fatalf("case5 CompleteRuntimeBatchRollback: %v", err)
+		}
+		if err := bw.ObserveMemberCutoverOrStop(ctx, "b2-rev", "op-b2", "prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-r1"); err != nil {
+			t.Fatalf("case5 ObserveMemberCutoverOrStop: %v", err)
+		}
+
+		_, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 1 {
+			t.Fatalf("case5 RecoverPendingBatches = (%d, %v), want (1, nil)", recCount, err)
+		}
+		if owner, taken := store2.HasIP(ipC); taken {
+			t.Fatalf("case5: expected reverted %s free, held by %q", ipC, owner)
+		}
+		if owner, taken := store2.HasIP(ipA); !taken || owner != "vm-r1" {
+			t.Fatalf("case5: expected %s still protected for non-superseded b1-rev, got (%q, %v)", ipA, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipB); !taken || owner != "vm-r1" {
+			t.Fatalf("case5: expected %s still protected for non-superseded b1-rev, got (%q, %v)", ipB, owner, taken)
+		}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "delete-supersedes.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB := "10.20.1.71", "10.20.1.72"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-upd", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: b1\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		vmDir, err := adapters.ResourceDirectory("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-r1")
+		if err != nil {
+			t.Fatalf("ResourceDirectory: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-del", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2-del", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				PriorIP: ipB, PriorYAML: buildVMManifestOp("vm-r1", ipB).Content,
+			}},
+		}, nil, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{{DeleteDir: vmDir}})
+
+		if err := bw.ObserveMemberCutoverOrStop(ctx, "b2-del", "op-b2-del", "prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-r1"); err != nil {
+			t.Fatalf("case6 Observe b2-del: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-del"); err != nil {
+			t.Fatalf("case6 Settle b2-del: %v", err)
+		}
+
+		_, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 0 {
+			t.Fatalf("case6 RecoverPendingBatches = (%d, %v), want (0, nil)", recCount, err)
+		}
+		for _, ip := range []string{ipA, ipB} {
+			if owner, taken := store2.HasIP(ip); taken {
+				t.Fatalf("case6: deleted retired %s re-reserved after restart by %q", ip, owner)
+			}
+		}
+	}
+
+	{
+		repoDir := filepath.Join(t.TempDir(), "reuse-before-restart.git")
+		eng, store, bw := newEngineAndStore(t, repoDir)
+		ipA, ipB, ipC := "10.20.1.71", "10.20.1.72", "10.20.1.73"
+		if err := store.ReserveIP(ipA, "vm-r1"); err != nil {
+			t.Fatalf("ReserveIP initial: %v", err)
+		}
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b1-ru", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b1", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipB, PriorIP: ipA, PriorYAML: []byte("prior: b1\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipB)})
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b2-ru", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b2", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r1", OwnerID: "vm-r1", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: ipC, PriorIP: ipB, PriorYAML: []byte("prior: b2\n"),
+			}},
+		}, []cache.IPClaim{{IP: ipC, OwnerID: "vm-r1"}}, []cache.IPClaim{{IP: ipB, OwnerID: "vm-r1"}}, []gitengine.BundleOp{buildVMManifestOp("vm-r1", ipC)})
+
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b2-ru", "vm-r1"); err != nil {
+			t.Fatalf("case7 Observe b2-ru: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b2-ru"); err != nil {
+			t.Fatalf("case7 Settle b2-ru: %v", err)
+		}
+
+		commitRecordWithPendingTrailer(t, eng, store, bw, PendingBatchRecord{
+			BatchID: "b3-ru", TenantID: "prod-core",
+			Members: []BatchMember{{
+				OperationID: "op-b3", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-r2", OwnerID: "vm-r2", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				IP: ipA,
+			}},
+		}, []cache.IPClaim{{IP: ipA, OwnerID: "vm-r2"}}, nil, []gitengine.BundleOp{buildVMManifestOp("vm-r2", ipA)})
+		if err := bw.ObserveNicCutoverOrStop(ctx, "b3-ru", "vm-r2"); err != nil {
+			t.Fatalf("case7 Observe b3-ru: %v", err)
+		}
+		if err := bw.SettleBatchReconcileSucceeded(ctx, "b3-ru"); err != nil {
+			t.Fatalf("case7 Settle b3-ru: %v", err)
+		}
+
+		_, store2, bw2 := newEngineAndStore(t, repoDir)
+		recCount, err := bw2.RecoverPendingBatches(ctx)
+		if err != nil || recCount != 0 {
+			t.Fatalf("case7 RecoverPendingBatches = (%d, %v), want (0, nil)", recCount, err)
+		}
+		if owner, taken := store2.HasIP(ipA); !taken || owner != "vm-r2" {
+			t.Fatalf("case7: expected reused %s owned by vm-r2, got (%q, %v)", ipA, owner, taken)
+		}
+		if owner, taken := store2.HasIP(ipB); taken {
+			t.Fatalf("case7: expected retired %s free, held by %q", ipB, owner)
+		}
+		if owner, taken := store2.HasIP(ipC); !taken || owner != "vm-r1" {
+			t.Fatalf("case7: expected %s owned by vm-r1, got (%q, %v)", ipC, owner, taken)
 		}
 	}
 }
