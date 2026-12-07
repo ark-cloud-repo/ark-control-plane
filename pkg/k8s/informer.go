@@ -79,6 +79,7 @@ type vmRuntimeState struct {
 	desiredIPs           []string
 	desiredVCPU          uint32
 	synthesizedStoreNICs bool
+	synthesizedStoreIPs  []string
 	vmPresent            bool
 	vmDeleted            bool
 	everHadRuntime       bool
@@ -698,35 +699,54 @@ func hasAllIPs(live []string, desired []string) bool {
 	return true
 }
 
-func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32) {
-	var desiredIPs []string
-	var desiredVCPU uint32
+func sameIPSet(a, b []string) bool {
+	return len(a) > 0 && len(b) > 0 && hasAllIPs(a, b) && hasAllIPs(b, a)
+}
+
+func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32, bool) {
+	var rtIPs []string
+	var rtVCPU uint32
 	if rt != nil {
-		desiredIPs = rt.desiredIPs
-		desiredVCPU = rt.desiredVCPU
+		rtIPs = rt.desiredIPs
+		rtVCPU = rt.desiredVCPU
 	}
-	if s.store != nil && (len(desiredIPs) == 0 || desiredVCPU == 0) {
+	var storeIPs []string
+	var storeVCPU uint32
+	if s.store != nil {
 		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
-			if len(desiredIPs) == 0 && (rt == nil || !rt.synthesizedStoreNICs) {
-				seen := make(map[string]bool, len(w.Spec.Nics))
-				for _, nic := range w.Spec.Nics {
-					if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
-						seen[nic.IpAddress] = true
-						desiredIPs = append(desiredIPs, nic.IpAddress)
-					}
+			seen := make(map[string]bool, len(w.Spec.Nics))
+			for _, nic := range w.Spec.Nics {
+				if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
+					seen[nic.IpAddress] = true
+					storeIPs = append(storeIPs, nic.IpAddress)
 				}
 			}
-			if desiredVCPU == 0 && w.Spec.Vcpu > 0 {
-				desiredVCPU = w.Spec.Vcpu
+			if w.Spec.Vcpu > 0 {
+				storeVCPU = w.Spec.Vcpu
 			}
 		}
 	}
-	return desiredIPs, desiredVCPU
+	if rt != nil && rt.synthesizedStoreNICs && sameIPSet(storeIPs, rt.synthesizedStoreIPs) {
+		storeIPs = nil
+	}
+	desiredIPs := rtIPs
+	if len(storeIPs) > 0 {
+		desiredIPs = storeIPs
+	}
+	desiredVCPU := rtVCPU
+	if storeVCPU > 0 {
+		desiredVCPU = storeVCPU
+	}
+	staleVMCallback := rt != nil &&
+		((len(storeIPs) > 0 && len(rtIPs) > 0 && !sameIPSet(storeIPs, rtIPs)) ||
+			(storeVCPU > 0 && rtVCPU > 0 && storeVCPU != rtVCPU))
+	return desiredIPs, desiredVCPU, staleVMCallback
 }
 
 func isVMIFailureSupersededByEntry(
 	rt *vmRuntimeState,
 	failDeletion bool,
+	staleVMCallback bool,
 	failKey string,
 	failName string,
 	failOwnerVMUID string,
@@ -749,14 +769,14 @@ func isVMIFailureSupersededByEntry(
 	if rt.vmUID != "" && entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID {
 		return entry.ownerVMUID == rt.vmUID
 	}
-	if rt.activeVMIUID != "" {
+	if !staleVMCallback && rt.activeVMIUID != "" {
 		if entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID {
 			return true
 		}
 		if failKey == rt.activeVMIUID && entry.uid != rt.activeVMIUID {
 			return false
 		}
-	} else if rt.activeVMIName != "" {
+	} else if !staleVMCallback && rt.activeVMIName != "" {
 		if entry.name == rt.activeVMIName && failName != rt.activeVMIName {
 			return true
 		}
@@ -874,6 +894,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	if desiredIPs := extractVMDesiredIPs(u); len(desiredIPs) > 0 {
 		rt.desiredIPs = desiredIPs
 		rt.synthesizedStoreNICs = false
+		rt.synthesizedStoreIPs = nil
 	}
 	rt.vmPresent = true
 	rt.vmDeleted = false
@@ -959,19 +980,19 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
-	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
+	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed {
 		if !hasActiveVMI {
 			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
 				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) ||
-				(rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
+				(!staleVMCallback && rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
 				supersededFailure = true
 			}
 		} else {
 			for _, entry := range rt.vmis {
 				if isVMIFailureSupersededByEntry(
-					rt, failDeletion, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, vmiSeq, wasEverActive,
+					rt, failDeletion, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, vmiSeq, wasEverActive,
 					desiredIPs, desiredVCPU, entry,
 				) {
 					supersededFailure = true
@@ -992,6 +1013,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 			s.mu.Lock()
 			if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {
 				curRT.synthesizedStoreNICs = true
+				curRT.synthesizedStoreIPs = append([]string(nil), vmiIPs...)
 			}
 			s.mu.Unlock()
 		}
@@ -1266,7 +1288,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
-	desiredIPs, desiredVCPU := s.desiredVMSpecLocked(tenant, vmName, rt)
+	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed && (hasActiveVMI || hasActivePods) {
 		if hasActiveVMI {
@@ -1301,7 +1323,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					continue
 				}
 				if isVMIFailureSupersededByEntry(
-					rt, failDeletion, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
+					rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
 					desiredIPs, desiredVCPU, entry,
 				) {
 					supersededFailure = true
@@ -1334,7 +1356,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					}
 					continue
 				}
-				if rt.activeVMIUID != "" && vmiUID != "" {
+				if !staleVMCallback && rt.activeVMIUID != "" && vmiUID != "" {
 					if entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID {
 						supersededFailure = true
 						break
