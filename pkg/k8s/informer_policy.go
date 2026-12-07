@@ -138,7 +138,7 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 		if meta, ok := rt.vmiMetaByKey[rt.activeVMIUID]; ok {
 			return runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
 		}
-		return true
+		return false
 	}
 	if rt.activeVMIName != "" {
 		if rt.staleActiveVMINames[rt.activeVMIName] {
@@ -154,7 +154,7 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 				return runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
 			}
 		}
-		return true
+		return false
 	}
 	return false
 }
