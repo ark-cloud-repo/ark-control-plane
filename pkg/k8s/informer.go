@@ -35,66 +35,6 @@ var (
 	gvrFluxKustomization = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
 )
 
-type vmiLiveEntry struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmiRuntimeMeta struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	liveIPs      []string
-}
-
-type launcherPodEntry struct {
-	uid          string
-	name         string
-	vmiUID       string
-	vmiName      string
-	ownerVMUID   string
-	vmGen        int64
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmRuntimeState struct {
-	ownerID              string
-	vmUID                string
-	vmGeneration         int64
-	activeVMIUID         string
-	activeVMIName        string
-	desiredIPs           []string
-	desiredVCPU          uint32
-	desiredMemoryMib     uint64
-	desiredImageRef      string
-	synthesizedStoreNICs bool
-	synthesizedStoreIPs  []string
-	vmPresent            bool
-	vmDeleted            bool
-	everHadRuntime       bool
-	nextRuntimeSeq       uint64
-	vmiSeqByKey          map[string]uint64
-	podSeqByKey          map[string]uint64
-	everActiveVMI        map[string]bool
-	everActivePod        map[string]bool
-	vmiMetaByKey         map[string]vmiRuntimeMeta
-	vmis                 map[string]vmiLiveEntry
-	launcherPods         map[string]launcherPodEntry
-}
-
 type ClusterSyncer struct {
 	client           dynamic.Interface
 	disc             discovery.DiscoveryInterface
@@ -512,16 +452,24 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	rt := s.vmRuntime[key]
 	if rt == nil {
 		rt = &vmRuntimeState{
-			ownerID:       vmName,
-			vmiSeqByKey:   make(map[string]uint64),
-			podSeqByKey:   make(map[string]uint64),
-			everActiveVMI: make(map[string]bool),
-			everActivePod: make(map[string]bool),
-			vmiMetaByKey:  make(map[string]vmiRuntimeMeta),
-			vmis:          make(map[string]vmiLiveEntry),
-			launcherPods:  make(map[string]launcherPodEntry),
+			ownerID:             vmName,
+			staleActiveVMIUIDs:  make(map[string]bool),
+			staleActiveVMINames: make(map[string]bool),
+			vmiSeqByKey:         make(map[string]uint64),
+			podSeqByKey:         make(map[string]uint64),
+			everActiveVMI:       make(map[string]bool),
+			everActivePod:       make(map[string]bool),
+			vmiMetaByKey:        make(map[string]vmiRuntimeMeta),
+			vmis:                make(map[string]vmiLiveEntry),
+			launcherPods:        make(map[string]launcherPodEntry),
 		}
 		s.vmRuntime[key] = rt
+	}
+	if rt.staleActiveVMIUIDs == nil {
+		rt.staleActiveVMIUIDs = make(map[string]bool)
+	}
+	if rt.staleActiveVMINames == nil {
+		rt.staleActiveVMINames = make(map[string]bool)
 	}
 	if rt.everActiveVMI == nil {
 		rt.everActiveVMI = make(map[string]bool)
@@ -683,43 +631,6 @@ func extractVMDesiredIPs(u *unstructured.Unstructured) []string {
 	return ips
 }
 
-func hasAllIPs(live []string, desired []string) bool {
-	if len(desired) == 0 || len(live) < len(desired) {
-		return false
-	}
-	liveSet := make(map[string]bool, len(live))
-	for _, ip := range live {
-		if ip != "" {
-			liveSet[ip] = true
-		}
-	}
-	for _, want := range desired {
-		if !liveSet[want] {
-			return false
-		}
-	}
-	return true
-}
-
-func sameIPSet(a, b []string) bool {
-	return len(a) > 0 && len(b) > 0 && hasAllIPs(a, b) && hasAllIPs(b, a)
-}
-
-func workloadSpecIPs(w *arkv1.Workload) []string {
-	if w == nil || w.Spec == nil {
-		return nil
-	}
-	var out []string
-	seen := make(map[string]bool, len(w.Spec.Nics))
-	for _, nic := range w.Spec.Nics {
-		if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
-			seen[nic.IpAddress] = true
-			out = append(out, nic.IpAddress)
-		}
-	}
-	return out
-}
-
 func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32, bool) {
 	var rtIPs []string
 	var rtVCPU uint32
@@ -735,8 +646,14 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 	var storeVCPU uint32
 	var storeMem uint64
 	var storeImg string
+	storeHasSpec := false
+	storeHasCommittedRev := false
+	storeHasZeroNICs := false
 	if s.store != nil {
 		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
+			storeHasSpec = true
+			storeHasCommittedRev = w.Revision != nil && strings.TrimSpace(w.Revision.Id) != ""
+			storeHasZeroNICs = len(w.Spec.Nics) == 0
 			storeIPs = workloadSpecIPs(w)
 			if w.Spec.Vcpu > 0 {
 				storeVCPU = w.Spec.Vcpu
@@ -749,11 +666,15 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 			}
 		}
 	}
-	if rt != nil && rt.synthesizedStoreNICs && sameIPSet(storeIPs, rt.synthesizedStoreIPs) {
+	synthesized := rt != nil && rt.synthesizedStoreNICs && sameIPSet(storeIPs, rt.synthesizedStoreIPs)
+	if synthesized {
 		storeIPs = nil
 	}
+	storeExplicitlyEmptyNICs := storeHasSpec && storeHasZeroNICs && !synthesized && (storeHasCommittedRev || (rt != nil && len(rt.desiredIPs) > 0))
 	desiredIPs := rtIPs
-	if len(storeIPs) > 0 {
+	if storeExplicitlyEmptyNICs {
+		desiredIPs = nil
+	} else if len(storeIPs) > 0 {
 		desiredIPs = storeIPs
 	}
 	desiredVCPU := rtVCPU
@@ -761,108 +682,12 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 		desiredVCPU = storeVCPU
 	}
 	staleVMCallback := rt != nil &&
-		((len(storeIPs) > 0 && len(rtIPs) > 0 && !sameIPSet(storeIPs, rtIPs)) ||
+		((storeExplicitlyEmptyNICs && len(rtIPs) > 0) ||
+			(len(storeIPs) > 0 && len(rtIPs) > 0 && !sameIPSet(storeIPs, rtIPs)) ||
 			(storeVCPU > 0 && rtVCPU > 0 && storeVCPU != rtVCPU) ||
 			(storeMem > 0 && rtMem > 0 && storeMem != rtMem) ||
 			(storeImg != "" && rtImg != "" && storeImg != rtImg))
 	return desiredIPs, desiredVCPU, staleVMCallback
-}
-
-func isVMIFailureSupersededByEntry(
-	rt *vmRuntimeState,
-	failDeletion bool,
-	staleVMCallback bool,
-	failKey string,
-	failName string,
-	failOwnerVMUID string,
-	failTime time.Time,
-	failGen int64,
-	failVCPU uint32,
-	failIPs []string,
-	failSeq uint64,
-	failEverActive bool,
-	desiredIPs []string,
-	desiredVCPU uint32,
-	entry vmiLiveEntry,
-) bool {
-	if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
-		return entry.creationTime.After(failTime)
-	}
-	if entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
-		return entry.vmGen > failGen
-	}
-	if rt.vmUID != "" && entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID {
-		return entry.ownerVMUID == rt.vmUID
-	}
-	if !staleVMCallback && rt.activeVMIUID != "" {
-		if entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID {
-			return true
-		}
-		if failKey == rt.activeVMIUID && entry.uid != rt.activeVMIUID {
-			return false
-		}
-	} else if !staleVMCallback && rt.activeVMIName != "" {
-		if entry.name == rt.activeVMIName && failName != rt.activeVMIName {
-			return true
-		}
-		if failName == rt.activeVMIName && entry.name != rt.activeVMIName {
-			return false
-		}
-	}
-	if len(desiredIPs) > 0 {
-		entryHealthyDesired := strings.EqualFold(entry.phase, "Running") && hasAllIPs(entry.liveIPs, desiredIPs)
-		failMatchesDesired := len(failIPs) > 0 && hasAllIPs(failIPs, desiredIPs)
-		if entryHealthyDesired && !failMatchesDesired {
-			return true
-		}
-		if failMatchesDesired && !entryHealthyDesired && !failEverActive {
-			return false
-		}
-	}
-	if desiredVCPU > 0 && entry.vcpu > 0 && failVCPU > 0 && entry.vcpu != failVCPU {
-		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU {
-			return true
-		}
-		if failVCPU == desiredVCPU && !failEverActive {
-			return false
-		}
-	}
-	if failEverActive {
-		return entry.seq > failSeq
-	}
-	if failDeletion && strings.EqualFold(entry.phase, "Running") &&
-		(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) &&
-		(desiredVCPU == 0 || entry.vcpu == 0 || entry.vcpu == desiredVCPU) {
-		return true
-	}
-	return false
-}
-
-func summarizeVMRuntimeLocked(rt *vmRuntimeState) (hasActiveVMI bool, aggStatus arkv1.WorkloadStatus, aggDetail string, hasActivePods bool, aggIPs []string) {
-	aggStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_PROVISIONING
-	aggDetail = "Provisioning"
-	seen := make(map[string]bool)
-	addIPs := func(ips []string) {
-		for _, ip := range ips {
-			if ip != "" && !seen[ip] {
-				seen[ip] = true
-				aggIPs = append(aggIPs, ip)
-			}
-		}
-	}
-	for _, entry := range rt.vmis {
-		hasActiveVMI = true
-		if strings.EqualFold(entry.phase, "Running") {
-			aggStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
-			aggDetail = "Healthy"
-		}
-		addIPs(entry.liveIPs)
-	}
-	for _, entry := range rt.launcherPods {
-		hasActivePods = true
-		addIPs(entry.liveIPs)
-	}
-	return
 }
 
 func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
@@ -927,7 +752,12 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	storeDiffersFromIncoming := false
 	if prev != nil && prev.Spec != nil && !prevIsSynthesized {
 		prevIPs := workloadSpecIPs(prev)
+		prevCommittedRev := prev.Revision != nil && strings.TrimSpace(prev.Revision.Id) != ""
+		prevZeroNICs := len(prev.Spec.Nics) == 0
+		incomingHasNICs := len(eventIPs) > 0 || len(w.Spec.Nics) > 0
 		if (len(prevIPs) > 0 && len(eventIPs) > 0 && !sameIPSet(prevIPs, eventIPs)) ||
+			(prevZeroNICs && incomingHasNICs && (prevCommittedRev || (rtExisting != nil && len(rtExisting.desiredIPs) > 0))) ||
+			(!prevZeroNICs && len(w.Spec.Nics) == 0 && len(eventIPs) == 0 && prevCommittedRev) ||
 			(prev.Spec.Vcpu > 0 && vcpu > 0 && prev.Spec.Vcpu != vcpu) ||
 			(prev.Spec.MemoryMib > 0 && memMib > 0 && prev.Spec.MemoryMib != memMib) ||
 			(prev.Spec.ImageRef != "" && imgRef != "" && prev.Spec.ImageRef != imgRef) {
@@ -946,9 +776,34 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	sameUID := rt.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rt.vmUID
 	skipOlderRTUpdate := sameUID && rt.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rt.vmGeneration
 	if !skipOlderRTUpdate {
+		prevActiveUID := rt.activeVMIUID
+		prevActiveName := rt.activeVMIName
+		ipsChanged := (len(eventIPs) > 0 && len(rt.desiredIPs) > 0 && !sameIPSet(eventIPs, rt.desiredIPs)) ||
+			(len(eventIPs) == 0 && len(rt.desiredIPs) > 0 && !preserveExistingSpec)
+		templateChanged := rt.vmPresent && sameUID &&
+			((u.GetGeneration() > 0 && rt.vmGeneration > 0 && u.GetGeneration() > rt.vmGeneration) ||
+				ipsChanged ||
+				(vcpu > 0 && rt.desiredVCPU > 0 && vcpu != rt.desiredVCPU) ||
+				(memMib > 0 && rt.desiredMemoryMib > 0 && memMib != rt.desiredMemoryMib) ||
+				(imgRef != "" && rt.desiredImageRef != "" && imgRef != rt.desiredImageRef))
+		newActiveUID, newActiveName := extractVMActiveVMIIdentity(u)
+		if templateChanged {
+			if prevActiveUID != "" {
+				rt.staleActiveVMIUIDs[prevActiveUID] = true
+			}
+			if prevActiveName != "" {
+				rt.staleActiveVMINames[prevActiveName] = true
+			}
+		}
+		if newActiveUID != "" && newActiveUID != prevActiveUID {
+			delete(rt.staleActiveVMIUIDs, newActiveUID)
+		}
+		if newActiveName != "" && newActiveName != prevActiveName {
+			delete(rt.staleActiveVMINames, newActiveName)
+		}
 		rt.vmUID = string(u.GetUID())
 		rt.vmGeneration = u.GetGeneration()
-		rt.activeVMIUID, rt.activeVMIName = extractVMActiveVMIIdentity(u)
+		rt.activeVMIUID, rt.activeVMIName = newActiveUID, newActiveName
 		if vcpu > 0 {
 			rt.desiredVCPU = vcpu
 		}
@@ -964,6 +819,8 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 				rt.synthesizedStoreNICs = false
 				rt.synthesizedStoreIPs = nil
 			}
+		} else if !preserveExistingSpec {
+			rt.desiredIPs = nil
 		}
 	}
 	rt.vmPresent = true
@@ -1051,12 +908,13 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
 	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
+	allowSynthesizeNICs := !staleVMCallback && len(desiredIPs) == 0 && len(rt.desiredIPs) == 0
 	supersededFailure := false
 	if isFailed {
 		if !hasActiveVMI {
 			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
 				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) ||
-				(!staleVMCallback && rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
+				(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) && rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
 				supersededFailure = true
 			}
 		} else {
@@ -1079,7 +937,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	s.mu.Unlock()
 
 	if !isTerminal && len(vmiIPs) > 0 {
-		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs); synthesized {
+		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs, allowSynthesizeNICs); synthesized {
 			s.mu.Lock()
 			if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {
 				curRT.synthesizedStoreNICs = true
@@ -1172,7 +1030,7 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 	}
 }
 
-func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string) bool {
+func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string, allowSynthesizeNICs bool) bool {
 	if s.store == nil {
 		return false
 	}
@@ -1189,8 +1047,9 @@ func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiI
 	if cur.Spec == nil {
 		cur.Spec = &arkv1.WorkloadSpec{}
 	}
+	hasCommittedRev := cur.Revision != nil && strings.TrimSpace(cur.Revision.Id) != ""
 	synthesized := false
-	if len(cur.Spec.Nics) == 0 {
+	if allowSynthesizeNICs && !hasCommittedRev && len(cur.Spec.Nics) == 0 {
 		synthesized = true
 		for idx, ip := range vmiIPs {
 			nicName := fmt.Sprintf("eth%d", idx)
@@ -1426,8 +1285,9 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					}
 					continue
 				}
-				if !staleVMCallback && rt.activeVMIUID != "" && vmiUID != "" {
-					if entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID {
+				if isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) && rt.activeVMIUID != "" && vmiUID != "" {
+					if entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID &&
+						(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) {
 						supersededFailure = true
 						break
 					}
@@ -1545,88 +1405,6 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 			StatusDetail: aggDetail,
 			LiveIPs:      aggIPs,
 		})
-	}
-}
-
-func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload, preserveExistingSpec bool, prevSynthesizedNICs bool) {
-	if store == nil || w == nil {
-		return
-	}
-	prev, ok := store.GetWorkload(w.TenantId, w.Name)
-	if !ok || prev == nil {
-		return
-	}
-	if w.Revision == nil && prev.Revision != nil {
-		w.Revision = prev.Revision
-	}
-	if w.Telemetry == nil && prev.Telemetry != nil {
-		w.Telemetry = prev.Telemetry
-	}
-	if w.NodeName == "" && prev.NodeName != "" {
-		w.NodeName = prev.NodeName
-	}
-	if (w.CreatedAt == nil || w.CreatedAt.AsTime().IsZero()) && prev.CreatedAt != nil {
-		w.CreatedAt = prev.CreatedAt
-	}
-	hasCommittedRev := prev.Revision != nil && strings.TrimSpace(prev.Revision.Id) != ""
-	keepCommittedSpec := hasCommittedRev || preserveExistingSpec
-	if w.Relations == nil && prev.Relations != nil {
-		w.Relations = &arkv1.ResourceRelations{}
-	}
-	if w.Relations != nil && prev.Relations != nil {
-		if prev.Relations.VpcId != "" && (keepCommittedSpec || w.Relations.VpcId == "") {
-			w.Relations.VpcId = prev.Relations.VpcId
-		}
-		if prev.Relations.SubnetId != "" && (keepCommittedSpec || w.Relations.SubnetId == "") {
-			w.Relations.SubnetId = prev.Relations.SubnetId
-		}
-		if w.Relations.NodeId == "" && prev.Relations.NodeId != "" {
-			w.Relations.NodeId = prev.Relations.NodeId
-		}
-	}
-	if w.Spec == nil && prev.Spec != nil {
-		w.Spec = &arkv1.WorkloadSpec{}
-	}
-	if w.Spec != nil && prev.Spec != nil {
-		if keepCommittedSpec {
-			if prev.Spec.Vcpu > 0 {
-				w.Spec.Vcpu = prev.Spec.Vcpu
-			}
-			if prev.Spec.MemoryMib > 0 {
-				w.Spec.MemoryMib = prev.Spec.MemoryMib
-			}
-			if prev.Spec.ImageRef != "" {
-				w.Spec.ImageRef = prev.Spec.ImageRef
-			}
-			if prev.Spec.GpuProfile != "" {
-				w.Spec.GpuProfile = prev.Spec.GpuProfile
-			}
-			if !prevSynthesizedNICs && len(prev.Spec.Nics) > 0 {
-				w.Spec.Nics = prev.Spec.Nics
-			}
-			if len(prev.Spec.Volumes) > 0 {
-				w.Spec.Volumes = prev.Spec.Volumes
-			}
-			return
-		}
-		if w.Spec.Vcpu == 0 && prev.Spec.Vcpu > 0 {
-			w.Spec.Vcpu = prev.Spec.Vcpu
-		}
-		if w.Spec.MemoryMib == 0 && prev.Spec.MemoryMib > 0 {
-			w.Spec.MemoryMib = prev.Spec.MemoryMib
-		}
-		if w.Spec.ImageRef == "" && prev.Spec.ImageRef != "" {
-			w.Spec.ImageRef = prev.Spec.ImageRef
-		}
-		if w.Spec.GpuProfile == "" {
-			w.Spec.GpuProfile = prev.Spec.GpuProfile
-		}
-		if !prevSynthesizedNICs && len(w.Spec.Nics) == 0 && len(prev.Spec.Nics) > 0 {
-			w.Spec.Nics = prev.Spec.Nics
-		}
-		if len(w.Spec.Volumes) == 0 && len(prev.Spec.Volumes) > 0 {
-			w.Spec.Volumes = prev.Spec.Volumes
-		}
 	}
 }
 
