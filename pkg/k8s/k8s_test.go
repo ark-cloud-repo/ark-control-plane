@@ -217,13 +217,15 @@ func TestK8sLeaseAcquireReleaseAndExpiredTakeover(t *testing.T) {
 func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 	scheme := runtime.NewScheme()
 	gvrToListKind := map[schema.GroupVersionResource]string{
-		gvrVM:           "VirtualMachineList",
-		gvrPod:          "PodList",
-		gvrVpc:          "VpcList",
-		gvrSubnet:       "SubnetList",
-		gvrPVC:          "PersistentVolumeClaimList",
-		gvrNode:         "NodeList",
-		gvrStorageClass: "StorageClassList",
+		gvrVM:                "VirtualMachineList",
+		gvrVMI:               "VirtualMachineInstanceList",
+		gvrPod:               "PodList",
+		gvrVpc:               "VpcList",
+		gvrSubnet:            "SubnetList",
+		gvrPVC:               "PersistentVolumeClaimList",
+		gvrNode:              "NodeList",
+		gvrStorageClass:      "StorageClassList",
+		gvrFluxKustomization: "KustomizationList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
