@@ -1242,3 +1242,216 @@ func TestInformerLateVMStatusEventPreservesCommittedSpecAndDetectsVMIFailure(t *
 		}
 	}
 }
+
+func TestClusterSyncerLateVMStatusDoesNotResurrectRemovedLastNIC(t *testing.T) {
+	sameTime := time.Date(2026, 12, 7, 10, 15, 0, 0, time.UTC)
+
+	for _, withRevision := range []bool{true, false} {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmOld := makeGenerationTestVMManifest("vm-nic-removed", "10.20.9.50")
+		_ = unstructured.SetNestedField(vmOld.Object, "uid-old", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmOld.Object, "vmi-old", "status", "vmiName")
+		syncer.HandleVMUpsert(vmOld)
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-nic-removed", "Running", "10.20.9.50", &sameTime))
+
+		var rev *arkv1.RevisionRef
+		if withRevision {
+			rev = &arkv1.RevisionRef{Id: "rev-2"}
+		}
+		store.UpsertWorkload(&arkv1.Workload{
+			Id:       "vm-nic-removed",
+			TenantId: "prod-core",
+			Name:     "vm-nic-removed",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Revision: rev,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageRef:  "ubuntu:24.04",
+				Nics:      nil,
+			},
+			Relations: &arkv1.ResourceRelations{
+				VpcId:    "vpc-core",
+				SubnetId: "",
+			},
+		})
+
+		vmLate := makeGenerationTestVMManifest("vm-nic-removed", "10.20.9.50")
+		_ = unstructured.SetNestedField(vmLate.Object, "uid-old", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmLate.Object, "vmi-old", "status", "vmiName")
+		_ = unstructured.SetNestedField(vmLate.Object, "Running", "status", "printableStatus")
+		syncer.HandleVMUpsert(vmLate)
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-nic-removed", "Running", "10.20.9.50", &sameTime))
+
+		gotW, ok := store.GetWorkload("prod-core", "vm-nic-removed")
+		if !ok || gotW == nil || gotW.Spec == nil {
+			t.Fatalf("withRevision=%v: expected workload in store, got %+v", withRevision, gotW)
+		}
+		if len(gotW.Spec.Nics) != 0 {
+			t.Fatalf("withRevision=%v: late VM/VMI status resurrected removed last NIC: got %+v", withRevision, gotW.Spec.Nics)
+		}
+		if gotW.Relations != nil && gotW.Relations.SubnetId != "" {
+			t.Fatalf("withRevision=%v: late VM status resurrected removed subnet relation %q", withRevision, gotW.Relations.SubnetId)
+		}
+		if withRevision && (gotW.Revision == nil || gotW.Revision.Id != "rev-2") {
+			t.Fatalf("withRevision=%v: expected revision rev-2 preserved, got %+v", withRevision, gotW.Revision)
+		}
+
+		vmAppliedEmpty := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kubevirt.io/v1",
+			"kind":       "VirtualMachine",
+			"metadata": map[string]any{
+				"name":       "vm-nic-removed",
+				"namespace":  "prod-core",
+				"uid":        "uid-vm-nic-removed",
+				"generation": int64(2),
+			},
+			"spec": map[string]any{
+				"vcpu":       int64(2),
+				"memory_mib": int64(2048),
+				"image_ref":  "ubuntu:24.04",
+				"nics":       []any{},
+			},
+		}}
+		syncer.HandleVMUpsert(vmAppliedEmpty)
+		gotAfter, ok := store.GetWorkload("prod-core", "vm-nic-removed")
+		if !ok || gotAfter == nil || gotAfter.Spec == nil || len(gotAfter.Spec.Nics) != 0 {
+			t.Fatalf("withRevision=%v: expected nics to remain empty after K8s VM applied empty nics, got %+v", withRevision, gotAfter)
+		}
+	}
+}
+
+func TestClusterSyncerUpdatedVMWithStaleActiveVMIUIDEmitsNewVMIFailure(t *testing.T) {
+	sameTime := time.Date(2026, 12, 7, 10, 30, 0, 0, time.UTC)
+
+	for _, coldStart := range []bool{false, true} {
+		for _, vmGen := range []int64{0, 2} {
+			for _, failIP := range []string{"10.20.9.91", ""} {
+				store := cache.NewStore(true)
+				syncer := NewClusterSyncer(nil, store, "prod-core")
+				obs := &recordedInformerObs{}
+				syncer.SetBatchObserver(obs)
+
+				if !coldStart {
+					vmOld := makeGenerationTestVMManifest("vm-stale-ptr", "10.20.9.90")
+					if vmGen > 0 {
+						vmOld.SetGeneration(1)
+					}
+					_ = unstructured.SetNestedField(vmOld.Object, "uid-old", "status", "vmiUID")
+					_ = unstructured.SetNestedField(vmOld.Object, "vmi-old", "status", "vmiName")
+					syncer.HandleVMUpsert(vmOld)
+				}
+				syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-stale-ptr", "Running", "10.20.9.90", &sameTime))
+
+				store.UpsertWorkload(&arkv1.Workload{
+					Id:       "vm-stale-ptr",
+					TenantId: "prod-core",
+					Name:     "vm-stale-ptr",
+					Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+					Revision: &arkv1.RevisionRef{Id: "rev-2"},
+					Spec: &arkv1.WorkloadSpec{
+						Vcpu:      2,
+						MemoryMib: 2048,
+						ImageRef:  "ubuntu:24.04",
+						Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.91"}},
+					},
+				})
+
+				vmUpdated := makeGenerationTestVMManifest("vm-stale-ptr", "10.20.9.91")
+				if vmGen > 0 {
+					vmUpdated.SetGeneration(vmGen)
+				}
+				_ = unstructured.SetNestedField(vmUpdated.Object, "uid-old", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vmUpdated.Object, "vmi-old", "status", "vmiName")
+				syncer.HandleVMUpsert(vmUpdated)
+
+				syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-new", "vm-stale-ptr", "Failed", failIP, &sameTime))
+
+				foundDegraded := false
+				for _, o := range obs.snapshot() {
+					if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+						foundDegraded = true
+						break
+					}
+				}
+				if !foundDegraded {
+					t.Fatalf("coldStart=%v vmGen=%d failIP=%q: expected DEGRADED/Failed for vmi-new despite stale status.vmiUID=uid-old on updated VM, got %+v", coldStart, vmGen, failIP, obs.snapshot())
+				}
+			}
+		}
+	}
+
+	storeMem := cache.NewStore(true)
+	syncerMem := NewClusterSyncer(nil, storeMem, "prod-core")
+	obsMem := &recordedInformerObs{}
+	syncerMem.SetBatchObserver(obsMem)
+
+	vmMemOld := makeGenerationTestVMManifest("vm-mem-bump", "10.20.9.90")
+	vmMemOld.SetGeneration(1)
+	_ = unstructured.SetNestedField(vmMemOld.Object, "uid-old", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmMemOld.Object, "vmi-old", "status", "vmiName")
+	syncerMem.HandleVMUpsert(vmMemOld)
+	syncerMem.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-mem-bump", "Running", "10.20.9.90", &sameTime))
+
+	storeMem.UpsertWorkload(&arkv1.Workload{
+		Id:       "vm-mem-bump",
+		TenantId: "prod-core",
+		Name:     "vm-mem-bump",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Revision: &arkv1.RevisionRef{Id: "rev-2"},
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 4096,
+			ImageRef:  "ubuntu:24.04",
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.90"}},
+		},
+	})
+
+	vmMemUpdated := makeGenerationTestVMManifest("vm-mem-bump", "10.20.9.90")
+	vmMemUpdated.SetGeneration(2)
+	_ = unstructured.SetNestedField(vmMemUpdated.Object, int64(4096), "spec", "memory_mib")
+	_ = unstructured.SetNestedField(vmMemUpdated.Object, "uid-old", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmMemUpdated.Object, "vmi-old", "status", "vmiName")
+	syncerMem.HandleVMUpsert(vmMemUpdated)
+	syncerMem.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-new", "vm-mem-bump", "Failed", "10.20.9.90", &sameTime))
+
+	memDegraded := false
+	for _, o := range obsMem.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+			memDegraded = true
+			break
+		}
+	}
+	if !memDegraded {
+		t.Fatalf("expected DEGRADED/Failed for vmi-new after memory bump with stale status.vmiUID=uid-old, got %+v", obsMem.snapshot())
+	}
+
+	storeRev := cache.NewStore(true)
+	syncerRev := NewClusterSyncer(nil, storeRev, "prod-core")
+	obsRev := &recordedInformerObs{}
+	syncerRev.SetBatchObserver(obsRev)
+
+	vmRevOld := makeGenerationTestVMManifest("vm-stale-ptr-rev", "10.20.9.90")
+	_ = unstructured.SetNestedField(vmRevOld.Object, "uid-old", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmRevOld.Object, "vmi-old", "status", "vmiName")
+	syncerRev.HandleVMUpsert(vmRevOld)
+	syncerRev.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-stale-ptr-rev", "Running", "10.20.9.90", &sameTime))
+
+	vmRevUpdated := makeGenerationTestVMManifest("vm-stale-ptr-rev", "10.20.9.91")
+	_ = unstructured.SetNestedField(vmRevUpdated.Object, "uid-old", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmRevUpdated.Object, "vmi-old", "status", "vmiName")
+	syncerRev.HandleVMUpsert(vmRevUpdated)
+
+	syncerRev.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-new", "vm-stale-ptr-rev", "Running", "10.20.9.91", &sameTime))
+	syncerRev.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-stale-ptr-rev", "Failed", "10.20.9.90", &sameTime))
+
+	for i, o := range obsRev.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("reverse order obs[%d]: unexpected DEGRADED when stale vmi-old fails after healthy vmi-new: %+v", i, o)
+		}
+	}
+}
