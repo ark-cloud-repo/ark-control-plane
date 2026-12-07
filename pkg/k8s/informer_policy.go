@@ -108,7 +108,7 @@ func workloadSpecIPs(w *arkv1.Workload) []string {
 }
 
 func runtimeTargetMatches(rt *vmRuntimeState, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
-	if rt != nil && rt.vmGeneration > 0 && vmGen > 0 && vmGen < rt.vmGeneration {
+	if rt != nil && rt.vmGeneration > 0 && vmGen < rt.vmGeneration {
 		return false
 	}
 	if len(desiredIPs) > 0 && !hasAllIPs(liveIPs, desiredIPs) {
@@ -182,6 +182,14 @@ func isVMIFailureSupersededByEntry(
 	if entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
 		return entry.vmGen > failGen
 	}
+	if rt != nil && rt.vmGeneration > 0 {
+		if failGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
+			return false
+		}
+		if entry.vmGen >= rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
+			return true
+		}
+	}
 	if rt != nil && rt.vmUID != "" && entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID {
 		return entry.ownerVMUID == rt.vmUID
 	}
@@ -203,7 +211,7 @@ func isVMIFailureSupersededByEntry(
 		}
 	}
 	if len(desiredIPs) > 0 {
-		entryHealthyDesired := strings.EqualFold(entry.phase, "Running") && hasAllIPs(entry.liveIPs, desiredIPs)
+		entryHealthyDesired := strings.EqualFold(entry.phase, "Running") && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU)
 		failMatchesDesired := len(failIPs) > 0 && hasAllIPs(failIPs, desiredIPs)
 		if entryHealthyDesired && !failMatchesDesired {
 			return true
@@ -213,7 +221,7 @@ func isVMIFailureSupersededByEntry(
 		}
 	}
 	if desiredVCPU > 0 && entry.vcpu > 0 && failVCPU > 0 && entry.vcpu != failVCPU {
-		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU {
+		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU && (rt == nil || rt.vmGeneration == 0 || entry.vmGen >= rt.vmGeneration) {
 			return true
 		}
 		if failVCPU == desiredVCPU && !failEverActive {
@@ -223,9 +231,7 @@ func isVMIFailureSupersededByEntry(
 	if failEverActive {
 		return entry.seq > failSeq
 	}
-	if failDeletion && strings.EqualFold(entry.phase, "Running") &&
-		(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) &&
-		(desiredVCPU == 0 || entry.vcpu == 0 || entry.vcpu == desiredVCPU) {
+	if failDeletion && strings.EqualFold(entry.phase, "Running") && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) {
 		return true
 	}
 	return false
