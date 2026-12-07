@@ -913,8 +913,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	if isFailed {
 		if !hasActiveVMI {
 			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
-				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) ||
-				(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) && rt.activeVMIUID != "" && vmiKey != rt.activeVMIUID) {
+				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) {
 				supersededFailure = true
 			}
 		} else {
