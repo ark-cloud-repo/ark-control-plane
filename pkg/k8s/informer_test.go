@@ -1455,3 +1455,102 @@ func TestClusterSyncerUpdatedVMWithStaleActiveVMIUIDEmitsNewVMIFailure(t *testin
 		}
 	}
 }
+
+func TestClusterSyncerRestartUnobservedActiveVMIUIDEmitsFirstNewVMIFailure(t *testing.T) {
+	sameTime := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+
+	for _, vmGen := range []int64{0, 2} {
+		for _, failIP := range []string{"10.20.9.91", ""} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			vm := makeGenerationTestVMManifest("vm-restart-uid", "10.20.9.91")
+			_ = unstructured.SetNestedField(vm.Object, "vm-restart-uid-uid", "metadata", "uid")
+			if vmGen > 0 {
+				vm.SetGeneration(vmGen)
+			}
+			_ = unstructured.SetNestedField(vm.Object, "uid-old", "status", "vmiUID")
+			_ = unstructured.SetNestedField(vm.Object, "vmi-old", "status", "vmiName")
+			syncer.HandleVMUpsert(vm)
+
+			vmiNew := makeGenerationTestVMI("vmi-new", "uid-new", "vm-restart-uid", "Failed", failIP, &sameTime)
+			if vmGen > 0 {
+				_ = unstructured.SetNestedField(vmiNew.Object, map[string]any{
+					"vm.kubevirt.io/name":       "vm-restart-uid",
+					"kubevirt.io/vm-generation": "2",
+				}, "metadata", "labels")
+			}
+			_ = unstructured.SetNestedSlice(vmiNew.Object, []any{
+				map[string]any{"kind": "VirtualMachine", "name": "vm-restart-uid", "uid": "vm-restart-uid-uid"},
+			}, "metadata", "ownerReferences")
+			syncer.HandleVMIUpsert(vmiNew)
+
+			foundDegraded := false
+			for _, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundDegraded = true
+					break
+				}
+			}
+			if !foundDegraded {
+				t.Fatalf("vmGen=%d failIP=%q: expected DEGRADED/Failed for new VMI when VM status.vmiUID=uid-old is unobserved after restart, got %+v", vmGen, failIP, obs.snapshot())
+			}
+		}
+	}
+
+	storeDel := cache.NewStore(true)
+	syncerDel := NewClusterSyncer(nil, storeDel, "prod-core")
+	obsDel := &recordedInformerObs{}
+	syncerDel.SetBatchObserver(obsDel)
+
+	vmDel := makeGenerationTestVMManifest("vm-deleted-old", "10.20.9.92")
+	_ = unstructured.SetNestedField(vmDel.Object, "uid-old-del", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmDel.Object, "vmi-old-del", "status", "vmiName")
+	syncerDel.HandleVMUpsert(vmDel)
+	vmiOldDel := makeGenerationTestVMI("vmi-old-del", "uid-old-del", "vm-deleted-old", "Running", "10.20.9.92", &sameTime)
+	syncerDel.HandleVMIUpsert(vmiOldDel)
+	syncerDel.HandleVMIDelete(vmiOldDel)
+	syncerDel.HandleVMIUpsert(makeGenerationTestVMI("vmi-new-del", "uid-new-del", "vm-deleted-old", "Failed", "10.20.9.92", &sameTime))
+
+	foundDelDegraded := false
+	for _, o := range obsDel.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+			foundDelDegraded = true
+			break
+		}
+	}
+	if !foundDelDegraded {
+		t.Fatalf("expected DEGRADED/Failed when previous active VMI was deleted and replacement failed, got %+v", obsDel.snapshot())
+	}
+
+	storeNeg := cache.NewStore(true)
+	syncerNeg := NewClusterSyncer(nil, storeNeg, "prod-core")
+	obsNeg := &recordedInformerObs{}
+	syncerNeg.SetBatchObserver(obsNeg)
+
+	vmNeg := makeGenerationTestVMManifest("vm-neg-ctrls", "10.20.9.93")
+	_ = unstructured.SetNestedField(vmNeg.Object, "uid-vm-current", "metadata", "uid")
+	vmNeg.SetGeneration(2)
+	syncerNeg.HandleVMUpsert(vmNeg)
+
+	vmiLowerGen := makeGenerationTestVMI("vmi-old-gen", "uid-old-gen", "vm-neg-ctrls", "Failed", "10.20.9.93", &sameTime)
+	_ = unstructured.SetNestedField(vmiLowerGen.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-neg-ctrls",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerNeg.HandleVMIUpsert(vmiLowerGen)
+
+	vmiOtherOwner := makeGenerationTestVMI("vmi-other-owner", "uid-other-owner", "vm-neg-ctrls", "Failed", "10.20.9.93", &sameTime)
+	_ = unstructured.SetNestedSlice(vmiOtherOwner.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-neg-ctrls", "uid": "uid-vm-stale"},
+	}, "metadata", "ownerReferences")
+	syncerNeg.HandleVMIUpsert(vmiOtherOwner)
+
+	for i, o := range obsNeg.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("neg obs[%d]: unexpected DEGRADED for lower-gen/other-owner VMI without active VMI: %+v", i, o)
+		}
+	}
+}
