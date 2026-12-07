@@ -107,7 +107,10 @@ func workloadSpecIPs(w *arkv1.Workload) []string {
 	return out
 }
 
-func runtimeTargetMatches(rt *vmRuntimeState, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
+func runtimeTargetMatches(rt *vmRuntimeState, ownerVMUID string, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
+	if rt != nil && rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
+		return false
+	}
 	if rt != nil && rt.vmGeneration > 0 && vmGen > 0 && vmGen < rt.vmGeneration {
 		return false
 	}
@@ -121,7 +124,7 @@ func runtimeTargetMatches(rt *vmRuntimeState, vmGen int64, liveIPs []string, vcp
 }
 
 func entryMatchesDesiredTarget(rt *vmRuntimeState, entry vmiLiveEntry, desiredIPs []string, desiredVCPU uint32) bool {
-	return runtimeTargetMatches(rt, entry.vmGen, entry.liveIPs, entry.vcpu, desiredIPs, desiredVCPU)
+	return runtimeTargetMatches(rt, entry.ownerVMUID, entry.vmGen, entry.liveIPs, entry.vcpu, desiredIPs, desiredVCPU)
 }
 
 func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, desiredIPs []string, desiredVCPU uint32) bool {
@@ -136,11 +139,11 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 			return entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU)
 		}
 		if meta, ok := rt.vmiMetaByKey[rt.activeVMIUID]; ok {
-			return runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
+			return runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
 		}
 		for _, pod := range rt.launcherPods {
 			if pod.vmiUID == rt.activeVMIUID && strings.EqualFold(pod.phase, "Running") &&
-				runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
+				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
 				return true
 			}
 		}
@@ -156,13 +159,13 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 			}
 		}
 		for _, meta := range rt.vmiMetaByKey {
-			if meta.name == rt.activeVMIName && runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU) {
+			if meta.name == rt.activeVMIName && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU) {
 				return true
 			}
 		}
 		for _, pod := range rt.launcherPods {
 			if pod.vmiName == rt.activeVMIName && strings.EqualFold(pod.phase, "Running") &&
-				runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
+				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
 				return true
 			}
 		}
@@ -188,10 +191,21 @@ func isVMIFailureSupersededByEntry(
 	desiredVCPU uint32,
 	entry vmiLiveEntry,
 ) bool {
-	if entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
+	if rt != nil && rt.vmUID != "" {
+		if entry.ownerVMUID != "" && entry.ownerVMUID != rt.vmUID {
+			return false
+		}
+		if failOwnerVMUID != "" && failOwnerVMUID != rt.vmUID && entry.ownerVMUID == rt.vmUID {
+			return true
+		}
+	}
+	differentOwners := entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID
+	failFromOtherVM := rt != nil && rt.vmUID != "" && failOwnerVMUID != "" && failOwnerVMUID != rt.vmUID
+	sameOwnerScope := !differentOwners && !failFromOtherVM
+	if sameOwnerScope && entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
 		return entry.vmGen > failGen
 	}
-	if rt != nil && rt.vmGeneration > 0 {
+	if sameOwnerScope && rt != nil && rt.vmGeneration > 0 {
 		if failGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
 			return false
 		}
@@ -202,8 +216,11 @@ func isVMIFailureSupersededByEntry(
 			return false
 		}
 	}
-	if rt != nil && rt.vmUID != "" && entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID {
-		return entry.ownerVMUID == rt.vmUID
+	if differentOwners {
+		if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
+			return entry.creationTime.After(failTime)
+		}
+		return false
 	}
 	if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
 		return entry.creationTime.After(failTime)
