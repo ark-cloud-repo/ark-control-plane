@@ -70,6 +70,14 @@ func isLauncherPodFailureSupersededByPod(
 		if entryOwnerUnverifiedAgainstRT && rt != nil && rt.vmGeneration > 0 && entry.vmGen > rt.vmGeneration {
 			return false
 		}
+		if entryOwnerUnverifiedAgainstRT && ownerVMUID == rt.vmUID &&
+			(rt.vmGeneration == 0 || podGen >= rt.vmGeneration) {
+			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
+				((rt.activeVMIUID != "" && vmiUID != "" && entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID) ||
+					(rt.activeVMIUID == "" && rt.activeVMIName != "" && ownerVMIName != "" && entry.vmiName == rt.activeVMIName && ownerVMIName != rt.activeVMIName))) {
+				return false
+			}
+		}
 		if entry.ownerVMUID == "" && ownerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
 			entry.vmGen == rt.vmGeneration && podGen > 0 && podGen < rt.vmGeneration {
 			return true
@@ -187,6 +195,14 @@ func isVMIFailureSupersededByLauncherPod(
 		}
 		if podOwnerUnverifiedAgainstRT && rt != nil && rt.vmGeneration > 0 && pod.vmGen > rt.vmGeneration {
 			return false
+		}
+		if podOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID &&
+			(rt.vmGeneration == 0 || failGen >= rt.vmGeneration) {
+			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
+				((rt.activeVMIUID != "" && pod.vmiUID == rt.activeVMIUID && failVMIKey != rt.activeVMIUID) ||
+					(rt.activeVMIUID == "" && rt.activeVMIName != "" && pod.vmiName == rt.activeVMIName && failVMIName != rt.activeVMIName))) {
+				return false
+			}
 		}
 		if pod.ownerVMUID == "" && failOwnerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
 			pod.vmGen == rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
