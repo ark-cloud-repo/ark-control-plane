@@ -1052,3 +1052,80 @@ func TestInformerSoleCurrentVMIFailedWithDeletionTimestampTriggersRollback(t *te
 		}
 	})
 }
+
+func TestInformerUsesUpdatedStoreTargetWhenVMCallbackLags(t *testing.T) {
+	sameTime := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	for _, failIP := range []string{"10.20.9.81", ""} {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmOld := makeGenerationTestVMManifest("vm-store-lag", "10.20.9.80")
+		_ = unstructured.SetNestedField(vmOld.Object, "uid-old", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmOld.Object, "vmi-old", "status", "vmiName")
+		syncer.HandleVMUpsert(vmOld)
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-store-lag", "Running", "10.20.9.80", &sameTime))
+
+		store.UpsertWorkload(&arkv1.Workload{
+			Id:       "vm-store-lag",
+			TenantId: "prod-core",
+			Name:     "vm-store-lag",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageRef:  "ubuntu:24.04",
+				Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.81"}},
+			},
+		})
+
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-new", "vm-store-lag", "Failed", failIP, &sameTime))
+
+		foundDegraded := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				foundDegraded = true
+				break
+			}
+		}
+		if !foundDegraded {
+			t.Fatalf("failIP=%q: expected DEGRADED/Failed when store has new target IP 10.20.9.81 while VM callback lags at 10.20.9.80, got %+v", failIP, obs.snapshot())
+		}
+	}
+
+	t.Run("normal_reverse_order_suppression_when_store_updated", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmOld := makeGenerationTestVMManifest("vm-store-lag-ok", "10.20.9.80")
+		_ = unstructured.SetNestedField(vmOld.Object, "uid-old-ok", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmOld.Object, "vmi-old-ok", "status", "vmiName")
+		syncer.HandleVMUpsert(vmOld)
+
+		store.UpsertWorkload(&arkv1.Workload{
+			Id:       "vm-store-lag-ok",
+			TenantId: "prod-core",
+			Name:     "vm-store-lag-ok",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageRef:  "ubuntu:24.04",
+				Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.81"}},
+			},
+		})
+
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new-ok", "uid-new-ok", "vm-store-lag-ok", "Running", "10.20.9.81", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old-ok", "uid-old-ok", "vm-store-lag-ok", "Failed", "10.20.9.80", &sameTime))
+
+		for i, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("obs[%d]: unexpected DEGRADED when stale vmi-old-ok fails after healthy replacement vmi-new-ok with updated store target: %+v", i, o)
+			}
+		}
+	})
+}
