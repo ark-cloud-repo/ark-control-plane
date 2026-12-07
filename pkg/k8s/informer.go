@@ -1258,6 +1258,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					break
 				}
 				if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
+					entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) &&
+					!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
 					(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
 					!(entry.vmGen > 0 && podGen > 0 && podGen > entry.vmGen) {
 					supersededFailure = true
@@ -1284,6 +1286,9 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					}
 					continue
 				}
+				if rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
+					continue
+				}
 				if isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) && rt.activeVMIUID != "" && vmiUID != "" {
 					if entry.vmiUID == rt.activeVMIUID && vmiUID != rt.activeVMIUID &&
 						(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) {
@@ -1296,7 +1301,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 				}
 				if len(desiredIPs) > 0 && strings.EqualFold(entry.phase, "Running") &&
 					hasAllIPs(entry.liveIPs, desiredIPs) &&
-					!(len(podIPs) > 0 && hasAllIPs(podIPs, desiredIPs)) {
+					!(len(podIPs) > 0 && hasAllIPs(podIPs, desiredIPs)) &&
+					(rt.vmGeneration == 0 || entry.vmGen >= rt.vmGeneration) {
 					supersededFailure = true
 					break
 				}
@@ -1308,7 +1314,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					continue
 				}
 				if failDeletion && strings.EqualFold(entry.phase, "Running") &&
-					(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) {
+					(len(desiredIPs) == 0 || hasAllIPs(entry.liveIPs, desiredIPs)) &&
+					(rt.vmGeneration == 0 || entry.vmGen >= rt.vmGeneration) {
 					supersededFailure = true
 					break
 				}
