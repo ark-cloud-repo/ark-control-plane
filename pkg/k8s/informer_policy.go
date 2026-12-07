@@ -138,6 +138,14 @@ func isVMIFailureSupersededByEntry(
 		if entryOwnerUnverifiedAgainstRT && rt != nil && rt.vmGeneration > 0 && entry.vmGen > rt.vmGeneration {
 			return false
 		}
+		if entryOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID &&
+			(rt.vmGeneration == 0 || failGen >= rt.vmGeneration) {
+			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
+				((rt.activeVMIUID != "" && entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID) ||
+					(rt.activeVMIUID == "" && rt.activeVMIName != "" && entry.name == rt.activeVMIName && failName != rt.activeVMIName))) {
+				return false
+			}
+		}
 		if entry.ownerVMUID == "" && failOwnerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
 			entry.vmGen == rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
 			return true
