@@ -1089,18 +1089,32 @@ func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation
 	if len(unsettled) == 0 {
 		return "", nil
 	}
+	var txConflictTarget string
+	var txConflictErr error
+	recordTxConflict := func(target string) {
+		if txConflictErr == nil {
+			txConflictTarget = target
+			txConflictErr = fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, target)
+		}
+	}
 	for _, entry := range unsettled {
-		_, phase, active := s.batchWatchdog.ActiveBatch(entry.BatchID)
+		activeRec, phase, active := s.batchWatchdog.ActiveBatch(entry.BatchID)
 		if active && (phase == "Done" || phase == "Reverted") {
 			continue
 		}
 		inRollback := active && (phase == "Restoring" || phase == "RollingBackRuntime" || phase == "RollbackConflict")
 		var rec watchdog.PendingBatchRecord
-		if len(entry.Payload) == 0 || json.Unmarshal(entry.Payload, &rec) != nil {
+		if active && len(activeRec.Members) > 0 {
+			rec = activeRec
+		} else if len(entry.Payload) == 0 || json.Unmarshal(entry.Payload, &rec) != nil {
 			continue
 		}
 		for _, m := range rec.Members {
 			mTenant := adapters.NormalizeTenant(m.TenantID)
+			memberKey := fmt.Sprintf("%s|%s|%s", mTenant, m.Kind.String(), strings.TrimSpace(m.Name))
+			if m.Superseded || s.engine.IsPendingBatchMemberSuperseded(entry.BatchID, memberKey) {
+				continue
+			}
 			for _, op := range ops {
 				if op == nil {
 					continue
@@ -1113,20 +1127,22 @@ func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation
 					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
 					}
-					return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+					recordTxConflict(op.TargetName)
 				case arkv1.OperationAction_OPERATION_ACTION_UPDATE:
 					if inRollback {
-						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+						recordTxConflict(op.TargetName)
+						continue
 					}
 					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
 					}
 					if m.Action != arkv1.OperationAction_OPERATION_ACTION_UPDATE {
-						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+						recordTxConflict(op.TargetName)
 					}
 				case arkv1.OperationAction_OPERATION_ACTION_DELETE:
 					if inRollback {
-						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledTransactionPending, op.TargetName)
+						recordTxConflict(op.TargetName)
+						continue
 					}
 					if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 						return op.TargetName, fmt.Errorf("%w: %s", ErrUnsettledDeletePending, op.TargetName)
@@ -1134,6 +1150,9 @@ func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation
 				}
 			}
 		}
+	}
+	if txConflictErr != nil {
+		return txConflictTarget, txConflictErr
 	}
 	return "", nil
 }
