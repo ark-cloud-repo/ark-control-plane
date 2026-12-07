@@ -1129,3 +1129,116 @@ func TestInformerUsesUpdatedStoreTargetWhenVMCallbackLags(t *testing.T) {
 		}
 	})
 }
+
+func TestInformerLateVMStatusEventPreservesCommittedSpecAndDetectsVMIFailure(t *testing.T) {
+	sameTime := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	for _, withRevision := range []bool{true, false} {
+		for _, failIP := range []string{"10.20.9.91", ""} {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+
+			vmOld := makeGenerationTestVMManifest("vm-late-status", "10.20.9.90")
+			_ = unstructured.SetNestedField(vmOld.Object, "uid-old", "status", "vmiUID")
+			_ = unstructured.SetNestedField(vmOld.Object, "vmi-old", "status", "vmiName")
+			syncer.HandleVMUpsert(vmOld)
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old", "uid-old", "vm-late-status", "Running", "10.20.9.90", &sameTime))
+
+			var rev *arkv1.RevisionRef
+			if withRevision {
+				rev = &arkv1.RevisionRef{Id: "rev-2"}
+			}
+			store.UpsertWorkload(&arkv1.Workload{
+				Id:       "vm-late-status",
+				TenantId: "prod-core",
+				Name:     "vm-late-status",
+				Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+				Revision: rev,
+				Spec: &arkv1.WorkloadSpec{
+					Vcpu:      2,
+					MemoryMib: 2048,
+					ImageRef:  "ubuntu:24.04",
+					Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.91"}},
+				},
+			})
+
+			vmLateStatus := makeGenerationTestVMManifest("vm-late-status", "10.20.9.90")
+			_ = unstructured.SetNestedField(vmLateStatus.Object, "uid-old", "status", "vmiUID")
+			_ = unstructured.SetNestedField(vmLateStatus.Object, "vmi-old", "status", "vmiName")
+			_ = unstructured.SetNestedField(vmLateStatus.Object, "Running", "status", "printableStatus")
+			syncer.HandleVMUpsert(vmLateStatus)
+
+			gotW, ok := store.GetWorkload("prod-core", "vm-late-status")
+			if !ok || gotW == nil || gotW.Spec == nil || len(gotW.Spec.Nics) != 1 || gotW.Spec.Nics[0].IpAddress != "10.20.9.91" {
+				t.Fatalf("withRevision=%v failIP=%q: late VM status event overwrote committed store IP 10.20.9.91: got %+v", withRevision, failIP, gotW)
+			}
+			if withRevision && (gotW.Revision == nil || gotW.Revision.Id != "rev-2") {
+				t.Fatalf("expected revision rev-2 preserved, got %+v", gotW.Revision)
+			}
+
+			syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new", "uid-new", "vm-late-status", "Failed", failIP, &sameTime))
+
+			foundDegraded := false
+			for _, o := range obs.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundDegraded = true
+					break
+				}
+			}
+			if !foundDegraded {
+				t.Fatalf("withRevision=%v failIP=%q: expected DEGRADED/Failed for new VMI after late VM status event, got %+v", withRevision, failIP, obs.snapshot())
+			}
+		}
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmOld := makeGenerationTestVMManifest("vm-late-status-ok", "10.20.9.90")
+		_ = unstructured.SetNestedField(vmOld.Object, "uid-old-ok", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmOld.Object, "vmi-old-ok", "status", "vmiName")
+		syncer.HandleVMUpsert(vmOld)
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old-ok", "uid-old-ok", "vm-late-status-ok", "Running", "10.20.9.90", &sameTime))
+
+		var rev *arkv1.RevisionRef
+		if withRevision {
+			rev = &arkv1.RevisionRef{Id: "rev-2"}
+		}
+		store.UpsertWorkload(&arkv1.Workload{
+			Id:       "vm-late-status-ok",
+			TenantId: "prod-core",
+			Name:     "vm-late-status-ok",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Revision: rev,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageRef:  "ubuntu:24.04",
+				Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "subnet-app", IpAddress: "10.20.9.91"}},
+			},
+		})
+
+		vmLateStatus := makeGenerationTestVMManifest("vm-late-status-ok", "10.20.9.90")
+		_ = unstructured.SetNestedField(vmLateStatus.Object, "uid-old-ok", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmLateStatus.Object, "vmi-old-ok", "status", "vmiName")
+		_ = unstructured.SetNestedField(vmLateStatus.Object, "Running", "status", "printableStatus")
+		syncer.HandleVMUpsert(vmLateStatus)
+
+		gotW, ok := store.GetWorkload("prod-core", "vm-late-status-ok")
+		if !ok || gotW == nil || gotW.Spec == nil || len(gotW.Spec.Nics) != 1 || gotW.Spec.Nics[0].IpAddress != "10.20.9.91" {
+			t.Fatalf("withRevision=%v order2: late VM status event overwrote committed store IP 10.20.9.91: got %+v", withRevision, gotW)
+		}
+
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-new-ok", "uid-new-ok", "vm-late-status-ok", "Running", "10.20.9.91", &sameTime))
+		syncer.HandleVMIUpsert(makeGenerationTestVMI("vmi-old-ok", "uid-old-ok", "vm-late-status-ok", "Failed", "10.20.9.90", &sameTime))
+
+		for i, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+				t.Fatalf("withRevision=%v order2 obs[%d]: unexpected DEGRADED when stale vmi-old-ok fails after healthy replacement vmi-new-ok: %+v", withRevision, i, o)
+			}
+		}
+	}
+}
