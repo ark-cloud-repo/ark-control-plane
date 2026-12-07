@@ -3,112 +3,13 @@ package k8s
 import (
 	"strings"
 	"time"
-
-	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
-	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 )
-
-type vmiLiveEntry struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmiRuntimeMeta struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	liveIPs      []string
-}
-
-type launcherPodEntry struct {
-	uid          string
-	name         string
-	vmiUID       string
-	vmiName      string
-	ownerVMUID   string
-	vmGen        int64
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmRuntimeState struct {
-	ownerID              string
-	vmUID                string
-	vmGeneration         int64
-	activeVMIUID         string
-	activeVMIName        string
-	staleActiveVMIUIDs   map[string]bool
-	staleActiveVMINames  map[string]bool
-	desiredIPs           []string
-	desiredVCPU          uint32
-	desiredMemoryMib     uint64
-	desiredImageRef      string
-	synthesizedStoreNICs bool
-	synthesizedStoreIPs  []string
-	vmPresent            bool
-	vmDeleted            bool
-	everHadRuntime       bool
-	nextRuntimeSeq       uint64
-	vmiSeqByKey          map[string]uint64
-	podSeqByKey          map[string]uint64
-	everActiveVMI        map[string]bool
-	everActivePod        map[string]bool
-	vmiMetaByKey         map[string]vmiRuntimeMeta
-	vmis                 map[string]vmiLiveEntry
-	launcherPods         map[string]launcherPodEntry
-}
-
-func hasAllIPs(live []string, desired []string) bool {
-	if len(desired) == 0 || len(live) < len(desired) {
-		return false
-	}
-	liveSet := make(map[string]bool, len(live))
-	for _, ip := range live {
-		if ip != "" {
-			liveSet[ip] = true
-		}
-	}
-	for _, want := range desired {
-		if !liveSet[want] {
-			return false
-		}
-	}
-	return true
-}
-
-func sameIPSet(a, b []string) bool {
-	return len(a) > 0 && len(b) > 0 && hasAllIPs(a, b) && hasAllIPs(b, a)
-}
-
-func workloadSpecIPs(w *arkv1.Workload) []string {
-	if w == nil || w.Spec == nil {
-		return nil
-	}
-	var out []string
-	seen := make(map[string]bool, len(w.Spec.Nics))
-	for _, nic := range w.Spec.Nics {
-		if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
-			seen[nic.IpAddress] = true
-			out = append(out, nic.IpAddress)
-		}
-	}
-	return out
-}
 
 func runtimeTargetMatches(rt *vmRuntimeState, ownerVMUID string, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
 	if rt != nil && rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
+		return false
+	}
+	if rt != nil && rt.vmUID != "" && ownerVMUID == "" && rt.vmGeneration > 0 && vmGen > rt.vmGeneration {
 		return false
 	}
 	if rt != nil && rt.vmGeneration > 0 && vmGen > 0 && vmGen < rt.vmGeneration {
@@ -201,19 +102,53 @@ func isVMIFailureSupersededByEntry(
 	}
 	differentOwners := entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID != failOwnerVMUID
 	failFromOtherVM := rt != nil && rt.vmUID != "" && failOwnerVMUID != "" && failOwnerVMUID != rt.vmUID
-	sameOwnerScope := !differentOwners && !failFromOtherVM
-	if sameOwnerScope && entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
-		return entry.vmGen > failGen
-	}
-	if sameOwnerScope && rt != nil && rt.vmGeneration > 0 {
-		if failGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
+	confirmedSameOwner := entry.ownerVMUID != "" && failOwnerVMUID != "" && entry.ownerVMUID == failOwnerVMUID &&
+		(rt == nil || rt.vmUID == "" || entry.ownerVMUID == rt.vmUID)
+	entryOwnerUnverifiedAgainstRT := rt != nil && rt.vmUID != "" && entry.ownerVMUID == ""
+	failOwnerMatchesRT := rt == nil || rt.vmUID == "" || failOwnerVMUID == "" || failOwnerVMUID == rt.vmUID
+
+	if confirmedSameOwner {
+		if entry.vmGen > 0 && failGen > 0 && entry.vmGen != failGen {
+			return entry.vmGen > failGen
+		}
+		if rt != nil && rt.vmGeneration > 0 {
+			if failGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
+				return false
+			}
+			if entry.vmGen >= rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
+				return true
+			}
+			if entry.vmGen > 0 && entry.vmGen < rt.vmGeneration && failGen == 0 {
+				return false
+			}
+		}
+	} else if !differentOwners && !failFromOtherVM {
+		if failOwnerMatchesRT && rt != nil && rt.vmGeneration > 0 {
+			if failGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
+				return false
+			}
+			if entry.vmGen > 0 && entry.vmGen < rt.vmGeneration && failGen == 0 {
+				return false
+			}
+		}
+		if failOwnerMatchesRT && entry.vmGen > 0 && failGen > 0 && entry.vmGen < failGen &&
+			(rt == nil || rt.vmGeneration == 0 || failGen <= rt.vmGeneration) {
 			return false
 		}
-		if entry.vmGen >= rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
+		if entryOwnerUnverifiedAgainstRT && rt != nil && rt.vmGeneration > 0 && entry.vmGen > rt.vmGeneration {
+			return false
+		}
+		if entryOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID &&
+			(rt.vmGeneration == 0 || failGen >= rt.vmGeneration) {
+			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
+				((rt.activeVMIUID != "" && entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID) ||
+					(rt.activeVMIUID == "" && rt.activeVMIName != "" && entry.name == rt.activeVMIName && failName != rt.activeVMIName))) {
+				return false
+			}
+		}
+		if entry.ownerVMUID == "" && failOwnerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
+			entry.vmGen == rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
 			return true
-		}
-		if entry.vmGen > 0 && entry.vmGen < rt.vmGeneration && failGen == 0 {
-			return false
 		}
 	}
 	if differentOwners {
@@ -267,113 +202,4 @@ func isVMIFailureSupersededByEntry(
 		return true
 	}
 	return false
-}
-
-func summarizeVMRuntimeLocked(rt *vmRuntimeState) (hasActiveVMI bool, aggStatus arkv1.WorkloadStatus, aggDetail string, hasActivePods bool, aggIPs []string) {
-	aggStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_PROVISIONING
-	aggDetail = "Provisioning"
-	seen := make(map[string]bool)
-	addIPs := func(ips []string) {
-		for _, ip := range ips {
-			if ip != "" && !seen[ip] {
-				seen[ip] = true
-				aggIPs = append(aggIPs, ip)
-			}
-		}
-	}
-	for _, entry := range rt.vmis {
-		hasActiveVMI = true
-		if strings.EqualFold(entry.phase, "Running") {
-			aggStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
-			aggDetail = "Healthy"
-		}
-		addIPs(entry.liveIPs)
-	}
-	for _, entry := range rt.launcherPods {
-		hasActivePods = true
-		addIPs(entry.liveIPs)
-	}
-	return
-}
-
-func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload, preserveExistingSpec bool, prevSynthesizedNICs bool) {
-	if store == nil || w == nil {
-		return
-	}
-	prev, ok := store.GetWorkload(w.TenantId, w.Name)
-	if !ok || prev == nil {
-		return
-	}
-	if w.Revision == nil && prev.Revision != nil {
-		w.Revision = prev.Revision
-	}
-	if w.Telemetry == nil && prev.Telemetry != nil {
-		w.Telemetry = prev.Telemetry
-	}
-	if w.NodeName == "" && prev.NodeName != "" {
-		w.NodeName = prev.NodeName
-	}
-	if (w.CreatedAt == nil || w.CreatedAt.AsTime().IsZero()) && prev.CreatedAt != nil {
-		w.CreatedAt = prev.CreatedAt
-	}
-	hasCommittedRev := prev.Revision != nil && strings.TrimSpace(prev.Revision.Id) != ""
-	keepCommittedSpec := hasCommittedRev || preserveExistingSpec
-	if w.Relations == nil && prev.Relations != nil {
-		w.Relations = &arkv1.ResourceRelations{}
-	}
-	if w.Relations != nil && prev.Relations != nil {
-		if prev.Relations.VpcId != "" && (keepCommittedSpec || w.Relations.VpcId == "") {
-			w.Relations.VpcId = prev.Relations.VpcId
-		}
-		if keepCommittedSpec && !prevSynthesizedNICs && prev.Spec != nil && len(prev.Spec.Nics) == 0 && prev.Relations.SubnetId == "" {
-			w.Relations.SubnetId = ""
-		} else if prev.Relations.SubnetId != "" && (keepCommittedSpec || w.Relations.SubnetId == "") {
-			w.Relations.SubnetId = prev.Relations.SubnetId
-		}
-		if w.Relations.NodeId == "" && prev.Relations.NodeId != "" {
-			w.Relations.NodeId = prev.Relations.NodeId
-		}
-	}
-	if w.Spec == nil && prev.Spec != nil {
-		w.Spec = &arkv1.WorkloadSpec{}
-	}
-	if w.Spec != nil && prev.Spec != nil {
-		if keepCommittedSpec {
-			if prev.Spec.Vcpu > 0 {
-				w.Spec.Vcpu = prev.Spec.Vcpu
-			}
-			if prev.Spec.MemoryMib > 0 {
-				w.Spec.MemoryMib = prev.Spec.MemoryMib
-			}
-			if prev.Spec.ImageRef != "" {
-				w.Spec.ImageRef = prev.Spec.ImageRef
-			}
-			if prev.Spec.GpuProfile != "" {
-				w.Spec.GpuProfile = prev.Spec.GpuProfile
-			}
-			if !prevSynthesizedNICs {
-				w.Spec.Nics = prev.Spec.Nics
-			}
-			w.Spec.Volumes = prev.Spec.Volumes
-			return
-		}
-		if w.Spec.Vcpu == 0 && prev.Spec.Vcpu > 0 {
-			w.Spec.Vcpu = prev.Spec.Vcpu
-		}
-		if w.Spec.MemoryMib == 0 && prev.Spec.MemoryMib > 0 {
-			w.Spec.MemoryMib = prev.Spec.MemoryMib
-		}
-		if w.Spec.ImageRef == "" && prev.Spec.ImageRef != "" {
-			w.Spec.ImageRef = prev.Spec.ImageRef
-		}
-		if w.Spec.GpuProfile == "" {
-			w.Spec.GpuProfile = prev.Spec.GpuProfile
-		}
-		if !prevSynthesizedNICs && len(w.Spec.Nics) == 0 && len(prev.Spec.Nics) > 0 {
-			w.Spec.Nics = prev.Spec.Nics
-		}
-		if len(w.Spec.Volumes) == 0 && len(prev.Spec.Volumes) > 0 {
-			w.Spec.Volumes = prev.Spec.Volumes
-		}
-	}
 }
