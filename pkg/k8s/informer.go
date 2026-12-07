@@ -1258,7 +1258,6 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					break
 				}
 				if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
-					entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) &&
 					!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
 					(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
 					!(entry.vmGen > 0 && podGen > 0 && podGen > entry.vmGen) {
