@@ -2291,3 +2291,407 @@ func TestInformerReplacementLauncherPodArrivingBeforeNewVMISuppressesOldMissingG
 		t.Fatalf("ctrl: expected RollingBackRuntime/RolledBackRuntime when gen-2 active VMI fails, got (%q, %v)", ph, exists)
 	}
 }
+
+func TestRecreatedVMOwnerUIDScopePrecedesGenerationInPolicyAndSyncer(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+	tLater := t0.Add(10 * time.Second)
+
+	for _, runTS := range []time.Time{t0, tLater} {
+		for _, rtUID := range []string{"uid-vm-new", ""} {
+			rt := &vmRuntimeState{
+				vmUID:        rtUID,
+				vmGeneration: 2,
+				desiredIPs:   []string{"10.20.9.50"},
+			}
+			oldVMIEntry := vmiLiveEntry{
+				uid:          "uid-vmi-old",
+				name:         "vmi-old",
+				ownerVMUID:   "uid-vm-old",
+				vmGen:        12,
+				creationTime: t0,
+				seq:          1,
+				phase:        "Running",
+				liveIPs:      []string{"10.20.9.50"},
+			}
+			if !runTS.Equal(t0) && rtUID == "" {
+				continue
+			}
+			oldVMIEntry.creationTime = runTS
+			if isVMIFailureSupersededByEntry(
+				rt, false, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, 2, []string{"10.20.9.50"}, 2, false,
+				[]string{"10.20.9.50"}, 2, oldVMIEntry,
+			) {
+				t.Fatalf("rtUID=%q runTS=%v: old VM gen-12 VMI must not supersede new VM gen-2 VMI failure", rtUID, runTS)
+			}
+
+			oldPodEntry := launcherPodEntry{
+				uid:          "uid-pod-old",
+				name:         "pod-old",
+				vmiUID:       "uid-vmi-old",
+				vmiName:      "vmi-old",
+				ownerVMUID:   "uid-vm-old",
+				vmGen:        12,
+				creationTime: runTS,
+				seq:          1,
+				phase:        "Running",
+				liveIPs:      []string{"10.20.9.50"},
+			}
+			if isLauncherPodFailureSupersededByPod(
+				rt, false, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, []string{"10.20.9.50"}, 2, false,
+				[]string{"10.20.9.50"}, 2, oldPodEntry,
+			) {
+				t.Fatalf("rtUID=%q runTS=%v: old VM gen-12 launcher pod must not supersede new VM gen-2 pod failure", rtUID, runTS)
+			}
+
+			if isVMIFailureSupersededByLauncherPod(
+				rt, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, []string{"10.20.9.50"},
+				[]string{"10.20.9.50"}, 2, oldPodEntry,
+			) {
+				t.Fatalf("rtUID=%q runTS=%v: old VM gen-12 launcher pod must not supersede new VM gen-2 VMI failure", rtUID, runTS)
+			}
+		}
+
+		rtCtrl := &vmRuntimeState{
+			vmUID:        "uid-vm-new",
+			vmGeneration: 2,
+			desiredIPs:   []string{"10.20.9.50"},
+		}
+		newVMIEntry := vmiLiveEntry{
+			uid:          "uid-vmi-new",
+			name:         "vmi-new",
+			ownerVMUID:   "uid-vm-new",
+			vmGen:        2,
+			creationTime: t0,
+			seq:          2,
+			phase:        "Running",
+			liveIPs:      []string{"10.20.9.50"},
+		}
+		if !isVMIFailureSupersededByEntry(
+			rtCtrl, false, false, "uid-vmi-old", "vmi-old", "uid-vm-old", runTS, 12, 2, []string{"10.20.9.50"}, 1, false,
+			[]string{"10.20.9.50"}, 2, newVMIEntry,
+		) {
+			t.Fatalf("ctrl runTS=%v: current VM gen-2 VMI must supersede old VM gen-12 VMI failure", runTS)
+		}
+		newPodEntry := launcherPodEntry{
+			uid:          "uid-pod-new",
+			name:         "pod-new",
+			vmiUID:       "uid-vmi-new",
+			vmiName:      "vmi-new",
+			ownerVMUID:   "uid-vm-new",
+			vmGen:        2,
+			creationTime: t0,
+			seq:          2,
+			phase:        "Running",
+			liveIPs:      []string{"10.20.9.50"},
+		}
+		if !isLauncherPodFailureSupersededByPod(
+			rtCtrl, false, false, "uid-vmi-old", "vmi-old", "uid-vm-old", runTS, 12, []string{"10.20.9.50"}, 1, false,
+			[]string{"10.20.9.50"}, 2, newPodEntry,
+		) {
+			t.Fatalf("ctrl runTS=%v: current VM gen-2 launcher pod must supersede old VM gen-12 pod failure", runTS)
+		}
+		if !isVMIFailureSupersededByLauncherPod(
+			rtCtrl, false, "uid-vmi-old", "vmi-old", "uid-vm-old", runTS, 12, []string{"10.20.9.50"},
+			[]string{"10.20.9.50"}, 2, newPodEntry,
+		) {
+			t.Fatalf("ctrl runTS=%v: current VM gen-2 launcher pod must supersede old VM gen-12 VMI failure", runTS)
+		}
+	}
+
+	for _, failKind := range []string{"vmi", "pod"} {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmOld := makeGenerationTestVMManifest("vm-recreate-uid", "10.20.9.51")
+		vmOld.SetUID(types.UID("uid-vm-old"))
+		vmOld.SetGeneration(12)
+		syncer.HandleVMUpsert(vmOld)
+
+		vmiOld := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-recreate-uid", "Running", "10.20.9.51", &t0)
+		_ = unstructured.SetNestedField(vmiOld.Object, map[string]any{
+			"vm.kubevirt.io/name":       "vm-recreate-uid",
+			"kubevirt.io/vm-generation": "12",
+		}, "metadata", "labels")
+		_ = unstructured.SetNestedSlice(vmiOld.Object, []any{
+			map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-uid", "uid": "uid-vm-old"},
+		}, "metadata", "ownerReferences")
+		syncer.HandleVMIUpsert(vmiOld)
+
+		podOld := makeGenerationTestLauncherPod("virt-launcher-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-recreate-uid", "Running", "10.20.9.51", &t0)
+		_ = unstructured.SetNestedField(podOld.Object, map[string]any{
+			"kubevirt.io":               "virt-launcher",
+			"vm.kubevirt.io/name":       "vm-recreate-uid",
+			"kubevirt.io/vm-generation": "12",
+		}, "metadata", "labels")
+		syncer.HandlePodUpsert(podOld)
+
+		vmNew := makeGenerationTestVMManifest("vm-recreate-uid", "10.20.9.51")
+		vmNew.SetUID(types.UID("uid-vm-new"))
+		vmNew.SetGeneration(2)
+		syncer.HandleVMUpsert(vmNew)
+
+		if failKind == "vmi" {
+			vmiNewFail := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-recreate-uid", "Failed", "10.20.9.51", &t0)
+			_ = unstructured.SetNestedField(vmiNewFail.Object, map[string]any{
+				"vm.kubevirt.io/name":       "vm-recreate-uid",
+				"kubevirt.io/vm-generation": "2",
+			}, "metadata", "labels")
+			_ = unstructured.SetNestedSlice(vmiNewFail.Object, []any{
+				map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-uid", "uid": "uid-vm-new"},
+			}, "metadata", "ownerReferences")
+			syncer.HandleVMIUpsert(vmiNewFail)
+		} else {
+			vmiNewRun := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-recreate-uid", "Pending", "10.20.9.51", &t0)
+			_ = unstructured.SetNestedField(vmiNewRun.Object, map[string]any{
+				"vm.kubevirt.io/name":       "vm-recreate-uid",
+				"kubevirt.io/vm-generation": "2",
+			}, "metadata", "labels")
+			_ = unstructured.SetNestedSlice(vmiNewRun.Object, []any{
+				map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-uid", "uid": "uid-vm-new"},
+			}, "metadata", "ownerReferences")
+			syncer.HandleVMIUpsert(vmiNewRun)
+
+			podNewFail := makeGenerationTestLauncherPod("virt-launcher-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-recreate-uid", "Failed", "10.20.9.51", &t0)
+			_ = unstructured.SetNestedField(podNewFail.Object, map[string]any{
+				"kubevirt.io":               "virt-launcher",
+				"vm.kubevirt.io/name":       "vm-recreate-uid",
+				"kubevirt.io/vm-generation": "2",
+			}, "metadata", "labels")
+			syncer.HandlePodUpsert(podNewFail)
+		}
+
+		foundDegraded := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				foundDegraded = true
+				break
+			}
+		}
+		if !foundDegraded {
+			t.Fatalf("failKind=%s: expected DEGRADED/Failed for recreated VM gen-2 failure despite dead VM gen-12 running runtime, got %+v", failKind, obs.snapshot())
+		}
+	}
+
+	storePos := cache.NewStore(true)
+	syncerPos := NewClusterSyncer(nil, storePos, "prod-core")
+	obsPos := &recordedInformerObs{}
+	syncerPos.SetBatchObserver(obsPos)
+
+	vmNewPos := makeGenerationTestVMManifest("vm-recreate-pos", "10.20.9.52")
+	vmNewPos.SetUID(types.UID("uid-vm-new"))
+	vmNewPos.SetGeneration(2)
+	syncerPos.HandleVMUpsert(vmNewPos)
+
+	vmiNewRunPos := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-recreate-pos", "Running", "10.20.9.52", &t0)
+	_ = unstructured.SetNestedField(vmiNewRunPos.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-recreate-pos",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedSlice(vmiNewRunPos.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-pos", "uid": "uid-vm-new"},
+	}, "metadata", "ownerReferences")
+	syncerPos.HandleVMIUpsert(vmiNewRunPos)
+
+	vmiOldFailPos := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-recreate-pos", "Failed", "10.20.9.52", &tLater)
+	_ = unstructured.SetNestedField(vmiOldFailPos.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-recreate-pos",
+		"kubevirt.io/vm-generation": "12",
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedSlice(vmiOldFailPos.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-pos", "uid": "uid-vm-old"},
+	}, "metadata", "ownerReferences")
+	syncerPos.HandleVMIUpsert(vmiOldFailPos)
+
+	for i, o := range obsPos.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("pos obs[%d]: unexpected DEGRADED when dead VM gen-12 VMI fails while recreated VM gen-2 runs: %+v", i, o)
+		}
+	}
+}
+
+func TestInformerSpecBumpWithoutReplacementPreservesLastActiveRuntimeFailure(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 14, 15, 0, 0, time.UTC)
+
+	for _, soleFailKind := range []string{"pod", "vmi"} {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &recordedInformerObs{}
+		syncer.SetBatchObserver(obs)
+
+		vmGen1 := makeGenerationTestVMManifest("vm-sole-bump", "10.20.9.60")
+		vmGen1.SetUID(types.UID("uid-vm-sole"))
+		vmGen1.SetGeneration(1)
+		_ = unstructured.SetNestedField(vmGen1.Object, "uid-vmi-1", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmGen1.Object, "vmi-1", "status", "vmiName")
+		syncer.HandleVMUpsert(vmGen1)
+
+		vmi1 := makeGenerationTestVMI("vmi-1", "uid-vmi-1", "vm-sole-bump", "Running", "10.20.9.60", &t0)
+		_ = unstructured.SetNestedField(vmi1.Object, map[string]any{
+			"vm.kubevirt.io/name":       "vm-sole-bump",
+			"kubevirt.io/vm-generation": "1",
+		}, "metadata", "labels")
+		_ = unstructured.SetNestedSlice(vmi1.Object, []any{
+			map[string]any{"kind": "VirtualMachine", "name": "vm-sole-bump", "uid": "uid-vm-sole"},
+		}, "metadata", "ownerReferences")
+		syncer.HandleVMIUpsert(vmi1)
+
+		pod1 := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-sole-bump", "Running", "10.20.9.60", &t0)
+		_ = unstructured.SetNestedField(pod1.Object, map[string]any{
+			"kubevirt.io":               "virt-launcher",
+			"vm.kubevirt.io/name":       "vm-sole-bump",
+			"kubevirt.io/vm-generation": "1",
+		}, "metadata", "labels")
+		syncer.HandlePodUpsert(pod1)
+
+		vmGen2 := makeGenerationTestVMManifest("vm-sole-bump", "10.20.9.60")
+		vmGen2.SetUID(types.UID("uid-vm-sole"))
+		vmGen2.SetGeneration(2)
+		_ = unstructured.SetNestedField(vmGen2.Object, int64(4), "spec", "vcpu")
+		_ = unstructured.SetNestedField(vmGen2.Object, "uid-vmi-1", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vmGen2.Object, "vmi-1", "status", "vmiName")
+		syncer.HandleVMUpsert(vmGen2)
+
+		if soleFailKind == "pod" {
+			pod1Fail := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-sole-bump", "Failed", "10.20.9.60", &t0)
+			_ = unstructured.SetNestedField(pod1Fail.Object, map[string]any{
+				"kubevirt.io":               "virt-launcher",
+				"vm.kubevirt.io/name":       "vm-sole-bump",
+				"kubevirt.io/vm-generation": "1",
+			}, "metadata", "labels")
+			syncer.HandlePodUpsert(pod1Fail)
+		} else {
+			vmi1Fail := makeGenerationTestVMI("vmi-1", "uid-vmi-1", "vm-sole-bump", "Failed", "10.20.9.60", &t0)
+			_ = unstructured.SetNestedField(vmi1Fail.Object, map[string]any{
+				"vm.kubevirt.io/name":       "vm-sole-bump",
+				"kubevirt.io/vm-generation": "1",
+			}, "metadata", "labels")
+			_ = unstructured.SetNestedSlice(vmi1Fail.Object, []any{
+				map[string]any{"kind": "VirtualMachine", "name": "vm-sole-bump", "uid": "uid-vm-sole"},
+			}, "metadata", "ownerReferences")
+			syncer.HandleVMIUpsert(vmi1Fail)
+		}
+
+		foundDegraded := false
+		for _, o := range obs.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				foundDegraded = true
+				break
+			}
+		}
+		if !foundDegraded {
+			t.Fatalf("soleFailKind=%s: expected DEGRADED/Failed when sole active runtime fails after VM spec gen bump without replacement, got %+v", soleFailKind, obs.snapshot())
+		}
+	}
+
+	storeCold := cache.NewStore(true)
+	syncerCold := NewClusterSyncer(nil, storeCold, "prod-core")
+	obsCold := &recordedInformerObs{}
+	syncerCold.SetBatchObserver(obsCold)
+
+	vmCold := makeGenerationTestVMManifest("vm-cold-active", "10.20.9.61")
+	vmCold.SetUID(types.UID("uid-vm-cold"))
+	vmCold.SetGeneration(2)
+	_ = unstructured.SetNestedField(vmCold.Object, int64(4), "spec", "vcpu")
+	_ = unstructured.SetNestedField(vmCold.Object, "uid-vmi-1", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmCold.Object, "vmi-1", "status", "vmiName")
+	syncerCold.HandleVMUpsert(vmCold)
+
+	vmiCold := makeGenerationTestVMI("vmi-1", "uid-vmi-1", "vm-cold-active", "Running", "10.20.9.61", &t0)
+	_ = unstructured.SetNestedField(vmiCold.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-cold-active",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedSlice(vmiCold.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-cold-active", "uid": "uid-vm-cold"},
+	}, "metadata", "ownerReferences")
+	syncerCold.HandleVMIUpsert(vmiCold)
+
+	podColdFail := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-cold-active", "Failed", "10.20.9.61", &t0)
+	_ = unstructured.SetNestedField(podColdFail.Object, map[string]any{
+		"kubevirt.io":               "virt-launcher",
+		"vm.kubevirt.io/name":       "vm-cold-active",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerCold.HandlePodUpsert(podColdFail)
+
+	foundColdDegraded := false
+	for _, o := range obsCold.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+			foundColdDegraded = true
+			break
+		}
+	}
+	if !foundColdDegraded {
+		t.Fatalf("expected DEGRADED/Failed for active-pointed gen-1 launcher pod failing after restart at gen-2, got %+v", obsCold.snapshot())
+	}
+
+	storeRepl := cache.NewStore(true)
+	syncerRepl := NewClusterSyncer(nil, storeRepl, "prod-core")
+	obsRepl := &recordedInformerObs{}
+	syncerRepl.SetBatchObserver(obsRepl)
+
+	vmRepl1 := makeGenerationTestVMManifest("vm-repl-ctrl", "10.20.9.62")
+	vmRepl1.SetUID(types.UID("uid-vm-repl"))
+	vmRepl1.SetGeneration(1)
+	_ = unstructured.SetNestedField(vmRepl1.Object, "uid-vmi-1", "status", "vmiUID")
+	syncerRepl.HandleVMUpsert(vmRepl1)
+
+	vmiRepl1 := makeGenerationTestVMI("vmi-1", "uid-vmi-1", "vm-repl-ctrl", "Running", "10.20.9.62", &t0)
+	_ = unstructured.SetNestedField(vmiRepl1.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-repl-ctrl",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedSlice(vmiRepl1.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-repl-ctrl", "uid": "uid-vm-repl"},
+	}, "metadata", "ownerReferences")
+	syncerRepl.HandleVMIUpsert(vmiRepl1)
+
+	podRepl1 := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-repl-ctrl", "Running", "10.20.9.62", &t0)
+	_ = unstructured.SetNestedField(podRepl1.Object, map[string]any{
+		"kubevirt.io":               "virt-launcher",
+		"vm.kubevirt.io/name":       "vm-repl-ctrl",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerRepl.HandlePodUpsert(podRepl1)
+
+	vmRepl2 := makeGenerationTestVMManifest("vm-repl-ctrl", "10.20.9.62")
+	vmRepl2.SetUID(types.UID("uid-vm-repl"))
+	vmRepl2.SetGeneration(2)
+	_ = unstructured.SetNestedField(vmRepl2.Object, int64(4), "spec", "vcpu")
+	_ = unstructured.SetNestedField(vmRepl2.Object, "uid-vmi-2", "status", "vmiUID")
+	syncerRepl.HandleVMUpsert(vmRepl2)
+
+	vmiRepl2 := makeGenerationTestVMI("vmi-2", "uid-vmi-2", "vm-repl-ctrl", "Running", "10.20.9.62", &t0)
+	_ = unstructured.SetNestedField(vmiRepl2.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-repl-ctrl",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	_ = unstructured.SetNestedSlice(vmiRepl2.Object, []any{
+		map[string]any{"kind": "VirtualMachine", "name": "vm-repl-ctrl", "uid": "uid-vm-repl"},
+	}, "metadata", "ownerReferences")
+	syncerRepl.HandleVMIUpsert(vmiRepl2)
+
+	podRepl2 := makeGenerationTestLauncherPod("virt-launcher-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-repl-ctrl", "Running", "10.20.9.62", &t0)
+	_ = unstructured.SetNestedField(podRepl2.Object, map[string]any{
+		"kubevirt.io":               "virt-launcher",
+		"vm.kubevirt.io/name":       "vm-repl-ctrl",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	syncerRepl.HandlePodUpsert(podRepl2)
+
+	podRepl1Fail := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-repl-ctrl", "Failed", "10.20.9.62", &t0)
+	_ = unstructured.SetNestedField(podRepl1Fail.Object, map[string]any{
+		"kubevirt.io":               "virt-launcher",
+		"vm.kubevirt.io/name":       "vm-repl-ctrl",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerRepl.HandlePodUpsert(podRepl1Fail)
+
+	for i, o := range obsRepl.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("repl obs[%d]: unexpected DEGRADED when gen-1 launcher fails after healthy gen-2 replacement exists: %+v", i, o)
+		}
+	}
+}
