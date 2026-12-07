@@ -35,66 +35,6 @@ var (
 	gvrFluxKustomization = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
 )
 
-type vmiLiveEntry struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmiRuntimeMeta struct {
-	uid          string
-	name         string
-	ownerVMUID   string
-	vmGen        int64
-	vcpu         uint32
-	creationTime time.Time
-	liveIPs      []string
-}
-
-type launcherPodEntry struct {
-	uid          string
-	name         string
-	vmiUID       string
-	vmiName      string
-	ownerVMUID   string
-	vmGen        int64
-	creationTime time.Time
-	seq          uint64
-	phase        string
-	liveIPs      []string
-}
-
-type vmRuntimeState struct {
-	ownerID              string
-	vmUID                string
-	vmGeneration         int64
-	activeVMIUID         string
-	activeVMIName        string
-	desiredIPs           []string
-	desiredVCPU          uint32
-	desiredMemoryMib     uint64
-	desiredImageRef      string
-	synthesizedStoreNICs bool
-	synthesizedStoreIPs  []string
-	vmPresent            bool
-	vmDeleted            bool
-	everHadRuntime       bool
-	nextRuntimeSeq       uint64
-	vmiSeqByKey          map[string]uint64
-	podSeqByKey          map[string]uint64
-	everActiveVMI        map[string]bool
-	everActivePod        map[string]bool
-	vmiMetaByKey         map[string]vmiRuntimeMeta
-	vmis                 map[string]vmiLiveEntry
-	launcherPods         map[string]launcherPodEntry
-}
-
 type ClusterSyncer struct {
 	client           dynamic.Interface
 	disc             discovery.DiscoveryInterface
