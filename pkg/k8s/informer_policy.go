@@ -108,7 +108,7 @@ func workloadSpecIPs(w *arkv1.Workload) []string {
 }
 
 func runtimeTargetMatches(rt *vmRuntimeState, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
-	if rt != nil && rt.vmGeneration > 0 && vmGen < rt.vmGeneration {
+	if rt != nil && rt.vmGeneration > 0 && vmGen > 0 && vmGen < rt.vmGeneration {
 		return false
 	}
 	if len(desiredIPs) > 0 && !hasAllIPs(liveIPs, desiredIPs) {
@@ -138,6 +138,11 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 		if meta, ok := rt.vmiMetaByKey[rt.activeVMIUID]; ok {
 			return runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
 		}
+		for _, pod := range rt.launcherPods {
+			if pod.vmiUID == rt.activeVMIUID && strings.EqualFold(pod.phase, "Running") {
+				return runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+			}
+		}
 		return false
 	}
 	if rt.activeVMIName != "" {
@@ -152,6 +157,11 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 		for _, meta := range rt.vmiMetaByKey {
 			if meta.name == rt.activeVMIName {
 				return runtimeTargetMatches(rt, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
+			}
+		}
+		for _, pod := range rt.launcherPods {
+			if pod.vmiName == rt.activeVMIName && strings.EqualFold(pod.phase, "Running") {
+				return runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
 			}
 		}
 		return false
@@ -221,7 +231,7 @@ func isVMIFailureSupersededByEntry(
 		}
 	}
 	if desiredVCPU > 0 && entry.vcpu > 0 && failVCPU > 0 && entry.vcpu != failVCPU {
-		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU && (rt == nil || rt.vmGeneration == 0 || entry.vmGen >= rt.vmGeneration) {
+		if strings.EqualFold(entry.phase, "Running") && entry.vcpu == desiredVCPU && !(rt != nil && rt.vmGeneration > 0 && entry.vmGen > 0 && entry.vmGen < rt.vmGeneration) {
 			return true
 		}
 		if failVCPU == desiredVCPU && !failEverActive {
