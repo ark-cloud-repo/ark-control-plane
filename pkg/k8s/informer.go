@@ -78,6 +78,8 @@ type vmRuntimeState struct {
 	activeVMIName        string
 	desiredIPs           []string
 	desiredVCPU          uint32
+	desiredMemoryMib     uint64
+	desiredImageRef      string
 	synthesizedStoreNICs bool
 	synthesizedStoreIPs  []string
 	vmPresent            bool
@@ -703,26 +705,47 @@ func sameIPSet(a, b []string) bool {
 	return len(a) > 0 && len(b) > 0 && hasAllIPs(a, b) && hasAllIPs(b, a)
 }
 
+func workloadSpecIPs(w *arkv1.Workload) []string {
+	if w == nil || w.Spec == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(w.Spec.Nics))
+	for _, nic := range w.Spec.Nics {
+		if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
+			seen[nic.IpAddress] = true
+			out = append(out, nic.IpAddress)
+		}
+	}
+	return out
+}
+
 func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32, bool) {
 	var rtIPs []string
 	var rtVCPU uint32
+	var rtMem uint64
+	var rtImg string
 	if rt != nil {
 		rtIPs = rt.desiredIPs
 		rtVCPU = rt.desiredVCPU
+		rtMem = rt.desiredMemoryMib
+		rtImg = rt.desiredImageRef
 	}
 	var storeIPs []string
 	var storeVCPU uint32
+	var storeMem uint64
+	var storeImg string
 	if s.store != nil {
 		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
-			seen := make(map[string]bool, len(w.Spec.Nics))
-			for _, nic := range w.Spec.Nics {
-				if nic != nil && nic.IpAddress != "" && !seen[nic.IpAddress] {
-					seen[nic.IpAddress] = true
-					storeIPs = append(storeIPs, nic.IpAddress)
-				}
-			}
+			storeIPs = workloadSpecIPs(w)
 			if w.Spec.Vcpu > 0 {
 				storeVCPU = w.Spec.Vcpu
+			}
+			if w.Spec.MemoryMib > 0 {
+				storeMem = w.Spec.MemoryMib
+			}
+			if w.Spec.ImageRef != "" {
+				storeImg = w.Spec.ImageRef
 			}
 		}
 	}
@@ -739,7 +762,9 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 	}
 	staleVMCallback := rt != nil &&
 		((len(storeIPs) > 0 && len(rtIPs) > 0 && !sameIPSet(storeIPs, rtIPs)) ||
-			(storeVCPU > 0 && rtVCPU > 0 && storeVCPU != rtVCPU))
+			(storeVCPU > 0 && rtVCPU > 0 && storeVCPU != rtVCPU) ||
+			(storeMem > 0 && rtMem > 0 && storeMem != rtMem) ||
+			(storeImg != "" && rtImg != "" && storeImg != rtImg))
 	return desiredIPs, desiredVCPU, staleVMCallback
 }
 
@@ -879,22 +904,67 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: extractRelations(u, nodeName),
 	}
-	preserveWorkloadFields(s.store, w)
+	eventIPs := extractVMDesiredIPs(u)
+	var prev *arkv1.Workload
+	if s.store != nil {
+		if cur, ok := s.store.GetWorkload(tenant, u.GetName()); ok && cur != nil {
+			prev = cur
+		}
+	}
+
+	s.mu.Lock()
+	rtExisting := s.vmRuntime[tenant+"/"+u.GetName()]
+	prevIsSynthesized := rtExisting != nil && rtExisting.synthesizedStoreNICs &&
+		sameIPSet(workloadSpecIPs(prev), rtExisting.synthesizedStoreIPs)
+	sameUIDExisting := rtExisting != nil && (rtExisting.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rtExisting.vmUID)
+	olderGen := sameUIDExisting && rtExisting.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rtExisting.vmGeneration
+	incomingMatchesPrevRT := rtExisting != nil && rtExisting.vmPresent &&
+		(len(eventIPs) == 0 || len(rtExisting.desiredIPs) == 0 || sameIPSet(eventIPs, rtExisting.desiredIPs)) &&
+		(vcpu == 0 || rtExisting.desiredVCPU == 0 || vcpu == rtExisting.desiredVCPU) &&
+		(memMib == 0 || rtExisting.desiredMemoryMib == 0 || memMib == rtExisting.desiredMemoryMib) &&
+		(imgRef == "" || rtExisting.desiredImageRef == "" || imgRef == rtExisting.desiredImageRef) &&
+		(u.GetGeneration() == 0 || rtExisting.vmGeneration == 0 || u.GetGeneration() <= rtExisting.vmGeneration)
+	storeDiffersFromIncoming := false
+	if prev != nil && prev.Spec != nil && !prevIsSynthesized {
+		prevIPs := workloadSpecIPs(prev)
+		if (len(prevIPs) > 0 && len(eventIPs) > 0 && !sameIPSet(prevIPs, eventIPs)) ||
+			(prev.Spec.Vcpu > 0 && vcpu > 0 && prev.Spec.Vcpu != vcpu) ||
+			(prev.Spec.MemoryMib > 0 && memMib > 0 && prev.Spec.MemoryMib != memMib) ||
+			(prev.Spec.ImageRef != "" && imgRef != "" && prev.Spec.ImageRef != imgRef) {
+			storeDiffersFromIncoming = true
+		}
+	}
+	preserveExistingSpec := !prevIsSynthesized && (olderGen || (incomingMatchesPrevRT && storeDiffersFromIncoming))
+	s.mu.Unlock()
+
+	preserveWorkloadFields(s.store, w, preserveExistingSpec, prevIsSynthesized)
 	s.store.UpsertWorkload(w)
 
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
 	rt.ownerID = id
-	rt.vmUID = string(u.GetUID())
-	rt.vmGeneration = u.GetGeneration()
-	rt.activeVMIUID, rt.activeVMIName = extractVMActiveVMIIdentity(u)
-	if vcpu > 0 {
-		rt.desiredVCPU = vcpu
-	}
-	if desiredIPs := extractVMDesiredIPs(u); len(desiredIPs) > 0 {
-		rt.desiredIPs = desiredIPs
-		rt.synthesizedStoreNICs = false
-		rt.synthesizedStoreIPs = nil
+	sameUID := rt.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rt.vmUID
+	skipOlderRTUpdate := sameUID && rt.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rt.vmGeneration
+	if !skipOlderRTUpdate {
+		rt.vmUID = string(u.GetUID())
+		rt.vmGeneration = u.GetGeneration()
+		rt.activeVMIUID, rt.activeVMIName = extractVMActiveVMIIdentity(u)
+		if vcpu > 0 {
+			rt.desiredVCPU = vcpu
+		}
+		if memMib > 0 {
+			rt.desiredMemoryMib = memMib
+		}
+		if imgRef != "" {
+			rt.desiredImageRef = imgRef
+		}
+		if len(eventIPs) > 0 {
+			rt.desiredIPs = eventIPs
+			if !storeDiffersFromIncoming {
+				rt.synthesizedStoreNICs = false
+				rt.synthesizedStoreIPs = nil
+			}
+		}
 	}
 	rt.vmPresent = true
 	rt.vmDeleted = false
@@ -1206,7 +1276,7 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: extractRelations(u, nodeName),
 	}
-	preserveWorkloadFields(s.store, w)
+	preserveWorkloadFields(s.store, w, false, false)
 	s.store.UpsertWorkload(w)
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
@@ -1478,7 +1548,7 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	}
 }
 
-func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload) {
+func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload, preserveExistingSpec bool, prevSynthesizedNICs bool) {
 	if store == nil || w == nil {
 		return
 	}
@@ -1489,22 +1559,69 @@ func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload) {
 	if w.Revision == nil && prev.Revision != nil {
 		w.Revision = prev.Revision
 	}
+	if w.Telemetry == nil && prev.Telemetry != nil {
+		w.Telemetry = prev.Telemetry
+	}
+	if w.NodeName == "" && prev.NodeName != "" {
+		w.NodeName = prev.NodeName
+	}
+	if (w.CreatedAt == nil || w.CreatedAt.AsTime().IsZero()) && prev.CreatedAt != nil {
+		w.CreatedAt = prev.CreatedAt
+	}
+	hasCommittedRev := prev.Revision != nil && strings.TrimSpace(prev.Revision.Id) != ""
+	keepCommittedSpec := hasCommittedRev || preserveExistingSpec
+	if w.Relations == nil && prev.Relations != nil {
+		w.Relations = &arkv1.ResourceRelations{}
+	}
 	if w.Relations != nil && prev.Relations != nil {
-		if w.Relations.VpcId == "" {
+		if prev.Relations.VpcId != "" && (keepCommittedSpec || w.Relations.VpcId == "") {
 			w.Relations.VpcId = prev.Relations.VpcId
 		}
-		if w.Relations.SubnetId == "" {
+		if prev.Relations.SubnetId != "" && (keepCommittedSpec || w.Relations.SubnetId == "") {
 			w.Relations.SubnetId = prev.Relations.SubnetId
 		}
-		if w.Relations.NodeId == "" {
+		if w.Relations.NodeId == "" && prev.Relations.NodeId != "" {
 			w.Relations.NodeId = prev.Relations.NodeId
 		}
 	}
+	if w.Spec == nil && prev.Spec != nil {
+		w.Spec = &arkv1.WorkloadSpec{}
+	}
 	if w.Spec != nil && prev.Spec != nil {
+		if keepCommittedSpec {
+			if prev.Spec.Vcpu > 0 {
+				w.Spec.Vcpu = prev.Spec.Vcpu
+			}
+			if prev.Spec.MemoryMib > 0 {
+				w.Spec.MemoryMib = prev.Spec.MemoryMib
+			}
+			if prev.Spec.ImageRef != "" {
+				w.Spec.ImageRef = prev.Spec.ImageRef
+			}
+			if prev.Spec.GpuProfile != "" {
+				w.Spec.GpuProfile = prev.Spec.GpuProfile
+			}
+			if !prevSynthesizedNICs && len(prev.Spec.Nics) > 0 {
+				w.Spec.Nics = prev.Spec.Nics
+			}
+			if len(prev.Spec.Volumes) > 0 {
+				w.Spec.Volumes = prev.Spec.Volumes
+			}
+			return
+		}
+		if w.Spec.Vcpu == 0 && prev.Spec.Vcpu > 0 {
+			w.Spec.Vcpu = prev.Spec.Vcpu
+		}
+		if w.Spec.MemoryMib == 0 && prev.Spec.MemoryMib > 0 {
+			w.Spec.MemoryMib = prev.Spec.MemoryMib
+		}
+		if w.Spec.ImageRef == "" && prev.Spec.ImageRef != "" {
+			w.Spec.ImageRef = prev.Spec.ImageRef
+		}
 		if w.Spec.GpuProfile == "" {
 			w.Spec.GpuProfile = prev.Spec.GpuProfile
 		}
-		if len(w.Spec.Nics) == 0 && len(prev.Spec.Nics) > 0 {
+		if !prevSynthesizedNICs && len(w.Spec.Nics) == 0 && len(prev.Spec.Nics) > 0 {
 			w.Spec.Nics = prev.Spec.Nics
 		}
 		if len(w.Spec.Volumes) == 0 && len(prev.Spec.Volumes) > 0 {
