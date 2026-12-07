@@ -741,16 +741,26 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	allowSynthesizeNICs := !staleVMCallback && len(desiredIPs) == 0 && len(rt.desiredIPs) == 0
 	supersededFailure := false
 	if isFailed {
-		if !hasActiveVMI {
-			if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
-				(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) {
-				supersededFailure = true
-			}
-		} else {
+		if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
+			(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) {
+			supersededFailure = true
+		}
+		if !supersededFailure && hasActiveVMI {
 			for _, entry := range rt.vmis {
 				if isVMIFailureSupersededByEntry(
 					rt, failDeletion, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, vmiSeq, wasEverActive,
 					desiredIPs, desiredVCPU, entry,
+				) {
+					supersededFailure = true
+					break
+				}
+			}
+		}
+		if !supersededFailure && hasActivePods {
+			for _, pod := range rt.launcherPods {
+				if isVMIFailureSupersededByLauncherPod(
+					rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs,
+					desiredIPs, desiredVCPU, pod,
 				) {
 					supersededFailure = true
 					break
@@ -1048,63 +1058,69 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
 	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
-	if isFailed && (hasActiveVMI || hasActivePods) {
-		if hasActiveVMI {
-			ownerSeq := rt.vmiSeqByKey[vmiUID]
-			refTime := podTime
-			refName := ownerVMIName
-			refIPs := podIPs
-			refEverActive := wasEverActive || rt.everActiveVMI[vmiUID]
-			if ownsActive {
-				if !ownerActive.creationTime.IsZero() {
-					refTime = ownerActive.creationTime
-				}
-				if ownerActive.name != "" {
-					refName = ownerActive.name
-				}
-				if len(refIPs) == 0 {
-					refIPs = ownerActive.liveIPs
-				}
-			} else if hasOwnerMeta {
-				if !ownerMeta.creationTime.IsZero() {
-					refTime = ownerMeta.creationTime
-				}
-				if ownerMeta.name != "" {
-					refName = ownerMeta.name
-				}
-				if len(refIPs) == 0 {
-					refIPs = ownerMeta.liveIPs
-				}
-			}
-			for _, entry := range rt.vmis {
-				if entry.uid == vmiUID {
-					continue
-				}
-				if isVMIFailureSupersededByEntry(
-					rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
-					desiredIPs, desiredVCPU, entry,
-				) {
-					supersededFailure = true
-					break
-				}
-				if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
-					!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
-					!(rt.vmGeneration > 0 && entry.vmGen > 0 && entry.vmGen < rt.vmGeneration) &&
-					(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
-					!(entry.vmGen > 0 && podGen > 0 && podGen > entry.vmGen) {
-					supersededFailure = true
-					break
-				}
-			}
+	if isFailed {
+		if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
+			(rt.vmGeneration > 0 && podGen > 0 && podGen < rt.vmGeneration) {
+			supersededFailure = true
 		}
-		if !supersededFailure {
-			for _, entry := range rt.launcherPods {
-				if isLauncherPodFailureSupersededByPod(
-					rt, failDeletion, staleVMCallback, vmiUID, ownerVMIName, ownerVMUID,
-					podTime, podGen, podIPs, podSeq, wasEverActive, desiredIPs, desiredVCPU, entry,
-				) {
-					supersededFailure = true
-					break
+		if !supersededFailure && (hasActiveVMI || hasActivePods) {
+			if hasActiveVMI {
+				ownerSeq := rt.vmiSeqByKey[vmiUID]
+				refTime := podTime
+				refName := ownerVMIName
+				refIPs := podIPs
+				refEverActive := wasEverActive || rt.everActiveVMI[vmiUID]
+				if ownsActive {
+					if !ownerActive.creationTime.IsZero() {
+						refTime = ownerActive.creationTime
+					}
+					if ownerActive.name != "" {
+						refName = ownerActive.name
+					}
+					if len(refIPs) == 0 {
+						refIPs = ownerActive.liveIPs
+					}
+				} else if hasOwnerMeta {
+					if !ownerMeta.creationTime.IsZero() {
+						refTime = ownerMeta.creationTime
+					}
+					if ownerMeta.name != "" {
+						refName = ownerMeta.name
+					}
+					if len(refIPs) == 0 {
+						refIPs = ownerMeta.liveIPs
+					}
+				}
+				for _, entry := range rt.vmis {
+					if entry.uid == vmiUID {
+						continue
+					}
+					if isVMIFailureSupersededByEntry(
+						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
+						desiredIPs, desiredVCPU, entry,
+					) {
+						supersededFailure = true
+						break
+					}
+					if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
+						!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
+						!(rt.vmGeneration > 0 && entry.vmGen > 0 && entry.vmGen < rt.vmGeneration) &&
+						(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
+						!(entry.vmGen > 0 && podGen > 0 && podGen > entry.vmGen) {
+						supersededFailure = true
+						break
+					}
+				}
+			}
+			if !supersededFailure {
+				for _, entry := range rt.launcherPods {
+					if isLauncherPodFailureSupersededByPod(
+						rt, failDeletion, staleVMCallback, vmiUID, ownerVMIName, ownerVMUID,
+						podTime, podGen, podIPs, podSeq, wasEverActive, desiredIPs, desiredVCPU, entry,
+					) {
+						supersededFailure = true
+						break
+					}
 				}
 			}
 		}
