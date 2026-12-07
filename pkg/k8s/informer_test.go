@@ -2509,6 +2509,130 @@ func TestRecreatedVMOwnerUIDScopePrecedesGenerationInPolicyAndSyncer(t *testing.
 			t.Fatalf("pos obs[%d]: unexpected DEGRADED when dead VM gen-12 VMI fails while recreated VM gen-2 runs: %+v", i, o)
 		}
 	}
+
+	for _, unverifiedGen := range []int64{12, 2} {
+		rtUnverified := &vmRuntimeState{
+			vmUID:        "uid-vm-new",
+			vmGeneration: 2,
+			desiredIPs:   []string{"10.20.9.50"},
+		}
+		unknownVMIEntry := vmiLiveEntry{
+			uid:          "uid-vmi-unknown",
+			name:         "vmi-unknown",
+			ownerVMUID:   "",
+			vmGen:        unverifiedGen,
+			creationTime: tLater,
+			seq:          1,
+			phase:        "Running",
+			liveIPs:      []string{"10.20.9.50"},
+		}
+		if isVMIFailureSupersededByEntry(
+			rtUnverified, false, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, 2, []string{"10.20.9.50"}, 2, false,
+			[]string{"10.20.9.50"}, 2, unknownVMIEntry,
+		) {
+			t.Fatalf("unverifiedGen=%d: unknown-owner Running VMI must not supersede confirmed current-VM gen-2 failure", unverifiedGen)
+		}
+		unknownPodEntry := launcherPodEntry{
+			uid:          "uid-pod-unknown",
+			name:         "pod-unknown",
+			vmiUID:       "uid-vmi-unknown",
+			vmiName:      "vmi-unknown",
+			ownerVMUID:   "",
+			vmGen:        unverifiedGen,
+			creationTime: tLater,
+			seq:          1,
+			phase:        "Running",
+			liveIPs:      []string{"10.20.9.50"},
+		}
+		if isLauncherPodFailureSupersededByPod(
+			rtUnverified, false, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, []string{"10.20.9.50"}, 2, false,
+			[]string{"10.20.9.50"}, 2, unknownPodEntry,
+		) {
+			t.Fatalf("unverifiedGen=%d: unknown-owner Running launcher pod must not supersede confirmed current-VM gen-2 failure", unverifiedGen)
+		}
+		if isVMIFailureSupersededByLauncherPod(
+			rtUnverified, false, "uid-vmi-new", "vmi-new", "uid-vm-new", t0, 2, []string{"10.20.9.50"},
+			[]string{"10.20.9.50"}, 2, unknownPodEntry,
+		) {
+			t.Fatalf("unverifiedGen=%d: unknown-owner Running launcher pod must not supersede confirmed current-VM gen-2 VMI failure", unverifiedGen)
+		}
+	}
+
+	for _, oldGenStr := range []string{"12", "2"} {
+		for _, order := range []string{"vmi-first", "pod-first"} {
+			for _, failKind := range []string{"vmi", "pod"} {
+				storeUnk := cache.NewStore(true)
+				syncerUnk := NewClusterSyncer(nil, storeUnk, "prod-core")
+				obsUnk := &recordedInformerObs{}
+				syncerUnk.SetBatchObserver(obsUnk)
+
+				vmiUnknown := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-recreate-unk", "Running", "10.20.9.53", &t0)
+				_ = unstructured.SetNestedField(vmiUnknown.Object, map[string]any{
+					"vm.kubevirt.io/name":       "vm-recreate-unk",
+					"kubevirt.io/vm-generation": oldGenStr,
+				}, "metadata", "labels")
+				podUnknown := makeGenerationTestLauncherPod("virt-launcher-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-recreate-unk", "Running", "10.20.9.53", &t0)
+				_ = unstructured.SetNestedField(podUnknown.Object, map[string]any{
+					"kubevirt.io":               "virt-launcher",
+					"vm.kubevirt.io/name":       "vm-recreate-unk",
+					"kubevirt.io/vm-generation": oldGenStr,
+				}, "metadata", "labels")
+				if order == "vmi-first" {
+					syncerUnk.HandleVMIUpsert(vmiUnknown)
+					syncerUnk.HandlePodUpsert(podUnknown)
+				} else {
+					syncerUnk.HandlePodUpsert(podUnknown)
+					syncerUnk.HandleVMIUpsert(vmiUnknown)
+				}
+
+				vmCur := makeGenerationTestVMManifest("vm-recreate-unk", "10.20.9.53")
+				vmCur.SetUID(types.UID("uid-vm-new"))
+				vmCur.SetGeneration(2)
+				syncerUnk.HandleVMUpsert(vmCur)
+
+				if failKind == "vmi" {
+					vmiCurFail := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-recreate-unk", "Failed", "10.20.9.53", &t0)
+					_ = unstructured.SetNestedField(vmiCurFail.Object, map[string]any{
+						"vm.kubevirt.io/name":       "vm-recreate-unk",
+						"kubevirt.io/vm-generation": "2",
+					}, "metadata", "labels")
+					_ = unstructured.SetNestedSlice(vmiCurFail.Object, []any{
+						map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-unk", "uid": "uid-vm-new"},
+					}, "metadata", "ownerReferences")
+					syncerUnk.HandleVMIUpsert(vmiCurFail)
+				} else {
+					vmiCurPend := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-recreate-unk", "Pending", "10.20.9.53", &t0)
+					_ = unstructured.SetNestedField(vmiCurPend.Object, map[string]any{
+						"vm.kubevirt.io/name":       "vm-recreate-unk",
+						"kubevirt.io/vm-generation": "2",
+					}, "metadata", "labels")
+					_ = unstructured.SetNestedSlice(vmiCurPend.Object, []any{
+						map[string]any{"kind": "VirtualMachine", "name": "vm-recreate-unk", "uid": "uid-vm-new"},
+					}, "metadata", "ownerReferences")
+					syncerUnk.HandleVMIUpsert(vmiCurPend)
+
+					podCurFail := makeGenerationTestLauncherPod("virt-launcher-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-recreate-unk", "Failed", "10.20.9.53", &t0)
+					_ = unstructured.SetNestedField(podCurFail.Object, map[string]any{
+						"kubevirt.io":               "virt-launcher",
+						"vm.kubevirt.io/name":       "vm-recreate-unk",
+						"kubevirt.io/vm-generation": "2",
+					}, "metadata", "labels")
+					syncerUnk.HandlePodUpsert(podCurFail)
+				}
+
+				foundUnkDegraded := false
+				for _, o := range obsUnk.snapshot() {
+					if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+						foundUnkDegraded = true
+						break
+					}
+				}
+				if !foundUnkDegraded {
+					t.Fatalf("oldGen=%s order=%s failKind=%s: expected DEGRADED/Failed despite unknown-owner Running runtime", oldGenStr, order, failKind)
+				}
+			}
+		}
+	}
 }
 
 func TestInformerSpecBumpWithoutReplacementPreservesLastActiveRuntimeFailure(t *testing.T) {
@@ -2692,6 +2816,64 @@ func TestInformerSpecBumpWithoutReplacementPreservesLastActiveRuntimeFailure(t *
 	for i, o := range obsRepl.snapshot() {
 		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
 			t.Fatalf("repl obs[%d]: unexpected DEGRADED when gen-1 launcher fails after healthy gen-2 replacement exists: %+v", i, o)
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		podVMIUID      string
+		deletePodFirst bool
+	}{
+		{name: "launcher-active-uid", podVMIUID: "uid-vmi-1", deletePodFirst: false},
+		{name: "launcher-deleted-uid", podVMIUID: "uid-vmi-1", deletePodFirst: true},
+		{name: "launcher-name-only", podVMIUID: "", deletePodFirst: false},
+	} {
+		storeLFirst := cache.NewStore(true)
+		syncerLFirst := NewClusterSyncer(nil, storeLFirst, "prod-core")
+		obsLFirst := &recordedInformerObs{}
+		syncerLFirst.SetBatchObserver(obsLFirst)
+
+		vmLF1 := makeGenerationTestVMManifest("vm-lfirst-only", "10.20.9.63")
+		vmLF1.SetUID(types.UID("uid-vm-lfonly"))
+		vmLF1.SetGeneration(1)
+		syncerLFirst.HandleVMUpsert(vmLF1)
+
+		podLF1 := makeGenerationTestLauncherPod("virt-launcher-1", "uid-pod-lf1", "vmi-1", tc.podVMIUID, "vm-lfirst-only", "Running", "10.20.9.63", &t0)
+		_ = unstructured.SetNestedField(podLF1.Object, map[string]any{
+			"kubevirt.io":               "virt-launcher",
+			"vm.kubevirt.io/name":       "vm-lfirst-only",
+			"kubevirt.io/vm-generation": "1",
+		}, "metadata", "labels")
+		syncerLFirst.HandlePodUpsert(podLF1)
+
+		if tc.deletePodFirst {
+			syncerLFirst.HandlePodDelete(podLF1)
+		}
+
+		vmLF2 := makeGenerationTestVMManifest("vm-lfirst-only", "10.20.9.63")
+		vmLF2.SetUID(types.UID("uid-vm-lfonly"))
+		vmLF2.SetGeneration(2)
+		syncerLFirst.HandleVMUpsert(vmLF2)
+
+		vmiLF1Fail := makeGenerationTestVMI("vmi-1", "uid-vmi-1", "vm-lfirst-only", "Failed", "10.20.9.63", &t0)
+		_ = unstructured.SetNestedField(vmiLF1Fail.Object, map[string]any{
+			"vm.kubevirt.io/name":       "vm-lfirst-only",
+			"kubevirt.io/vm-generation": "1",
+		}, "metadata", "labels")
+		_ = unstructured.SetNestedSlice(vmiLF1Fail.Object, []any{
+			map[string]any{"kind": "VirtualMachine", "name": "vm-lfirst-only", "uid": "uid-vm-lfonly"},
+		}, "metadata", "ownerReferences")
+		syncerLFirst.HandleVMIUpsert(vmiLF1Fail)
+
+		foundLFDegraded := false
+		for _, o := range obsLFirst.snapshot() {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				foundLFDegraded = true
+				break
+			}
+		}
+		if !foundLFDegraded {
+			t.Fatalf("%s: expected DEGRADED/Failed when launcher pod established prior gen-1 VMI before first Failed VMI event", tc.name)
 		}
 	}
 }
