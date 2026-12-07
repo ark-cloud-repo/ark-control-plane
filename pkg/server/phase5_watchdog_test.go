@@ -2131,3 +2131,201 @@ func TestRealRPCRejectsUpdateWhileCreateUnsettledAndAllowsAfterSettle(t *testing
 		t.Fatalf("expected new revision after UPDATE, got %+v (c1Rev=%s)", uResp.Msg.GetReceipt(), c1Rev)
 	}
 }
+
+func TestRealRPCAllowsRecreateOfSettledDeletedMemberWhileSiblingUnsettled(t *testing.T) {
+	ctx := context.Background()
+	repoDir := filepath.Join(t.TempDir(), "staged-mm-recreate.git")
+	eng, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+	syncer := k8s.NewClusterSyncer(nil, store, "")
+	syncer.SetBatchObserver(bw)
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		BatchWatchdog: bw,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+
+	c1Resp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Create vm-mm-a and vm-mm-b",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-mm-create-a",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-mm-a",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-mm-a", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+				}),
+			},
+			{
+				OperationId: "op-mm-create-b",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-mm-b",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-mm-b", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.182"}},
+				}),
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("commit staged 2-VM create: %v", err)
+	}
+	c1Rev := c1Resp.Msg.GetReceipt().GetRevision().GetId()
+	unsettledBeforeDel, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(unsettledBeforeDel) != 1 || unsettledBeforeDel[0].CommitRevID != c1Rev {
+		t.Fatalf("expected 1 unsettled batch at c1Rev=%s, got (%+v, %v)", c1Rev, unsettledBeforeDel, err)
+	}
+	c1BatchID := unsettledBeforeDel[0].BatchID
+
+	dResp, err := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Comment: "Delete vm-mm-a while vm-mm-b unsettled",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-mm-delete-a",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-mm-a",
+			},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("commit delete vm-mm-a: %v", err)
+	}
+	delRev := dResp.Msg.GetReceipt().GetRevision().GetId()
+
+	recreateReq := func(opID string) *arkv1.CommitTransactionRequest {
+		return &arkv1.CommitTransactionRequest{
+			Mode:    arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+			Comment: "Recreate vm-mm-a reusing 10.20.1.181",
+			Operations: []*arkv1.TransactionOperation{
+				{
+					OperationId: opID,
+					Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+					TenantId:    "prod-core",
+					TargetName:  "vm-mm-a",
+					Spec: makeStruct(t, map[string]any{
+						"id": "vm-mm-a", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+						"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.181"}},
+					}),
+				},
+			},
+		}
+	}
+
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(recreateReq("op-mm-recreate-blocked"))); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition while DELETE unsettled, got %v", err)
+	} else if !strings.Contains(err.Error(), ErrUnsettledDeletePending.Error()) {
+		t.Fatalf("expected ErrUnsettledDeletePending, got %v", err)
+	}
+
+	syncer.HandleVMDelete(makeVMCR("prod-core", "vm-mm-a", "Stopped", 2))
+	syncer.HandleFluxKustomizationUpsert(makeFluxKustomizationUnstructured("main@sha1:"+delRev, "", true, false, "ReconciliationSucceeded"))
+
+	if _, ph, ok := bw.ActiveBatch(c1BatchID); !ok || ph != "Monitoring" {
+		t.Fatalf("expected batch 1 %s to remain Monitoring with vm-mm-b unsettled, got (%q, %v)", c1BatchID, ph, ok)
+	}
+	if !eng.IsPendingBatchMemberSuperseded(c1BatchID, "prod-core|RESOURCE_KIND_VIRTUAL_MACHINE|vm-mm-a") {
+		t.Fatalf("expected vm-mm-a superseded in batch %s after delete settled", c1BatchID)
+	}
+	if eng.IsPendingBatchMemberSuperseded(c1BatchID, "prod-core|RESOURCE_KIND_VIRTUAL_MACHINE|vm-mm-b") {
+		t.Fatalf("expected sibling vm-mm-b NOT superseded in batch %s", c1BatchID)
+	}
+	if owner, taken := store.HasIP("10.20.1.181"); taken {
+		t.Fatalf("expected 10.20.1.181 freed after delete settled, still held by %q", owner)
+	}
+
+	updateSiblingReq := &arkv1.CommitTransactionRequest{
+		Mode:    arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Comment: "Update unsettled sibling vm-mm-b",
+		Operations: []*arkv1.TransactionOperation{
+			{
+				OperationId: "op-mm-update-b-blocked",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-mm-b",
+				Spec: makeStruct(t, map[string]any{
+					"id": "vm-mm-b", "vcpu": 4, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+					"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.182"}},
+				}),
+			},
+		},
+	}
+	if _, err := txClient.CommitTransaction(ctx, connect.NewRequest(updateSiblingReq)); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition updating unsettled sibling vm-mm-b, got %v", err)
+	} else if !strings.Contains(err.Error(), ErrUnsettledTransactionPending.Error()) {
+		t.Fatalf("expected ErrUnsettledTransactionPending on sibling vm-mm-b, got %v", err)
+	}
+
+	eng2, err := gitengine.OpenBare(repoDir, gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare restart: %v", err)
+	}
+	store2 := cache.NewStore(true)
+	if err := store2.Seed(ctx, eng2); err != nil {
+		t.Fatalf("Seed restart: %v", err)
+	}
+	if files, fErr := eng2.CurrentTreeFiles(); fErr == nil && len(files) > 0 {
+		store2.SyncFromGitTree(files, nil)
+	}
+	val2 := validator.NewValidator(store2, validator.StandaloneDryRunner{})
+	bw2 := watchdog.NewBatchWatchdog(store2, eng2, val2, nil)
+	if recovered, err := bw2.RecoverPendingBatches(ctx); err != nil || recovered != 1 {
+		t.Fatalf("RecoverPendingBatches restart = (%d, %v), want (1, nil)", recovered, err)
+	}
+	rec2, ph2, ok2 := bw2.ActiveBatch(c1BatchID)
+	if !ok2 || ph2 != "Monitoring" || len(rec2.Members) != 2 {
+		t.Fatalf("expected recovered batch %s in Monitoring with 2 members, got (ok=%v, ph=%q, len=%d)", c1BatchID, ok2, ph2, len(rec2.Members))
+	}
+	for _, m := range rec2.Members {
+		if m.Name == "vm-mm-a" && !m.Superseded {
+			t.Fatalf("expected recovered member vm-mm-a Superseded=true, got %+v", m)
+		}
+		if m.Name == "vm-mm-b" && m.Superseded {
+			t.Fatalf("expected recovered sibling member vm-mm-b Superseded=false, got %+v", m)
+		}
+	}
+
+	srv2 := NewServerWithOptions(store2, eng2, val2, upgrade.NewManager(store2, eng2, nil), nil, ServerOptions{
+		BatchWatchdog: bw2,
+	})
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+	txClient2 := arkv1connect.NewTransactionServiceClient(ts2.Client(), ts2.URL)
+
+	if _, err := txClient2.CommitTransaction(ctx, connect.NewRequest(updateSiblingReq)); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("post-restart: expected CodeFailedPrecondition updating unsettled sibling vm-mm-b, got %v", err)
+	} else if !strings.Contains(err.Error(), ErrUnsettledTransactionPending.Error()) {
+		t.Fatalf("post-restart: expected ErrUnsettledTransactionPending on sibling vm-mm-b, got %v", err)
+	}
+
+	recreateResp, err := txClient2.CommitTransaction(ctx, connect.NewRequest(recreateReq("op-mm-recreate-ok")))
+	if err != nil {
+		t.Fatalf("expected recreate of settled deleted vm-mm-a to succeed while vm-mm-b unsettled, got %v", err)
+	}
+	recreateRev := recreateResp.Msg.GetReceipt().GetRevision().GetId()
+	if recreateRev == "" || recreateRev == delRev {
+		t.Fatalf("expected new revision for recreate of vm-mm-a, got %+v (delRev=%s)", recreateResp.Msg.GetReceipt(), delRev)
+	}
+	if owner, taken := store2.HasIP("10.20.1.181"); !taken || owner != "vm-mm-a" {
+		t.Fatalf("expected 10.20.1.181 reclaimed by recreated vm-mm-a, got (%q, %v)", owner, taken)
+	}
+}
