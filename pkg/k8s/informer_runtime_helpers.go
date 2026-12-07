@@ -347,10 +347,21 @@ func isLauncherPodFailureSupersededByPod(
 	if entry.vmiUID == vmiUID && vmiUID != "" {
 		return false
 	}
-	if entry.vmGen > 0 && podGen > 0 && entry.vmGen != podGen {
+	if rt != nil && rt.vmUID != "" {
+		if entry.ownerVMUID != "" && entry.ownerVMUID != rt.vmUID {
+			return false
+		}
+		if ownerVMUID != "" && ownerVMUID != rt.vmUID && entry.ownerVMUID == rt.vmUID {
+			return true
+		}
+	}
+	differentOwners := entry.ownerVMUID != "" && ownerVMUID != "" && entry.ownerVMUID != ownerVMUID
+	failFromOtherVM := rt != nil && rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID
+	sameOwnerScope := !differentOwners && !failFromOtherVM
+	if sameOwnerScope && entry.vmGen > 0 && podGen > 0 && entry.vmGen != podGen {
 		return entry.vmGen > podGen
 	}
-	if rt != nil && rt.vmGeneration > 0 {
+	if sameOwnerScope && rt != nil && rt.vmGeneration > 0 {
 		if podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration {
 			return false
 		}
@@ -361,8 +372,11 @@ func isLauncherPodFailureSupersededByPod(
 			return false
 		}
 	}
-	if rt != nil && rt.vmUID != "" && entry.ownerVMUID != "" && ownerVMUID != "" && entry.ownerVMUID != ownerVMUID {
-		return entry.ownerVMUID == rt.vmUID
+	if differentOwners {
+		if !entry.creationTime.IsZero() && !podTime.IsZero() && !entry.creationTime.Equal(podTime) {
+			return entry.creationTime.After(podTime)
+		}
+		return false
 	}
 	if !entry.creationTime.IsZero() && !podTime.IsZero() && !entry.creationTime.Equal(podTime) {
 		return entry.creationTime.After(podTime)
@@ -425,24 +439,38 @@ func isVMIFailureSupersededByLauncherPod(
 	if pod.vmiUID == "" && pod.vmiName != "" && failVMIName != "" && pod.vmiName == failVMIName {
 		return false
 	}
-	if pod.vmGen > 0 && failGen > 0 && pod.vmGen != failGen {
-		return pod.vmGen > failGen && runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+	if rt != nil && rt.vmUID != "" {
+		if pod.ownerVMUID != "" && pod.ownerVMUID != rt.vmUID {
+			return false
+		}
+		if failOwnerVMUID != "" && failOwnerVMUID != rt.vmUID && pod.ownerVMUID == rt.vmUID {
+			return runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+		}
 	}
-	if rt != nil && rt.vmGeneration > 0 {
+	differentOwners := pod.ownerVMUID != "" && failOwnerVMUID != "" && pod.ownerVMUID != failOwnerVMUID
+	failFromOtherVM := rt != nil && rt.vmUID != "" && failOwnerVMUID != "" && failOwnerVMUID != rt.vmUID
+	sameOwnerScope := !differentOwners && !failFromOtherVM
+	if sameOwnerScope && pod.vmGen > 0 && failGen > 0 && pod.vmGen != failGen {
+		return pod.vmGen > failGen && runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+	}
+	if sameOwnerScope && rt != nil && rt.vmGeneration > 0 {
 		if failGen >= rt.vmGeneration && pod.vmGen < rt.vmGeneration {
 			return false
 		}
 		if pod.vmGen >= rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
-			return runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+			return runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
 		}
 		if pod.vmGen > 0 && pod.vmGen < rt.vmGeneration && failGen == 0 {
 			return false
 		}
 	}
-	if rt != nil && rt.vmUID != "" && pod.ownerVMUID != "" && failOwnerVMUID != "" && pod.ownerVMUID != failOwnerVMUID {
-		return pod.ownerVMUID == rt.vmUID && runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
+	if differentOwners {
+		if !pod.creationTime.IsZero() && !failTime.IsZero() && !pod.creationTime.Equal(failTime) {
+			return pod.creationTime.After(failTime) && (len(desiredIPs) == 0 || hasAllIPs(pod.liveIPs, desiredIPs))
+		}
+		return false
 	}
-	if !runtimeTargetMatches(rt, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
+	if !runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
 		return false
 	}
 	if isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) {
