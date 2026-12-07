@@ -78,8 +78,8 @@ func isLauncherPodFailureSupersededByPod(
 				return false
 			}
 		}
-		if entry.ownerVMUID == "" && ownerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
-			entry.vmGen == rt.vmGeneration && podGen > 0 && podGen < rt.vmGeneration {
+		if entry.ownerVMUID == "" && ownerVMUID == "" && entry.vmGen > 0 && podGen > 0 && entry.vmGen > podGen &&
+			(rt == nil || rt.vmGeneration == 0 || (entry.vmGen <= rt.vmGeneration && podGen < rt.vmGeneration)) {
 			return true
 		}
 	}
@@ -204,8 +204,8 @@ func isVMIFailureSupersededByLauncherPod(
 				return false
 			}
 		}
-		if pod.ownerVMUID == "" && failOwnerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
-			pod.vmGen == rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
+		if pod.ownerVMUID == "" && failOwnerVMUID == "" && pod.vmGen > 0 && failGen > 0 && pod.vmGen > failGen &&
+			(rt == nil || rt.vmGeneration == 0 || (pod.vmGen <= rt.vmGeneration && failGen < rt.vmGeneration)) {
 			return runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0)
 		}
 	}

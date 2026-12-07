@@ -146,8 +146,8 @@ func isVMIFailureSupersededByEntry(
 				return false
 			}
 		}
-		if entry.ownerVMUID == "" && failOwnerVMUID == "" && rt != nil && rt.vmGeneration > 0 &&
-			entry.vmGen == rt.vmGeneration && failGen > 0 && failGen < rt.vmGeneration {
+		if entry.ownerVMUID == "" && failOwnerVMUID == "" && entry.vmGen > 0 && failGen > 0 && entry.vmGen > failGen &&
+			(rt == nil || rt.vmGeneration == 0 || (entry.vmGen <= rt.vmGeneration && failGen < rt.vmGeneration)) {
 			return true
 		}
 	}
