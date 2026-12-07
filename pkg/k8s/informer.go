@@ -719,6 +719,22 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		creationTime: vmiTime,
 		liveIPs:      vmiIPs,
 	}
+	for pk, pod := range rt.launcherPods {
+		if pod.vmiUID == vmiKey {
+			changed := false
+			if pod.ownerVMUID == "" && ownerVMUID != "" {
+				pod.ownerVMUID = ownerVMUID
+				changed = true
+			}
+			if pod.vmGen == 0 && vmiGen > 0 {
+				pod.vmGen = vmiGen
+				changed = true
+			}
+			if changed {
+				rt.launcherPods[pk] = pod
+			}
+		}
+	}
 	wasEverActive := rt.everActiveVMI[vmiKey]
 	if isTerminal {
 		delete(rt.vmis, vmiKey)
@@ -741,8 +757,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	allowSynthesizeNICs := !staleVMCallback && len(desiredIPs) == 0 && len(rt.desiredIPs) == 0
 	supersededFailure := false
 	if isFailed {
-		if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
-			(rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration) {
+		if rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 			supersededFailure = true
 		}
 		if !supersededFailure && hasActiveVMI {
@@ -766,6 +781,12 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 					break
 				}
 			}
+		}
+		if !supersededFailure && rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration &&
+			!wasEverActive &&
+			(rt.activeVMIUID == "" || rt.activeVMIUID != vmiKey) &&
+			(rt.activeVMIName == "" || rt.activeVMIName != u.GetName()) {
+			supersededFailure = true
 		}
 	}
 	vmPresent := rt.vmPresent
@@ -1023,16 +1044,20 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 
 	ownerMeta, hasOwnerMeta := rt.vmiMetaByKey[vmiUID]
 	ownerActive, ownsActive := rt.vmis[vmiUID]
-	ownerVMUID := ""
+	ownerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
 	ownerVCPU := uint32(0)
 	if ownsActive {
-		ownerVMUID = ownerActive.ownerVMUID
+		if ownerVMUID == "" {
+			ownerVMUID = ownerActive.ownerVMUID
+		}
 		ownerVCPU = ownerActive.vcpu
 		if podGen == 0 {
 			podGen = ownerActive.vmGen
 		}
 	} else if hasOwnerMeta {
-		ownerVMUID = ownerMeta.ownerVMUID
+		if ownerVMUID == "" {
+			ownerVMUID = ownerMeta.ownerVMUID
+		}
 		ownerVCPU = ownerMeta.vcpu
 		if podGen == 0 {
 			podGen = ownerMeta.vmGen
@@ -1059,8 +1084,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	if isFailed {
-		if (rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID) ||
-			(rt.vmGeneration > 0 && podGen > 0 && podGen < rt.vmGeneration) {
+		if rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 			supersededFailure = true
 		}
 		if !supersededFailure && (hasActiveVMI || hasActivePods) {
@@ -1103,6 +1127,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 						break
 					}
 					if !ownsActive && !hasOwnerMeta && strings.EqualFold(entry.phase, "Running") &&
+						!(rt.vmUID != "" && entry.ownerVMUID != "" && entry.ownerVMUID != rt.vmUID) &&
+						!(entry.ownerVMUID != "" && ownerVMUID != "" && entry.ownerVMUID != ownerVMUID) &&
 						!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
 						!(rt.vmGeneration > 0 && entry.vmGen > 0 && entry.vmGen < rt.vmGeneration) &&
 						(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
@@ -1123,6 +1149,12 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 					}
 				}
 			}
+		}
+		if !supersededFailure && rt.vmGeneration > 0 && podGen > 0 && podGen < rt.vmGeneration &&
+			!wasEverActive && !ownsActive && !rt.everActiveVMI[vmiUID] &&
+			(rt.activeVMIUID == "" || rt.activeVMIUID != vmiUID) &&
+			(rt.activeVMIName == "" || rt.activeVMIName != ownerVMIName) {
+			supersededFailure = true
 		}
 	}
 	vmPresent := rt.vmPresent
