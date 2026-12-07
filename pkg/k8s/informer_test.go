@@ -1977,3 +1977,317 @@ func TestInformerReplacementWithoutGenerationDoesNotFalseRollback(t *testing.T) 
 		}
 	}
 }
+
+func TestGenerationTakesPrecedenceOverLaterCreationTimeForVMIAndLauncherPod(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
+
+	for _, runOffset := range []time.Duration{0, time.Second} {
+		runTime := t0.Add(runOffset)
+		for _, runGen := range []string{"1", ""} {
+			storeVMI := cache.NewStore(true)
+			syncerVMI := NewClusterSyncer(nil, storeVMI, "prod-core")
+			obsVMI := &recordedInformerObs{}
+			syncerVMI.SetBatchObserver(obsVMI)
+
+			vm := makeGenerationTestVMManifest("vm-gen-prec", "10.20.8.20")
+			vm.SetGeneration(2)
+			_ = unstructured.SetNestedField(vm.Object, "uid-vm-gen-prec", "metadata", "uid")
+			syncerVMI.HandleVMUpsert(vm)
+
+			vmiRun := makeGenerationTestVMI("vmi-run", "uid-vmi-run", "vm-gen-prec", "Running", "10.20.8.20", &runTime)
+			vmiRunLabels := map[string]any{"vm.kubevirt.io/name": "vm-gen-prec"}
+			if runGen != "" {
+				vmiRunLabels["kubevirt.io/vm-generation"] = runGen
+			}
+			_ = unstructured.SetNestedField(vmiRun.Object, vmiRunLabels, "metadata", "labels")
+			syncerVMI.HandleVMIUpsert(vmiRun)
+
+			vmiFail := makeGenerationTestVMI("vmi-fail", "uid-vmi-fail", "vm-gen-prec", "Failed", "10.20.8.20", &t0)
+			_ = unstructured.SetNestedField(vmiFail.Object, map[string]any{
+				"vm.kubevirt.io/name":       "vm-gen-prec",
+				"kubevirt.io/vm-generation": "2",
+			}, "metadata", "labels")
+			syncerVMI.HandleVMIUpsert(vmiFail)
+
+			foundVMI := false
+			for _, o := range obsVMI.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundVMI = true
+					break
+				}
+			}
+			if !foundVMI {
+				t.Fatalf("VMI runOffset=%v runGen=%q: expected DEGRADED/Failed for gen-2 failed VMI despite later Running VMI", runOffset, runGen)
+			}
+
+			storePod := cache.NewStore(true)
+			syncerPod := NewClusterSyncer(nil, storePod, "prod-core")
+			obsPod := &recordedInformerObs{}
+			syncerPod.SetBatchObserver(obsPod)
+
+			vmPod := makeGenerationTestVMManifest("vm-pod-gen-prec", "10.20.8.20")
+			vmPod.SetGeneration(2)
+			_ = unstructured.SetNestedField(vmPod.Object, "uid-vm-pod-gen-prec", "metadata", "uid")
+			syncerPod.HandleVMUpsert(vmPod)
+
+			podRun := makeGenerationTestLauncherPod("virt-launcher-run", "uid-pod-run", "vmi-run", "uid-vmi-run", "vm-pod-gen-prec", "Running", "10.20.8.20", &runTime)
+			podRunLabels := map[string]any{
+				"kubevirt.io":         "virt-launcher",
+				"vm.kubevirt.io/name": "vm-pod-gen-prec",
+			}
+			if runGen != "" {
+				podRunLabels["kubevirt.io/vm-generation"] = runGen
+			}
+			_ = unstructured.SetNestedField(podRun.Object, podRunLabels, "metadata", "labels")
+			syncerPod.HandlePodUpsert(podRun)
+
+			podFail := makeGenerationTestLauncherPod("virt-launcher-fail", "uid-pod-fail", "vmi-fail", "uid-vmi-fail", "vm-pod-gen-prec", "Failed", "10.20.8.20", &t0)
+			_ = unstructured.SetNestedField(podFail.Object, map[string]any{
+				"kubevirt.io":               "virt-launcher",
+				"vm.kubevirt.io/name":       "vm-pod-gen-prec",
+				"kubevirt.io/vm-generation": "2",
+			}, "metadata", "labels")
+			syncerPod.HandlePodUpsert(podFail)
+
+			foundPod := false
+			for _, o := range obsPod.snapshot() {
+				if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+					foundPod = true
+					break
+				}
+			}
+			if !foundPod {
+				t.Fatalf("Pod runOffset=%v runGen=%q: expected DEGRADED/Failed for gen-2 failed launcher pod despite later Running pod", runOffset, runGen)
+			}
+		}
+	}
+
+	tEarly := t0.Add(-5 * time.Second)
+	storeCtrl1 := cache.NewStore(true)
+	syncerCtrl1 := NewClusterSyncer(nil, storeCtrl1, "prod-core")
+	obsCtrl1 := &recordedInformerObs{}
+	syncerCtrl1.SetBatchObserver(obsCtrl1)
+	vmCtrl1 := makeGenerationTestVMManifest("vm-ctrl-gen2-earlier", "10.20.8.21")
+	vmCtrl1.SetGeneration(2)
+	syncerCtrl1.HandleVMUpsert(vmCtrl1)
+	vmiG2Early := makeGenerationTestVMI("vmi-g2", "uid-vmi-g2", "vm-ctrl-gen2-earlier", "Running", "10.20.8.21", &tEarly)
+	_ = unstructured.SetNestedField(vmiG2Early.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-ctrl-gen2-earlier",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	syncerCtrl1.HandleVMIUpsert(vmiG2Early)
+	vmiG1Late := makeGenerationTestVMI("vmi-g1", "uid-vmi-g1", "vm-ctrl-gen2-earlier", "Failed", "10.20.8.10", &t0)
+	_ = unstructured.SetNestedField(vmiG1Late.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-ctrl-gen2-earlier",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerCtrl1.HandleVMIUpsert(vmiG1Late)
+	for i, o := range obsCtrl1.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("ctrl1 obs[%d]: gen-2 Running should supersede gen-1 Failed even with earlier timestamp: %+v", i, o)
+		}
+	}
+
+	tLate := t0.Add(time.Second)
+	storeCtrl2 := cache.NewStore(true)
+	syncerCtrl2 := NewClusterSyncer(nil, storeCtrl2, "prod-core")
+	obsCtrl2 := &recordedInformerObs{}
+	syncerCtrl2.SetBatchObserver(obsCtrl2)
+	vmCtrl2 := makeGenerationTestVMManifest("vm-ctrl-samegen-later", "10.20.8.22")
+	vmCtrl2.SetGeneration(2)
+	syncerCtrl2.HandleVMUpsert(vmCtrl2)
+	vmiG2RunLate := makeGenerationTestVMI("vmi-g2-new", "uid-vmi-g2-new", "vm-ctrl-samegen-later", "Running", "10.20.8.22", &tLate)
+	_ = unstructured.SetNestedField(vmiG2RunLate.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-ctrl-samegen-later",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	syncerCtrl2.HandleVMIUpsert(vmiG2RunLate)
+	vmiG2FailOld := makeGenerationTestVMI("vmi-g2-old", "uid-vmi-g2-old", "vm-ctrl-samegen-later", "Failed", "10.20.8.10", &t0)
+	_ = unstructured.SetNestedField(vmiG2FailOld.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-ctrl-samegen-later",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	syncerCtrl2.HandleVMIUpsert(vmiG2FailOld)
+	for i, o := range obsCtrl2.snapshot() {
+		if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+			t.Fatalf("ctrl2 obs[%d]: later same-gen Running VMI should supersede earlier gen-2 Failed VMI: %+v", i, o)
+		}
+	}
+}
+
+func TestInformerReplacementLauncherPodArrivingBeforeNewVMISuppressesOldMissingGenVMIFailure(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 13, 5, 0, 0, time.UTC)
+
+	for _, oldGen := range []string{"", "1"} {
+		ctx := context.Background()
+		store := cache.NewStore(true)
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		if err := store.ReserveIP("10.20.1.10", "vm-vm-lfirst"); err != nil {
+			t.Fatalf("ReserveIP old: %v", err)
+		}
+		res, err := store.ReserveBatchIPs(
+			[]cache.IPClaim{{IP: "10.20.1.20", OwnerID: "vm-vm-lfirst"}},
+			[]cache.IPClaim{{IP: "10.20.1.10", OwnerID: "vm-vm-lfirst"}},
+		)
+		if err != nil {
+			t.Fatalf("ReserveBatchIPs: %v", err)
+		}
+		store.MarkBatchReservationCommitted(res)
+		manifestPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-lfirst")
+		if err != nil {
+			t.Fatalf("ManifestPath: %v", err)
+		}
+		priorY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-lfirst", map[string]any{
+			"id": "vm-vm-lfirst", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.10"}},
+		})
+		newY, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-lfirst", map[string]any{
+			"id": "vm-vm-lfirst", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.20"}},
+		})
+		_, rev, _, err := eng.CommitWithLeaseCheck(ctx, "admin@ark", "127.0.0.1", "prod-core", "", "launcher before vmi",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1}, nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: manifestPath, Content: newY}}}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("CommitWithLeaseCheck: %v", err)
+		}
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		bw := watchdog.NewBatchWatchdog(store, eng, val, nil)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		syncer.SetBatchObserver(bw)
+		if err := bw.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+			BatchID: "b-lfirst", TenantID: "prod-core", CommitRevID: rev.Id,
+			Members: []watchdog.BatchMember{{
+				OperationID: "op-lfirst", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name: "vm-lfirst", OwnerID: "vm-vm-lfirst", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+				IP: "10.20.1.20", PriorIP: "10.20.1.10", PriorYAML: priorY,
+			}},
+		}, res); err != nil {
+			t.Fatalf("RegisterCommittedBatch: %v", err)
+		}
+
+		vm := makeGenerationTestVMManifest("vm-lfirst", "10.20.1.20")
+		vm.SetGeneration(2)
+		_ = unstructured.SetNestedField(vm.Object, "uid-vm-lfirst", "metadata", "uid")
+		_ = unstructured.SetNestedField(vm.Object, "uid-vmi-new", "status", "vmiUID")
+		_ = unstructured.SetNestedField(vm.Object, "vmi-new", "status", "vmiName")
+		syncer.HandleVMUpsert(vm)
+
+		podNew := makeGenerationTestLauncherPod("virt-launcher-new", "uid-pod-new", "vmi-new", "uid-vmi-new", "vm-lfirst", "Running", "10.20.1.20", &t0)
+		_ = unstructured.SetNestedField(podNew.Object, map[string]any{
+			"kubevirt.io":               "virt-launcher",
+			"vm.kubevirt.io/name":       "vm-lfirst",
+			"kubevirt.io/vm-generation": "2",
+		}, "metadata", "labels")
+		syncer.HandlePodUpsert(podNew)
+
+		vmiOld := makeGenerationTestVMI("vmi-old", "uid-vmi-old", "vm-lfirst", "Failed", "10.20.1.10", &t0)
+		delTS := metav1.NewTime(t0.Add(time.Second))
+		vmiOld.SetDeletionTimestamp(&delTS)
+		vmiOldLabels := map[string]any{"vm.kubevirt.io/name": "vm-lfirst"}
+		if oldGen != "" {
+			vmiOldLabels["kubevirt.io/vm-generation"] = oldGen
+		}
+		_ = unstructured.SetNestedField(vmiOld.Object, vmiOldLabels, "metadata", "labels")
+		syncer.HandleVMIUpsert(vmiOld)
+
+		if _, ph, exists := bw.ActiveBatch("b-lfirst"); !exists || ph == "RollingBackRuntime" || ph == "RolledBackRuntime" {
+			t.Fatalf("oldGen=%q: expected healthy watchdog phase without rollback before new VMI arrives, got (%q, %v)", oldGen, ph, exists)
+		}
+
+		vmiNew := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-lfirst", "Running", "10.20.1.20", &t0)
+		_ = unstructured.SetNestedField(vmiNew.Object, map[string]any{
+			"vm.kubevirt.io/name":       "vm-lfirst",
+			"kubevirt.io/vm-generation": "2",
+		}, "metadata", "labels")
+		syncer.HandleVMIUpsert(vmiNew)
+		syncer.HandleFluxKustomizationUpsert(makeInformerTestFluxKS("main@sha1:"+rev.Id, "", true, false, "ReconciliationSucceeded"))
+
+		if _, ph, exists := bw.ActiveBatch("b-lfirst"); !exists || ph != "Done" {
+			t.Fatalf("oldGen=%q: expected batch settled Done, got (%q, %v)", oldGen, ph, exists)
+		}
+	}
+
+	ctxCtrl := context.Background()
+	storeCtrl := cache.NewStore(true)
+	engCtrl, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory ctrl: %v", err)
+	}
+	if err := storeCtrl.ReserveIP("10.20.1.10", "vm-vm-lctrl"); err != nil {
+		t.Fatalf("ReserveIP ctrl: %v", err)
+	}
+	resCtrl, err := storeCtrl.ReserveBatchIPs(
+		[]cache.IPClaim{{IP: "10.20.1.20", OwnerID: "vm-vm-lctrl"}},
+		[]cache.IPClaim{{IP: "10.20.1.10", OwnerID: "vm-vm-lctrl"}},
+	)
+	if err != nil {
+		t.Fatalf("ReserveBatchIPs ctrl: %v", err)
+	}
+	storeCtrl.MarkBatchReservationCommitted(resCtrl)
+	manifestPathCtrl, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-lctrl")
+	priorYCtrl, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-lctrl", map[string]any{
+		"id": "vm-vm-lctrl", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.10"}},
+	})
+	newYCtrl, _ := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-lctrl", map[string]any{
+		"id": "vm-vm-lctrl", "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+		"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": "10.20.1.20"}},
+	})
+	_, revCtrl, _, err := engCtrl.CommitWithLeaseCheck(ctxCtrl, "admin@ark", "127.0.0.1", "prod-core", "", "current gen fail ctrl",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "",
+		&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1}, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: manifestPathCtrl, Content: newYCtrl}}}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("CommitWithLeaseCheck ctrl: %v", err)
+	}
+	valCtrl := validator.NewValidator(storeCtrl, validator.StandaloneDryRunner{})
+	bwCtrl := watchdog.NewBatchWatchdog(storeCtrl, engCtrl, valCtrl, nil)
+	syncerCtrl := NewClusterSyncer(nil, storeCtrl, "prod-core")
+	syncerCtrl.SetBatchObserver(bwCtrl)
+	if err := bwCtrl.RegisterCommittedBatch(watchdog.PendingBatchRecord{
+		BatchID: "b-lctrl", TenantID: "prod-core", CommitRevID: revCtrl.Id,
+		Members: []watchdog.BatchMember{{
+			OperationID: "op-lctrl", TenantID: "prod-core", Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Name: "vm-lctrl", OwnerID: "vm-vm-lctrl", Action: arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+			IP: "10.20.1.20", PriorIP: "10.20.1.10", PriorYAML: priorYCtrl,
+		}},
+	}, resCtrl); err != nil {
+		t.Fatalf("RegisterCommittedBatch ctrl: %v", err)
+	}
+	vmCtrl := makeGenerationTestVMManifest("vm-lctrl", "10.20.1.20")
+	vmCtrl.SetGeneration(2)
+	_ = unstructured.SetNestedField(vmCtrl.Object, "uid-vm-lctrl", "metadata", "uid")
+	_ = unstructured.SetNestedField(vmCtrl.Object, "uid-vmi-new", "status", "vmiUID")
+	_ = unstructured.SetNestedField(vmCtrl.Object, "vmi-new", "status", "vmiName")
+	syncerCtrl.HandleVMUpsert(vmCtrl)
+
+	podStale := makeGenerationTestLauncherPod("virt-launcher-old", "uid-pod-old", "vmi-old", "uid-vmi-old", "vm-lctrl", "Running", "10.20.1.20", &t0)
+	_ = unstructured.SetNestedField(podStale.Object, map[string]any{
+		"kubevirt.io":               "virt-launcher",
+		"vm.kubevirt.io/name":       "vm-lctrl",
+		"kubevirt.io/vm-generation": "1",
+	}, "metadata", "labels")
+	syncerCtrl.HandlePodUpsert(podStale)
+
+	vmiNewFail := makeGenerationTestVMI("vmi-new", "uid-vmi-new", "vm-lctrl", "Failed", "10.20.1.20", &t0)
+	_ = unstructured.SetNestedField(vmiNewFail.Object, map[string]any{
+		"vm.kubevirt.io/name":       "vm-lctrl",
+		"kubevirt.io/vm-generation": "2",
+	}, "metadata", "labels")
+	syncerCtrl.HandleVMIUpsert(vmiNewFail)
+
+	if _, ph, exists := bwCtrl.ActiveBatch("b-lctrl"); !exists || (ph != "RollingBackRuntime" && ph != "RolledBackRuntime") {
+		t.Fatalf("ctrl: expected RollingBackRuntime/RolledBackRuntime when gen-2 active VMI fails, got (%q, %v)", ph, exists)
+	}
+}
