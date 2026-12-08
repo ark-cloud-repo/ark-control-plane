@@ -101,7 +101,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		failKey = podKey
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
-	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
+	desiredIPs, desiredVCPU, _ := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
 	deferThis := false
 	emitThis := false
@@ -147,7 +147,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 						continue
 					}
 					if isVMIFailureSupersededByEntry(
-						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, failSeq, refEverActive,
+						rt, failDeletion, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, failSeq, refEverActive,
 						desiredIPs, desiredVCPU, entry,
 					) {
 						supersededFailure = true
@@ -170,8 +170,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			if !supersededFailure {
 				for _, entry := range rt.launcherPods {
 					if isLauncherPodFailureSupersededByPod(
-						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID,
-						refTime, podGen, refIPs, failSeq, refEverActive, desiredIPs, desiredVCPU, entry,
+						rt, failDeletion, vmiUID, ownerVMUID,
+						refTime, podGen, refIPs, failSeq, refEverActive, desiredIPs, entry,
 					) {
 						supersededFailure = true
 						break
@@ -179,16 +179,14 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 				}
 			}
 		}
-		if !supersededFailure && rt.vmGeneration > 0 && podGen > 0 && podGen < rt.vmGeneration &&
-			!wasEverActive && !ownsActive && !rt.everActiveVMI[vmiUID] &&
-			!(vmiUID == "" && ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName]) &&
-			!isCurrentActiveVMI(rt, vmiUID, ownerVMIName) {
+		if !supersededFailure && !refEverActive && !ownsActive &&
+			hasConfirmedCurrentGenVMI(rt, failKey, vmiUID, ownerVMIName, podGen) {
 			supersededFailure = true
 		}
 		if !supersededFailure {
 			if !rt.vmDeleted && isFailureDeferrableByCandidatePod(
-				rt, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, refIPs, failSeq, refEverActive,
-				desiredIPs, desiredVCPU,
+				rt, vmiUID, refName, ownerVMUID, refTime, podGen, refIPs, failSeq, refEverActive,
+				desiredIPs,
 			) {
 				deferThis = true
 			} else {
@@ -305,7 +303,6 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 		aggStatus, aggDetail, aggIPs,
 	)
 }
-
 
 func (s *ClusterSyncer) resolveLauncherPodOwner(u *unstructured.Unstructured) (string, string, string) {
 	if u == nil {

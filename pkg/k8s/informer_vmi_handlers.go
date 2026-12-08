@@ -11,20 +11,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-
-func isCurrentActiveVMI(rt *vmRuntimeState, vmiUID, vmiName string) bool {
-	if rt == nil {
-		return false
-	}
-	if rt.activeVMIUID != "" && vmiUID != "" {
-		return rt.activeVMIUID == vmiUID
-	}
-	if rt.activeVMIName != "" && vmiName != "" {
-		return rt.activeVMIName == vmiName
-	}
-	return false
-}
-
 func hasActiveLauncherForVMI(rt *vmRuntimeState, vmiKey, vmiName string) bool {
 	if rt == nil {
 		return false
@@ -133,7 +119,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		vmiTime = prevMeta.creationTime
 	}
 	rt.vmiMetaByKey[vmiKey] = vmiRuntimeMeta{
-		uid:          vmiKey,
+		uid:          string(u.GetUID()),
 		name:         u.GetName(),
 		ownerVMUID:   ownerVMUID,
 		vmGen:        vmiGen,
@@ -214,7 +200,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		if !supersededFailure && hasActiveVMI {
 			for _, entry := range rt.vmis {
 				if isVMIFailureSupersededByEntry(
-					rt, failDeletion, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, failSeq, wasEverActive,
+					rt, failDeletion, ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, failSeq, wasEverActive,
 					desiredIPs, desiredVCPU, entry,
 				) {
 					supersededFailure = true
@@ -225,23 +211,22 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		if !supersededFailure && hasActivePods {
 			for _, pod := range rt.launcherPods {
 				if isVMIFailureSupersededByLauncherPod(
-					rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
-					desiredIPs, desiredVCPU, pod,
+					rt, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
+					desiredIPs, pod,
 				) {
 					supersededFailure = true
 					break
 				}
 			}
 		}
-		if !supersededFailure && rt.vmGeneration > 0 && vmiGen > 0 && vmiGen < rt.vmGeneration &&
-			!wasEverActive &&
-			!isCurrentActiveVMI(rt, string(u.GetUID()), u.GetName()) {
+		if !supersededFailure && !wasEverActive &&
+			hasConfirmedCurrentGenVMI(rt, vmiKey, string(u.GetUID()), u.GetName(), vmiGen) {
 			supersededFailure = true
 		}
 		if !supersededFailure {
 			if !rt.vmDeleted && isFailureDeferrableByCandidatePod(
-				rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
-				desiredIPs, desiredVCPU,
+				rt, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
+				desiredIPs,
 			) {
 				deferThis = true
 			} else {
@@ -396,7 +381,6 @@ func (s *ClusterSyncer) finishVMRuntimeDeletion(tenant, vmName, ownerID string, 
 	}
 }
 
-
 func (s *ClusterSyncer) HandleVMIUpsert(u *unstructured.Unstructured) {
 	if u != nil {
 		s.onVMIUpsert(u)
@@ -408,4 +392,3 @@ func (s *ClusterSyncer) HandleVMIDelete(u *unstructured.Unstructured) {
 		s.onVMIDelete(u)
 	}
 }
-
