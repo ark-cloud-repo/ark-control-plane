@@ -103,7 +103,7 @@ func firstActiveRuntimeSeq(rt *vmRuntimeState, vmiKey, vmiName, podKey string) u
 		consider(rt.vmiSeqByKey[vmiKey])
 		consider(rt.podSeqByVMIKey[vmiKey])
 	}
-	if vmiName != "" {
+	if vmiName != "" && (vmiKey == "" || vmiKey == vmiName) {
 		consider(rt.podSeqByVMIName[vmiName])
 	}
 	if podKey != "" {
