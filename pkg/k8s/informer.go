@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -19,41 +20,87 @@ import (
 	k8scache "k8s.io/client-go/tools/cache"
 )
 
+const DefaultFluxNamespace = "flux-system"
+
 var (
-	gvrVM           = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
-	gvrPod          = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
-	gvrVpc          = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "vpcs"}
-	gvrSubnet       = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "subnets"}
-	gvrPVC          = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
-	gvrNode         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
-	gvrStorageClass = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
+	gvrVM                = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
+	gvrVMI               = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachineinstances"}
+	gvrPod               = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+	gvrVpc               = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "vpcs"}
+	gvrSubnet            = schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "subnets"}
+	gvrPVC               = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
+	gvrNode              = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
+	gvrStorageClass      = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
+	gvrFluxKustomization = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
 )
 
 type ClusterSyncer struct {
-	client       dynamic.Interface
-	disc         discovery.DiscoveryInterface
-	namespace    string
-	factory      dynamicinformer.DynamicSharedInformerFactory
-	store        *cache.Store
-	synced       []k8scache.InformerSynced
-	mu           sync.Mutex
-	extraFactory dynamicinformer.DynamicSharedInformerFactory
-	pendingCRDs  []string
+	client           dynamic.Interface
+	disc             discovery.DiscoveryInterface
+	namespace        string
+	fluxNamespace    string
+	factory          dynamicinformer.DynamicSharedInformerFactory
+	fluxFactory      dynamicinformer.DynamicSharedInformerFactory
+	store            *cache.Store
+	synced           []k8scache.InformerSynced
+	vmSynced         k8scache.InformerSynced
+	vmiSynced        k8scache.InformerSynced
+	podSynced        k8scache.InformerSynced
+	vmStore          k8scache.Store
+	vmiStore         k8scache.Store
+	podStore         k8scache.Store
+	preUpsertHook    func(schema.GroupVersionResource, *unstructured.Unstructured)
+	syncOverrideSet  bool
+	vmSyncedManual   bool
+	vmiSyncedManual  bool
+	podSyncedManual  bool
+	mu               sync.Mutex
+	extraFactory     dynamicinformer.DynamicSharedInformerFactory
+	extraFluxFactory dynamicinformer.DynamicSharedInformerFactory
+	pendingCRDs      []string
+	batchObserver    watchdog.RuntimeEventObserver
+	vmRuntime        map[string]*vmRuntimeState
+	podRuntime       map[string]bool
+}
+
+func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
+	s.mu.Lock()
+	s.batchObserver = obs
+	s.mu.Unlock()
+	if setter, ok := obs.(interface {
+		SetRuntimePresenceChecker(watchdog.RuntimePresenceChecker)
+	}); ok {
+		setter.SetRuntimePresenceChecker(s)
+	}
+}
+
+func (s *ClusterSyncer) getBatchObserver() watchdog.RuntimeEventObserver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.batchObserver
 }
 
 func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace string) *ClusterSyncer {
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
 	s := &ClusterSyncer{
-		client:    client,
-		namespace: namespace,
-		factory:   factory,
-		store:     store,
+		client:        client,
+		namespace:     namespace,
+		fluxNamespace: DefaultFluxNamespace,
+		store:         store,
+		vmRuntime:     make(map[string]*vmRuntimeState),
+		podRuntime:    make(map[string]bool),
 	}
-
+	if client == nil {
+		return s
+	}
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
+	fluxFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, s.fluxNamespace, nil)
+	s.factory = factory
+	s.fluxFactory = fluxFactory
 	s.registerCore(factory)
-	s.register(factory, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+	s.register(factory, gvrVM, s.onVMUpsert, s.onVMDelete)
 	s.register(factory, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
 	s.register(factory, gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
+	s.register(fluxFactory, gvrFluxKustomization, s.onFluxKustomizationUpsert, s.onFluxKustomizationDelete)
 	return s
 }
 
@@ -63,18 +110,34 @@ func NewClusterSyncerWithDiscovery(
 	store *cache.Store,
 	namespace string,
 ) *ClusterSyncer {
+	return NewClusterSyncerWithFluxNamespace(client, disc, store, namespace, DefaultFluxNamespace)
+}
+
+func NewClusterSyncerWithFluxNamespace(
+	client dynamic.Interface,
+	disc discovery.DiscoveryInterface,
+	store *cache.Store,
+	namespace string,
+	fluxNamespace string,
+) *ClusterSyncer {
+	if strings.TrimSpace(fluxNamespace) == "" {
+		fluxNamespace = DefaultFluxNamespace
+	}
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
 	s := &ClusterSyncer{
-		client:    client,
-		disc:      disc,
-		namespace: namespace,
-		factory:   factory,
-		store:     store,
+		client:        client,
+		disc:          disc,
+		namespace:     namespace,
+		fluxNamespace: fluxNamespace,
+		factory:       factory,
+		store:         store,
+		vmRuntime:     make(map[string]*vmRuntimeState),
+		podRuntime:    make(map[string]bool),
 	}
 
 	s.registerCore(factory)
 	if hasGroupVersion(disc, "kubevirt.io/v1") {
-		s.register(factory, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+		s.register(factory, gvrVM, s.onVMUpsert, s.onVMDelete)
 	} else {
 		s.pendingCRDs = append(s.pendingCRDs, "kubevirt.io/v1")
 	}
@@ -84,11 +147,18 @@ func NewClusterSyncerWithDiscovery(
 	} else {
 		s.pendingCRDs = append(s.pendingCRDs, "kubeovn.io/v1")
 	}
+	if hasGroupVersion(disc, "kustomize.toolkit.fluxcd.io/v1") {
+		fluxFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, s.fluxNamespace, nil)
+		s.fluxFactory = fluxFactory
+		s.register(fluxFactory, gvrFluxKustomization, s.onFluxKustomizationUpsert, s.onFluxKustomizationDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "kustomize.toolkit.fluxcd.io/v1")
+	}
 	return s
 }
 
 func (s *ClusterSyncer) registerCore(factory dynamicinformer.DynamicSharedInformerFactory) {
-	s.register(factory, gvrPod, s.onPodUpsert, s.onWorkloadDelete)
+	s.register(factory, gvrPod, s.onPodUpsert, s.onPodDelete)
 	s.register(factory, gvrPVC, s.onPVCUpsert, s.onPVCDelete)
 	s.register(factory, gvrNode, s.onNodeUpsert, s.onNodeDelete)
 	s.register(factory, gvrStorageClass, s.onStorageClassUpsert, s.onStorageClassDelete)
@@ -102,6 +172,12 @@ func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
 	return err == nil && list != nil && len(list.APIResources) > 0
 }
 
+func (s *ClusterSyncer) SetPreUpsertHookForTest(hook func(schema.GroupVersionResource, *unstructured.Unstructured)) {
+	s.mu.Lock()
+	s.preUpsertHook = hook
+	s.mu.Unlock()
+}
+
 func (s *ClusterSyncer) register(
 	factory dynamicinformer.DynamicSharedInformerFactory,
 	gvr schema.GroupVersionResource,
@@ -109,15 +185,24 @@ func (s *ClusterSyncer) register(
 	del func(*unstructured.Unstructured),
 ) {
 	inf := factory.ForResource(gvr).Informer()
-	_, _ = inf.AddEventHandler(k8scache.ResourceEventHandlerFuncs{
+	runUpsert := func(u *unstructured.Unstructured) {
+		s.mu.Lock()
+		hook := s.preUpsertHook
+		s.mu.Unlock()
+		if hook != nil {
+			hook(gvr, u)
+		}
+		upsert(u)
+	}
+	reg, err := inf.AddEventHandler(k8scache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if u := toUnstructured(obj); u != nil {
-				upsert(u)
+				runUpsert(u)
 			}
 		},
 		UpdateFunc: func(_, newObj any) {
 			if u := toUnstructured(newObj); u != nil {
-				upsert(u)
+				runUpsert(u)
 			}
 		},
 		DeleteFunc: func(obj any) {
@@ -126,23 +211,138 @@ func (s *ClusterSyncer) register(
 			}
 		},
 	})
+	syncedFn := inf.HasSynced
+	if err == nil && reg != nil {
+		syncedFn = func() bool {
+			return inf.HasSynced() && reg.HasSynced()
+		}
+	}
+	store := inf.GetStore()
 	s.mu.Lock()
-	s.synced = append(s.synced, inf.HasSynced)
+	s.synced = append(s.synced, syncedFn)
+	switch gvr {
+	case gvrVM:
+		s.vmSynced = syncedFn
+		s.vmStore = store
+	case gvrPod:
+		s.podSynced = syncedFn
+		s.podStore = store
+	}
 	s.mu.Unlock()
 }
 
 func (s *ClusterSyncer) Start(ctx context.Context) error {
-	s.factory.Start(ctx.Done())
-	if !k8scache.WaitForCacheSync(ctx.Done(), s.synced...) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	return s.StartWithSyncTimeout(ctx, ctx)
+}
+
+func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) error {
+	if s.factory == nil {
+		return fmt.Errorf("cluster syncer has no dynamic client")
+	}
+	s.factory.Start(runCtx.Done())
+	if s.fluxFactory != nil {
+		s.fluxFactory.Start(runCtx.Done())
+	}
+	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
+		if syncCtx.Err() != nil {
+			return syncCtx.Err()
 		}
 		return fmt.Errorf("failed to sync cluster informers")
 	}
+	if obs := s.getBatchObserver(); obs != nil {
+		obs.OnRuntimeSyncComplete(runCtx)
+	}
 	if len(s.pendingCRDs) > 0 && s.disc != nil {
-		go s.watchPendingCRDs(ctx)
+		go s.watchPendingCRDs(runCtx)
 	}
 	return nil
+}
+
+func (s *ClusterSyncer) SetSyncedStateForTest(vmSynced, vmiSynced, podSynced bool) {
+	s.mu.Lock()
+	s.syncOverrideSet = true
+	s.vmSyncedManual = vmSynced
+	s.vmiSyncedManual = vmiSynced
+	s.podSyncedManual = podSynced
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) HandleInitialSyncComplete(ctx context.Context) {
+	s.SetSyncedStateForTest(true, true, true)
+	if obs := s.getBatchObserver(); obs != nil {
+		obs.OnRuntimeSyncComplete(ctx)
+	}
+}
+
+func (s *ClusterSyncer) HasSyncedForKind(kind arkv1.ResourceKind) bool {
+	s.mu.Lock()
+	override := s.syncOverrideSet
+	vmMan, podMan := s.vmSyncedManual, s.podSyncedManual
+	vmFn, podFn := s.vmSynced, s.podSynced
+	hasClient := s.client != nil
+	s.mu.Unlock()
+
+	if override {
+		switch kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+			return vmMan && podMan
+		case arkv1.ResourceKind_RESOURCE_KIND_POD:
+			return podMan
+		default:
+			return true
+		}
+	}
+	if !hasClient {
+		return false
+	}
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+		return vmFn != nil && podFn != nil && vmFn() && podFn()
+	case arkv1.ResourceKind_RESOURCE_KIND_POD:
+		return podFn != nil && podFn()
+	default:
+		return true
+	}
+}
+
+func (s *ClusterSyncer) HasActiveWorkloadRuntime(tenantID, name string, kind arkv1.ResourceKind) bool {
+	tenant := defaultTenantIfEmpty(tenantID)
+	key := tenant + "/" + name
+	s.mu.Lock()
+	vmStore, podStore := s.vmStore, s.podStore
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE:
+		if rt := s.vmRuntime[key]; rt != nil && (rt.vmPresent || len(rt.vmis) > 0 || len(rt.launcherPods) > 0) {
+			s.mu.Unlock()
+			return true
+		}
+		s.mu.Unlock()
+		if vmStore != nil {
+			for _, obj := range vmStore.List() {
+				if u := toUnstructured(obj); u != nil && defaultTenantIfEmpty(resourceTenant(u)) == tenant && u.GetName() == name {
+					return true
+				}
+			}
+		}
+		return false
+	case arkv1.ResourceKind_RESOURCE_KIND_POD:
+		if s.podRuntime != nil && s.podRuntime[key] {
+			s.mu.Unlock()
+			return true
+		}
+		s.mu.Unlock()
+		if podStore != nil {
+			for _, obj := range podStore.List() {
+				if u := toUnstructured(obj); u != nil && !isVirtLauncherPod(u) && defaultTenantIfEmpty(resourceTenant(u)) == tenant && u.GetName() == name {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		s.mu.Unlock()
+		return false
+	}
 }
 
 func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
@@ -160,22 +360,183 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					remaining = append(remaining, gv)
 					continue
 				}
-				f := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.namespace, nil)
 				switch gv {
 				case "kubevirt.io/v1":
-					s.register(f, gvrVM, s.onVMUpsert, s.onWorkloadDelete)
+					f := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.namespace, nil)
+					s.register(f, gvrVM, s.onVMUpsert, s.onVMDelete)
+					s.mu.Lock()
+					s.extraFactory = f
+					vmFn := s.vmSynced
+					s.mu.Unlock()
+					f.Start(ctx.Done())
+					go func() {
+						if k8scache.WaitForCacheSync(ctx.Done(), vmFn) {
+							if obs := s.getBatchObserver(); obs != nil {
+								obs.OnRuntimeSyncComplete(ctx)
+							}
+						}
+					}()
 				case "kubeovn.io/v1":
+					f := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.namespace, nil)
 					s.register(f, gvrVpc, s.onVpcUpsert, s.onVpcDelete)
 					s.register(f, gvrSubnet, s.onSubnetUpsert, s.onSubnetDelete)
+					s.mu.Lock()
+					s.extraFactory = f
+					s.mu.Unlock()
+					f.Start(ctx.Done())
+				case "kustomize.toolkit.fluxcd.io/v1":
+					ff := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, s.fluxNamespace, nil)
+					s.register(ff, gvrFluxKustomization, s.onFluxKustomizationUpsert, s.onFluxKustomizationDelete)
+					s.mu.Lock()
+					s.extraFluxFactory = ff
+					s.mu.Unlock()
+					ff.Start(ctx.Done())
 				}
-				s.mu.Lock()
-				s.extraFactory = f
-				s.mu.Unlock()
-				f.Start(ctx.Done())
 			}
 			pending = remaining
 		}
 	}
+}
+
+func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeState {
+	if s.vmRuntime == nil {
+		s.vmRuntime = make(map[string]*vmRuntimeState)
+	}
+	key := tenant + "/" + vmName
+	rt := s.vmRuntime[key]
+	if rt == nil {
+		rt = &vmRuntimeState{
+			ownerID:             vmName,
+			staleActiveVMIUIDs:  make(map[string]bool),
+			staleActiveVMINames: make(map[string]bool),
+			vmiSeqByKey:         make(map[string]uint64),
+			podSeqByKey:         make(map[string]uint64),
+			podSeqByVMIKey:      make(map[string]uint64),
+			podSeqByVMIName:     make(map[string]uint64),
+			everActiveVMI:       make(map[string]bool),
+			everActiveVMIName:   make(map[string]bool),
+			everActivePod:       make(map[string]bool),
+			vmiMetaByKey:        make(map[string]vmiRuntimeMeta),
+			vmis:                make(map[string]vmiLiveEntry),
+			launcherPods:        make(map[string]launcherPodEntry),
+			pendingFailures:     make(map[string]pendingRuntimeFailure),
+		}
+		s.vmRuntime[key] = rt
+	}
+	if rt.staleActiveVMIUIDs == nil {
+		rt.staleActiveVMIUIDs = make(map[string]bool)
+	}
+	if rt.staleActiveVMINames == nil {
+		rt.staleActiveVMINames = make(map[string]bool)
+	}
+	if rt.podSeqByVMIKey == nil {
+		rt.podSeqByVMIKey = make(map[string]uint64)
+	}
+	if rt.podSeqByVMIName == nil {
+		rt.podSeqByVMIName = make(map[string]uint64)
+	}
+	if rt.everActiveVMI == nil {
+		rt.everActiveVMI = make(map[string]bool)
+	}
+	if rt.everActiveVMIName == nil {
+		rt.everActiveVMIName = make(map[string]bool)
+	}
+	if rt.everActivePod == nil {
+		rt.everActivePod = make(map[string]bool)
+	}
+	if rt.vmiMetaByKey == nil {
+		rt.vmiMetaByKey = make(map[string]vmiRuntimeMeta)
+	}
+	if rt.pendingFailures == nil {
+		rt.pendingFailures = make(map[string]pendingRuntimeFailure)
+	}
+	return rt
+}
+
+func (s *ClusterSyncer) reevaluatePendingFailuresLocked(tenant, vmName string, rt *vmRuntimeState, excludeKey string) bool {
+	if rt == nil || len(rt.pendingFailures) == 0 {
+		return false
+	}
+	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
+	flushed := false
+	for k, pf := range rt.pendingFailures {
+		if excludeKey != "" && k == excludeKey {
+			continue
+		}
+		if rt.vmDeleted || isDeferredFailureSuperseded(rt, staleVMCallback, desiredIPs, desiredVCPU, pf) {
+			delete(rt.pendingFailures, k)
+			continue
+		}
+		if isFailureDeferrableByCandidatePod(
+			rt, staleVMCallback,
+			pf.vmiKey, pf.vmiName, pf.ownerVMUID, pf.creationTime, pf.vmGen, pf.liveIPs, pf.seq, pf.everActive,
+			desiredIPs, desiredVCPU,
+		) {
+			continue
+		}
+		delete(rt.pendingFailures, k)
+		flushed = true
+	}
+	return flushed
+}
+
+func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32, bool) {
+	var rtIPs []string
+	var rtVCPU uint32
+	var rtMem uint64
+	var rtImg string
+	if rt != nil {
+		rtIPs = rt.desiredIPs
+		rtVCPU = rt.desiredVCPU
+		rtMem = rt.desiredMemoryMib
+		rtImg = rt.desiredImageRef
+	}
+	var storeIPs []string
+	var storeVCPU uint32
+	var storeMem uint64
+	var storeImg string
+	storeHasSpec := false
+	storeHasCommittedRev := false
+	storeHasZeroNICs := false
+	if s.store != nil {
+		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
+			storeHasSpec = true
+			storeHasCommittedRev = w.Revision != nil && strings.TrimSpace(w.Revision.Id) != ""
+			storeHasZeroNICs = len(w.Spec.Nics) == 0
+			storeIPs = workloadSpecIPs(w)
+			if w.Spec.Vcpu > 0 {
+				storeVCPU = w.Spec.Vcpu
+			}
+			if w.Spec.MemoryMib > 0 {
+				storeMem = w.Spec.MemoryMib
+			}
+			if w.Spec.ImageRef != "" {
+				storeImg = w.Spec.ImageRef
+			}
+		}
+	}
+	synthesized := rt != nil && rt.synthesizedStoreNICs && sameIPSet(storeIPs, rt.synthesizedStoreIPs)
+	if synthesized {
+		storeIPs = nil
+	}
+	storeExplicitlyEmptyNICs := storeHasSpec && storeHasZeroNICs && !synthesized && (storeHasCommittedRev || (rt != nil && len(rt.desiredIPs) > 0))
+	desiredIPs := rtIPs
+	if storeExplicitlyEmptyNICs {
+		desiredIPs = nil
+	} else if len(storeIPs) > 0 {
+		desiredIPs = storeIPs
+	}
+	desiredVCPU := rtVCPU
+	if storeVCPU > 0 {
+		desiredVCPU = storeVCPU
+	}
+	staleVMCallback := rt != nil &&
+		((storeExplicitlyEmptyNICs && len(rtIPs) > 0) ||
+			(len(storeIPs) > 0 && len(rtIPs) > 0 && !sameIPSet(storeIPs, rtIPs)) ||
+			(storeVCPU > 0 && rtVCPU > 0 && storeVCPU != rtVCPU) ||
+			(storeMem > 0 && rtMem > 0 && storeMem != rtMem) ||
+			(storeImg != "" && rtImg != "" && storeImg != rtImg))
+	return desiredIPs, desiredVCPU, staleVMCallback
 }
 
 func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
@@ -212,22 +573,156 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 			Vcpu:      vcpu,
 			MemoryMib: memMib,
 			ImageRef:  imgRef,
-			Nics:      extractNics(u),
+			Nics:      extractSpecNicsOnly(u),
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: extractRelations(u, nodeName),
 	}
+	eventIPs := extractVMDesiredIPs(u)
+	var prev *arkv1.Workload
+	if s.store != nil {
+		if cur, ok := s.store.GetWorkload(tenant, u.GetName()); ok && cur != nil {
+			prev = cur
+		}
+	}
+
+	s.mu.Lock()
+	rtExisting := s.vmRuntime[tenant+"/"+u.GetName()]
+	prevIsSynthesized := rtExisting != nil && rtExisting.synthesizedStoreNICs &&
+		sameIPSet(workloadSpecIPs(prev), rtExisting.synthesizedStoreIPs)
+	sameUIDExisting := rtExisting != nil && (rtExisting.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rtExisting.vmUID)
+	olderGen := sameUIDExisting && rtExisting.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rtExisting.vmGeneration
+	incomingMatchesPrevRT := rtExisting != nil && rtExisting.vmPresent &&
+		(len(eventIPs) == 0 || len(rtExisting.desiredIPs) == 0 || sameIPSet(eventIPs, rtExisting.desiredIPs)) &&
+		(vcpu == 0 || rtExisting.desiredVCPU == 0 || vcpu == rtExisting.desiredVCPU) &&
+		(memMib == 0 || rtExisting.desiredMemoryMib == 0 || memMib == rtExisting.desiredMemoryMib) &&
+		(imgRef == "" || rtExisting.desiredImageRef == "" || imgRef == rtExisting.desiredImageRef) &&
+		(u.GetGeneration() == 0 || rtExisting.vmGeneration == 0 || u.GetGeneration() <= rtExisting.vmGeneration)
+	storeDiffersFromIncoming := false
+	if prev != nil && prev.Spec != nil && !prevIsSynthesized {
+		prevIPs := workloadSpecIPs(prev)
+		prevCommittedRev := prev.Revision != nil && strings.TrimSpace(prev.Revision.Id) != ""
+		prevZeroNICs := len(prev.Spec.Nics) == 0
+		incomingHasNICs := len(eventIPs) > 0 || len(w.Spec.Nics) > 0
+		if (len(prevIPs) > 0 && len(eventIPs) > 0 && !sameIPSet(prevIPs, eventIPs)) ||
+			(prevZeroNICs && incomingHasNICs && (prevCommittedRev || (rtExisting != nil && len(rtExisting.desiredIPs) > 0))) ||
+			(!prevZeroNICs && len(w.Spec.Nics) == 0 && len(eventIPs) == 0 && prevCommittedRev) ||
+			(prev.Spec.Vcpu > 0 && vcpu > 0 && prev.Spec.Vcpu != vcpu) ||
+			(prev.Spec.MemoryMib > 0 && memMib > 0 && prev.Spec.MemoryMib != memMib) ||
+			(prev.Spec.ImageRef != "" && imgRef != "" && prev.Spec.ImageRef != imgRef) {
+			storeDiffersFromIncoming = true
+		}
+	}
+	preserveExistingSpec := !prevIsSynthesized && (olderGen || (incomingMatchesPrevRT && storeDiffersFromIncoming))
+	s.mu.Unlock()
+
+	preserveWorkloadFields(s.store, w, preserveExistingSpec, prevIsSynthesized)
 	s.store.UpsertWorkload(w)
+
+	s.mu.Lock()
+	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
+	rt.ownerID = id
+	sameUID := rt.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rt.vmUID
+	skipOlderRTUpdate := sameUID && rt.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rt.vmGeneration
+	newActiveUID, newActiveName := extractVMActiveVMIIdentity(u)
+	if !skipOlderRTUpdate {
+		prevActiveUID := rt.activeVMIUID
+		prevActiveName := rt.activeVMIName
+		ipsChanged := (len(eventIPs) > 0 && len(rt.desiredIPs) > 0 && !sameIPSet(eventIPs, rt.desiredIPs)) ||
+			(len(eventIPs) == 0 && len(rt.desiredIPs) > 0 && !preserveExistingSpec)
+		templateChanged := rt.vmPresent && sameUID &&
+			((u.GetGeneration() > 0 && rt.vmGeneration > 0 && u.GetGeneration() > rt.vmGeneration) ||
+				ipsChanged ||
+				(vcpu > 0 && rt.desiredVCPU > 0 && vcpu != rt.desiredVCPU) ||
+				(memMib > 0 && rt.desiredMemoryMib > 0 && memMib != rt.desiredMemoryMib) ||
+				(imgRef != "" && rt.desiredImageRef != "" && imgRef != rt.desiredImageRef))
+		if !sameUID {
+			rt.staleActiveVMIUIDs = make(map[string]bool)
+			rt.staleActiveVMINames = make(map[string]bool)
+		} else if templateChanged {
+			if prevActiveUID != "" {
+				rt.staleActiveVMIUIDs[prevActiveUID] = true
+			}
+			if prevActiveName != "" {
+				rt.staleActiveVMINames[prevActiveName] = true
+			}
+		}
+		if newActiveUID != "" && newActiveUID != prevActiveUID {
+			delete(rt.staleActiveVMIUIDs, newActiveUID)
+		}
+		if newActiveName != "" && newActiveName != prevActiveName {
+			delete(rt.staleActiveVMINames, newActiveName)
+		}
+		rt.vmUID = string(u.GetUID())
+		rt.vmGeneration = u.GetGeneration()
+		rt.activeVMIUID, rt.activeVMIName = newActiveUID, newActiveName
+		if vcpu > 0 {
+			rt.desiredVCPU = vcpu
+		}
+		if memMib > 0 {
+			rt.desiredMemoryMib = memMib
+		}
+		if imgRef != "" {
+			rt.desiredImageRef = imgRef
+		}
+		if len(eventIPs) > 0 {
+			rt.desiredIPs = eventIPs
+			if !storeDiffersFromIncoming {
+				rt.synthesizedStoreNICs = false
+				rt.synthesizedStoreIPs = nil
+			}
+		} else if !preserveExistingSpec {
+			rt.desiredIPs = nil
+		}
+	}
+	rt.vmPresent = true
+	rt.vmDeleted = false
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, u.GetName(), rt, "")
+	_, _, _, _, aggIPs := summarizeVMRuntimeLocked(rt)
+	fatalVM := isFatalVMStatusString(detail)
+	s.mu.Unlock()
+
+	if obs := s.getBatchObserver(); obs != nil {
+		if flushedPending {
+			obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+				TenantID:     tenant,
+				Name:         u.GetName(),
+				OwnerID:      id,
+				Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+				StatusDetail: "Failed",
+				LiveIPs:      aggIPs,
+			})
+		}
+		if fatalVM {
+			obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+				TenantID:     tenant,
+				Name:         u.GetName(),
+				OwnerID:      id,
+				Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+				StatusDetail: detail,
+				LiveIPs:      nil,
+			})
+		}
+	}
 }
 
 func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
-	if labels := u.GetLabels(); labels != nil && labels["kubevirt.io"] == "virt-launcher" {
+	if isVirtLauncherPod(u) {
 		return
 	}
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	status, detail := mapPodStatus(phase)
+	s.mu.Lock()
+	if s.podRuntime == nil {
+		s.podRuntime = make(map[string]bool)
+	}
+	podKey := tenant + "/" + u.GetName()
+	s.podRuntime[podKey] = true
+	s.mu.Unlock()
 
 	nodeName, _, _ := unstructured.NestedString(u.Object, "spec", "nodeName")
 	if nodeName == "" {
@@ -266,17 +761,172 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 			Vcpu:      vcpu,
 			MemoryMib: memMib,
 			ImageRef:  imgRef,
-			Nics:      extractNics(u),
+			Nics:      extractSpecNicsOnly(u),
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: extractRelations(u, nodeName),
 	}
+	preserveWorkloadFields(s.store, w, false, false)
 	s.store.UpsertWorkload(w)
+	if obs := s.getBatchObserver(); obs != nil {
+		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+			TenantID:     tenant,
+			Name:         u.GetName(),
+			OwnerID:      id,
+			Kind:         arkv1.ResourceKind_RESOURCE_KIND_POD,
+			Status:       status,
+			StatusDetail: detail,
+			LiveIPs:      extractPodLiveIPs(u),
+		})
+	}
 }
 
-func (s *ClusterSyncer) onWorkloadDelete(u *unstructured.Unstructured) {
-	s.store.DeleteWorkload(resourceID(u))
+func (s *ClusterSyncer) HandleVMUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onVMUpsert(u)
+	}
 }
+
+func (s *ClusterSyncer) HandlePodUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onPodUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleVMDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onVMDelete(u)
+	}
+}
+
+func (s *ClusterSyncer) HandlePodDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onPodDelete(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleFluxKustomizationUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onFluxKustomizationUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
+	id := resourceID(u)
+	tenant := resourceTenant(u)
+	s.store.DeleteWorkload(id)
+
+	s.mu.Lock()
+	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
+	if id != "" {
+		rt.ownerID = id
+	}
+	rt.vmPresent = false
+	rt.vmDeleted = true
+	rt.pendingFailures = make(map[string]pendingRuntimeFailure)
+	hasActiveVMI, _, _, hasActivePods, _ := summarizeVMRuntimeLocked(rt)
+	everHad := rt.everHadRuntime
+	if !hasActiveVMI && !hasActivePods {
+		delete(s.vmRuntime, tenant+"/"+u.GetName())
+	}
+	s.mu.Unlock()
+
+	if !hasActiveVMI && !hasActivePods {
+		s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE)
+		return
+	}
+	_ = everHad
+}
+
+func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
+	if isVirtLauncherPod(u) {
+		return
+	}
+	s.mu.Lock()
+	if s.podRuntime != nil {
+		delete(s.podRuntime, resourceTenant(u)+"/"+u.GetName())
+	}
+	s.mu.Unlock()
+	s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_POD)
+}
+
+func (s *ClusterSyncer) onWorkloadDeleteKind(u *unstructured.Unstructured, kind arkv1.ResourceKind) {
+	id := resourceID(u)
+	s.store.DeleteWorkload(id)
+	if obs := s.getBatchObserver(); obs != nil {
+		s.store.ReleaseUnprotectedWorkloadIPs(id, u.GetName(), obs.IsIPHeldByActiveBatch)
+		obs.OnWorkloadDeleted(context.Background(), resourceTenant(u), u.GetName(), id, kind)
+		return
+	}
+	s.store.ReleaseObservedWorkloadIPs(id, u.GetName())
+}
+
+func (s *ClusterSyncer) onFluxKustomizationUpsert(u *unstructured.Unstructured) {
+	obs := s.getBatchObserver()
+	if obs == nil || u == nil {
+		return
+	}
+	sourceKind, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "kind")
+	sourceName, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "name")
+	sourceNS, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "namespace")
+	specPath, _, _ := unstructured.NestedString(u.Object, "spec", "path")
+	applied, _, _ := unstructured.NestedString(u.Object, "status", "lastAppliedRevision")
+	attempted, _, _ := unstructured.NestedString(u.Object, "status", "lastAttemptedRevision")
+	out := watchdog.FluxReconcileObservation{
+		Name:               u.GetName(),
+		Namespace:          u.GetNamespace(),
+		SourceRefKind:      sourceKind,
+		SourceRefName:      sourceName,
+		SourceRefNamespace: sourceNS,
+		Path:               specPath,
+		Generation:         nestedInt64(u.Object, "metadata", "generation"),
+		ObservedGeneration: nestedInt64(u.Object, "status", "observedGeneration"),
+		AppliedRevision:    applied,
+		AttemptedRevision:  attempted,
+	}
+	if conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions"); ok {
+		for _, item := range conds {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			cType := asString(m["type"])
+			cStatus := asString(m["status"])
+			cReason := asString(m["reason"])
+			cMsg := asString(m["message"])
+			cObsGen := asInt64(m["observedGeneration"])
+			if cType == "Stalled" && strings.EqualFold(cStatus, "True") {
+				out.Fatal = true
+				out.Failed = true
+				if cReason != "" {
+					out.Reason = cReason
+				}
+				if cMsg != "" {
+					out.Message = cMsg
+				}
+			} else if cType == "Ready" {
+				out.ReadyObservedGen = cObsGen
+				if strings.EqualFold(cStatus, "True") {
+					out.Ready = true
+				} else if strings.EqualFold(cStatus, "False") {
+					out.Failed = true
+					if out.Reason == "" {
+						out.Reason = cReason
+					}
+					if out.Message == "" {
+						out.Message = cMsg
+					}
+					if isFatalFluxReason(cReason) {
+						out.Fatal = true
+					}
+				}
+			}
+		}
+	}
+	obs.OnFluxKustomizationObserved(context.Background(), out)
+}
+
+func (s *ClusterSyncer) onFluxKustomizationDelete(_ *unstructured.Unstructured) {}
 
 func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 	id := resourceID(u)
@@ -562,35 +1212,6 @@ func mapPodStatus(phase string) (arkv1.WorkloadStatus, string) {
 	}
 }
 
-func extractNics(u *unstructured.Unstructured) []*arkv1.NetworkAttachment {
-	var nics []*arkv1.NetworkAttachment
-	if rawNics, ok, _ := unstructured.NestedSlice(u.Object, "spec", "nics"); ok {
-		for _, item := range rawNics {
-			if m, ok := item.(map[string]any); ok {
-				nics = append(nics, &arkv1.NetworkAttachment{
-					NicName:    asString(m["nic_name"]),
-					SubnetId:   asString(m["subnet_id"]),
-					IpAddress:  asString(m["ip_address"]),
-					MacAddress: asString(m["mac_address"]),
-					FloatingIp: asString(m["floating_ip"]),
-					VlanId:     asUint32(m["vlan_id"]),
-				})
-			}
-		}
-	}
-	if len(nics) == 0 {
-		if anns := u.GetAnnotations(); anns != nil && anns["ovn.kubernetes.io/ip_address"] != "" {
-			nics = append(nics, &arkv1.NetworkAttachment{
-				NicName:    "eth0",
-				SubnetId:   anns["ovn.kubernetes.io/logical_switch"],
-				IpAddress:  strings.Split(anns["ovn.kubernetes.io/ip_address"], "/")[0],
-				MacAddress: anns["ovn.kubernetes.io/mac_address"],
-			})
-		}
-	}
-	return nics
-}
-
 func extractRelations(u *unstructured.Unstructured, nodeName string) *arkv1.ResourceRelations {
 	vpcID, _, _ := unstructured.NestedString(u.Object, "spec", "vpc_id")
 	subnetID, _, _ := unstructured.NestedString(u.Object, "spec", "subnet_id")
@@ -648,6 +1269,32 @@ func nestedUint64(obj map[string]any, fields ...string) uint64 {
 		return 0
 	}
 	return asUint64(val)
+}
+
+func nestedInt64(obj map[string]any, fields ...string) int64 {
+	val, found, _ := unstructured.NestedFieldNoCopy(obj, fields...)
+	if !found {
+		return 0
+	}
+	return asInt64(val)
+}
+
+func asInt64(v any) int64 {
+	switch n := v.(type) {
+	case int:
+		return int64(n)
+	case int32:
+		return int64(n)
+	case int64:
+		return n
+	case uint32:
+		return int64(n)
+	case uint64:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
 }
 
 func asUint32(v any) uint32 {
