@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -61,6 +62,7 @@ type ClusterSyncer struct {
 	batchObserver    watchdog.RuntimeEventObserver
 	vmRuntime        map[string]*vmRuntimeState
 	podRuntime       map[string]bool
+	traceAdapter     *informerTraceAdapter
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
@@ -680,7 +682,19 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	flushedPending := s.reevaluatePendingFailuresLocked(tenant, u.GetName(), rt, "")
 	_, _, _, _, aggIPs := summarizeVMRuntimeLocked(rt)
 	fatalVM := isFatalVMStatusString(detail)
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
+		traceRec, traceObs = s.traceAdapter.recordVMUpsertLocked(
+			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs, newActiveUID, newActiveName,
+			fatalVM, flushedPending && s.batchObserver != nil,
+		)
+	}
 	s.mu.Unlock()
+
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
+	}
 
 	if obs := s.getBatchObserver(); obs != nil {
 		if flushedPending {
@@ -826,10 +840,19 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	rt.pendingFailures = make(map[string]pendingRuntimeFailure)
 	hasActiveVMI, _, _, hasActivePods, _ := summarizeVMRuntimeLocked(rt)
 	everHad := rt.everHadRuntime
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
+		traceRec, traceObs = s.traceAdapter.recordVMDeleteLocked(rt)
+	}
 	if !hasActiveVMI && !hasActivePods {
 		delete(s.vmRuntime, tenant+"/"+u.GetName())
 	}
 	s.mu.Unlock()
+
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
+	}
 
 	if !hasActiveVMI && !hasActivePods {
 		s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE)
