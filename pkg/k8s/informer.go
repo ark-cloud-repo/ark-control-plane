@@ -649,7 +649,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	var traceObs trace.Observation
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
 		traceRec, traceObs = s.traceAdapter.recordVMUpsertLocked(
-			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs, newActiveUID, newActiveName,
+			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs,
 			fatalVM, flushedPending && s.batchObserver != nil,
 		)
 	}
