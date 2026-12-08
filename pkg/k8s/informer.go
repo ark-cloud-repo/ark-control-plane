@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -61,6 +62,7 @@ type ClusterSyncer struct {
 	batchObserver    watchdog.RuntimeEventObserver
 	vmRuntime        map[string]*vmRuntimeState
 	podRuntime       map[string]bool
+	traceAdapter     *informerTraceAdapter
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
@@ -411,12 +413,15 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 			staleActiveVMINames: make(map[string]bool),
 			vmiSeqByKey:         make(map[string]uint64),
 			podSeqByKey:         make(map[string]uint64),
+			podSeqByVMIKey:      make(map[string]uint64),
+			podSeqByVMIName:     make(map[string]uint64),
 			everActiveVMI:       make(map[string]bool),
 			everActiveVMIName:   make(map[string]bool),
 			everActivePod:       make(map[string]bool),
 			vmiMetaByKey:        make(map[string]vmiRuntimeMeta),
 			vmis:                make(map[string]vmiLiveEntry),
 			launcherPods:        make(map[string]launcherPodEntry),
+			pendingFailures:     make(map[string]pendingRuntimeFailure),
 		}
 		s.vmRuntime[key] = rt
 	}
@@ -425,6 +430,12 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	}
 	if rt.staleActiveVMINames == nil {
 		rt.staleActiveVMINames = make(map[string]bool)
+	}
+	if rt.podSeqByVMIKey == nil {
+		rt.podSeqByVMIKey = make(map[string]uint64)
+	}
+	if rt.podSeqByVMIName == nil {
+		rt.podSeqByVMIName = make(map[string]uint64)
 	}
 	if rt.everActiveVMI == nil {
 		rt.everActiveVMI = make(map[string]bool)
@@ -438,7 +449,37 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	if rt.vmiMetaByKey == nil {
 		rt.vmiMetaByKey = make(map[string]vmiRuntimeMeta)
 	}
+	if rt.pendingFailures == nil {
+		rt.pendingFailures = make(map[string]pendingRuntimeFailure)
+	}
 	return rt
+}
+
+func (s *ClusterSyncer) reevaluatePendingFailuresLocked(tenant, vmName string, rt *vmRuntimeState, excludeKey string) bool {
+	if rt == nil || len(rt.pendingFailures) == 0 {
+		return false
+	}
+	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
+	flushed := false
+	for k, pf := range rt.pendingFailures {
+		if excludeKey != "" && k == excludeKey {
+			continue
+		}
+		if rt.vmDeleted || isDeferredFailureSuperseded(rt, staleVMCallback, desiredIPs, desiredVCPU, pf) {
+			delete(rt.pendingFailures, k)
+			continue
+		}
+		if isFailureDeferrableByCandidatePod(
+			rt, staleVMCallback,
+			pf.vmiKey, pf.vmiName, pf.ownerVMUID, pf.creationTime, pf.vmGen, pf.liveIPs, pf.seq, pf.everActive,
+			desiredIPs, desiredVCPU,
+		) {
+			continue
+		}
+		delete(rt.pendingFailures, k)
+		flushed = true
+	}
+	return flushed
 }
 
 func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntimeState) ([]string, uint32, bool) {
@@ -585,6 +626,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	rt.ownerID = id
 	sameUID := rt.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rt.vmUID
 	skipOlderRTUpdate := sameUID && rt.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rt.vmGeneration
+	newActiveUID, newActiveName := extractVMActiveVMIIdentity(u)
 	if !skipOlderRTUpdate {
 		prevActiveUID := rt.activeVMIUID
 		prevActiveName := rt.activeVMIName
@@ -596,8 +638,10 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 				(vcpu > 0 && rt.desiredVCPU > 0 && vcpu != rt.desiredVCPU) ||
 				(memMib > 0 && rt.desiredMemoryMib > 0 && memMib != rt.desiredMemoryMib) ||
 				(imgRef != "" && rt.desiredImageRef != "" && imgRef != rt.desiredImageRef))
-		newActiveUID, newActiveName := extractVMActiveVMIIdentity(u)
-		if templateChanged {
+		if !sameUID {
+			rt.staleActiveVMIUIDs = make(map[string]bool)
+			rt.staleActiveVMINames = make(map[string]bool)
+		} else if templateChanged {
 			if prevActiveUID != "" {
 				rt.staleActiveVMIUIDs[prevActiveUID] = true
 			}
@@ -635,18 +679,46 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	}
 	rt.vmPresent = true
 	rt.vmDeleted = false
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, u.GetName(), rt, "")
+	_, _, _, _, aggIPs := summarizeVMRuntimeLocked(rt)
+	fatalVM := isFatalVMStatusString(detail)
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
+		traceRec, traceObs = s.traceAdapter.recordVMUpsertLocked(
+			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs, newActiveUID, newActiveName,
+			fatalVM, flushedPending && s.batchObserver != nil,
+		)
+	}
 	s.mu.Unlock()
 
-	if obs := s.getBatchObserver(); obs != nil && isFatalVMStatusString(detail) {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         u.GetName(),
-			OwnerID:      id,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
-			StatusDetail: detail,
-			LiveIPs:      nil,
-		})
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
+	}
+
+	if obs := s.getBatchObserver(); obs != nil {
+		if flushedPending {
+			obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+				TenantID:     tenant,
+				Name:         u.GetName(),
+				OwnerID:      id,
+				Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+				StatusDetail: "Failed",
+				LiveIPs:      aggIPs,
+			})
+		}
+		if fatalVM {
+			obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+				TenantID:     tenant,
+				Name:         u.GetName(),
+				OwnerID:      id,
+				Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+				StatusDetail: detail,
+				LiveIPs:      nil,
+			})
+		}
 	}
 }
 
@@ -765,12 +837,22 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	}
 	rt.vmPresent = false
 	rt.vmDeleted = true
+	rt.pendingFailures = make(map[string]pendingRuntimeFailure)
 	hasActiveVMI, _, _, hasActivePods, _ := summarizeVMRuntimeLocked(rt)
 	everHad := rt.everHadRuntime
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
+		traceRec, traceObs = s.traceAdapter.recordVMDeleteLocked(rt)
+	}
 	if !hasActiveVMI && !hasActivePods {
 		delete(s.vmRuntime, tenant+"/"+u.GetName())
 	}
 	s.mu.Unlock()
+
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
+	}
 
 	if !hasActiveVMI && !hasActivePods {
 		s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE)
