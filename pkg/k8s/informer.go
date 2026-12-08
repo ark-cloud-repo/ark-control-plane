@@ -338,6 +338,16 @@ func (s *ClusterSyncer) HasActiveWorkloadRuntime(tenantID, name string, kind ark
 				}
 			}
 		}
+		if podStore != nil {
+			for _, obj := range podStore.List() {
+				if u := toUnstructured(obj); u != nil && isVirtLauncherPod(u) && !isTerminalUnstructuredPhase(u) {
+					podTenant, vmName, _ := s.resolveLauncherPodOwner(u)
+					if defaultTenantIfEmpty(podTenant) == tenant && vmName == name {
+						return true
+					}
+				}
+			}
+		}
 		return false
 	case arkv1.ResourceKind_RESOURCE_KIND_POD:
 		if s.podRuntime != nil && s.podRuntime[key] {
@@ -738,7 +748,8 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if isVirtLauncherPod(u) {
-			return
+		s.onLauncherPodUpsert(u)
+		return
 	}
 	id := resourceID(u)
 	tenant := resourceTenant(u)
@@ -877,7 +888,8 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 	if isVirtLauncherPod(u) {
-			return
+		s.onLauncherPodDelete(u)
+		return
 	}
 	s.mu.Lock()
 	if s.podRuntime != nil {
