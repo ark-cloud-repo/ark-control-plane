@@ -100,6 +100,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		rt.ownerID = vmName
 	}
 	ownerID := rt.ownerID
+	hasVMIUID := u.GetUID() != ""
 	ownVMISeq := ensureRuntimeSeqLocked(rt, &rt.vmiSeqByKey, vmiKey)
 	prevMeta, hasMeta := rt.vmiMetaByKey[vmiKey]
 	if ownerVMUID == "" && hasMeta {
@@ -146,9 +147,12 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 				if vmiKey != "" && rt.podSeqByVMIKey[vmiKey] == 0 {
 					rt.podSeqByVMIKey[vmiKey] = pod.seq
 				}
-				if u.GetName() != "" && rt.podSeqByVMIName[u.GetName()] == 0 {
+				if !hasVMIUID && u.GetName() != "" && rt.podSeqByVMIName[u.GetName()] == 0 {
 					rt.podSeqByVMIName[u.GetName()] = pod.seq
 				}
+			}
+			if rt.everActivePod[pk] && vmiKey != "" {
+				rt.everActiveVMI[vmiKey] = true
 			}
 			if changed {
 				rt.launcherPods[pk] = pod
@@ -156,15 +160,19 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	wasEverActive := rt.everActiveVMI[vmiKey] ||
-		(u.GetName() != "" && rt.everActiveVMIName[u.GetName()]) ||
+		(!hasVMIUID && u.GetName() != "" && rt.everActiveVMIName[u.GetName()]) ||
 		hasActiveLauncherForVMI(rt, vmiKey, u.GetName())
-	failSeq := firstActiveRuntimeSeq(rt, vmiKey, u.GetName(), "")
+	seqLookupName := ""
+	if !hasVMIUID {
+		seqLookupName = u.GetName()
+	}
+	failSeq := firstActiveRuntimeSeq(rt, vmiKey, seqLookupName, "")
 	if isTerminal {
 		delete(rt.vmis, vmiKey)
 	} else {
 		delete(rt.pendingFailures, vmiKey)
 		rt.everActiveVMI[vmiKey] = true
-		if u.GetName() != "" {
+		if !hasVMIUID && u.GetName() != "" {
 			rt.everActiveVMIName[u.GetName()] = true
 		}
 		rt.vmis[vmiKey] = vmiLiveEntry{
@@ -408,10 +416,11 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	}
 	ownerID := rt.ownerID
 	podSeq := ensureRuntimeSeqLocked(rt, &rt.podSeqByKey, podKey)
-	if vmiUID != "" && rt.podSeqByVMIKey[vmiUID] == 0 {
-		rt.podSeqByVMIKey[vmiUID] = podSeq
-	}
-	if ownerVMIName != "" && rt.podSeqByVMIName[ownerVMIName] == 0 {
+	if vmiUID != "" {
+		if rt.podSeqByVMIKey[vmiUID] == 0 {
+			rt.podSeqByVMIKey[vmiUID] = podSeq
+		}
+	} else if ownerVMIName != "" && rt.podSeqByVMIName[ownerVMIName] == 0 {
 		rt.podSeqByVMIName[ownerVMIName] = podSeq
 	}
 	wasEverActive := rt.everActivePod[podKey]
@@ -455,8 +464,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		rt.everActivePod[podKey] = true
 		if vmiUID != "" {
 			rt.everActiveVMI[vmiUID] = true
-		}
-		if ownerVMIName != "" {
+		} else if ownerVMIName != "" {
 			rt.everActiveVMIName[ownerVMIName] = true
 		}
 		rt.launcherPods[podKey] = podSnapshot
@@ -477,7 +485,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	refName := ownerVMIName
 	refIPs := podIPs
 	refEverActive := wasEverActive || rt.everActiveVMI[vmiUID] ||
-		(ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName])
+		(vmiUID == "" && ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName])
 	if ownsActive {
 		if !ownerActive.creationTime.IsZero() {
 			refTime = ownerActive.creationTime
@@ -499,7 +507,11 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			refIPs = ownerMeta.liveIPs
 		}
 	}
-	failSeq := firstActiveRuntimeSeq(rt, vmiUID, refName, podKey)
+	seqLookupName := ""
+	if vmiUID == "" {
+		seqLookupName = refName
+	}
+	failSeq := firstActiveRuntimeSeq(rt, vmiUID, seqLookupName, podKey)
 	if isFailed {
 		if rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 			supersededFailure = true
@@ -545,7 +557,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 		if !supersededFailure && rt.vmGeneration > 0 && podGen > 0 && podGen < rt.vmGeneration &&
 			!wasEverActive && !ownsActive && !rt.everActiveVMI[vmiUID] &&
-			!(ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName]) &&
+			!(vmiUID == "" && ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName]) &&
 			(rt.activeVMIUID == "" || rt.activeVMIUID != vmiUID) &&
 			(rt.activeVMIName == "" || rt.activeVMIName != ownerVMIName) {
 			supersededFailure = true
