@@ -24,6 +24,10 @@ type informerTraceAdapter struct {
 	emittedFatalVM  bool
 }
 
+func isTraceVMISlot(s string) bool {
+	return s == "v1" || s == "v2" || s == "v3"
+}
+
 func newInformerTraceAdapter(rec *trace.Recorder, tenant, vmName string, baseTime time.Time) *informerTraceAdapter {
 	return &informerTraceAdapter{
 		rec:         rec,
@@ -33,8 +37,8 @@ func newInformerTraceAdapter(rec *trace.Recorder, tenant, vmName string, baseTim
 		uidMap:      make(map[string]string),
 		vmiMap:      make(map[string]string),
 		ipMap:       make(map[string]string),
-		vmiPhase:    map[string]string{"v1": "Absent", "v2": "Absent"},
-		podPhase:    map[string]string{"v1": "Absent", "v2": "Absent"},
+		vmiPhase:    map[string]string{"v1": "Absent", "v2": "Absent", "v3": "Absent"},
+		podPhase:    map[string]string{"v1": "Absent", "v2": "Absent", "v3": "Absent"},
 		podLastMeta: make(map[string]launcherPodEntry),
 	}
 }
@@ -112,7 +116,7 @@ func (a *informerTraceAdapter) canonVMI(vmiKey, vmiName string) string {
 	case 1:
 		a.vmiMap[key] = "v2"
 	default:
-		a.vmiMap[key] = "v2"
+		a.vmiMap[key] = "v3"
 	}
 	return a.vmiMap[key]
 }
@@ -265,7 +269,7 @@ func (a *informerTraceAdapter) recordVMIUpsertLocked(
 	inIP := a.canonIP(inIPsRaw)
 	inTime := a.canonTime(inTimeRaw, true)
 	inPhase := normalizeTracePhase(inPhaseRaw)
-	if slot == "v1" || slot == "v2" {
+	if isTraceVMISlot(slot) {
 		a.vmiPhase[slot] = inPhase
 	}
 	if degradedEmitted {
@@ -280,7 +284,7 @@ func (a *informerTraceAdapter) recordVMIUpsertLocked(
 
 func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey, vmiName string, degradedEmitted bool) (*trace.Recorder, trace.Observation) {
 	slot := a.canonVMI(vmiKey, vmiName)
-	if slot == "v1" || slot == "v2" {
+	if isTraceVMISlot(slot) {
 		a.vmiPhase[slot] = "Deleted"
 	}
 	if degradedEmitted {
@@ -311,7 +315,7 @@ func (a *informerTraceAdapter) recordLauncherPodUpsertLocked(
 	inIP := a.canonIP(inIPsRaw)
 	inTime := a.canonTime(inTimeRaw, true)
 	inPhase := normalizeTracePhase(inPhaseRaw)
-	if slot == "v1" || slot == "v2" {
+	if isTraceVMISlot(slot) {
 		a.podPhase[slot] = inPhase
 		a.podLastMeta[slot] = podSnapshot
 	}
@@ -334,7 +338,7 @@ func (a *informerTraceAdapter) recordLauncherPodDeleteLocked(
 	degradedEmitted bool,
 ) (*trace.Recorder, trace.Observation) {
 	slot := a.canonVMI(vmiKey, vmiName)
-	if slot == "v1" || slot == "v2" {
+	if isTraceVMISlot(slot) {
 		a.podPhase[slot] = "Deleted"
 		if hasSnapshot {
 			a.podLastMeta[slot] = podSnapshot
@@ -351,7 +355,7 @@ func (a *informerTraceAdapter) recordLauncherPodDeleteLocked(
 }
 
 func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]any {
-	slots := []string{"v1", "v2"}
+	slots := []string{"v1", "v2", "v3"}
 
 	vmPresent := false
 	vmDeleted := false
@@ -363,22 +367,22 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 	pendingFailures := make([]string, 0)
 	nextSeq := 0
 
-	vmiObserved := map[string]bool{"v1": false, "v2": false}
-	vmiPhase := map[string]string{"v1": a.vmiPhase["v1"], "v2": a.vmiPhase["v2"]}
-	vmiOwner := map[string]string{"v1": "unknown", "v2": "unknown"}
-	vmiGen := map[string]int{"v1": 0, "v2": 0}
-	vmiIP := map[string]string{"v1": "none", "v2": "none"}
-	vmiTime := map[string]int{"v1": 0, "v2": 0}
-	vmiSeq := map[string]int{"v1": 0, "v2": 0}
-	everActiveVMI := map[string]bool{"v1": false, "v2": false}
+	vmiObserved := map[string]bool{"v1": false, "v2": false, "v3": false}
+	vmiPhase := map[string]string{"v1": a.vmiPhase["v1"], "v2": a.vmiPhase["v2"], "v3": a.vmiPhase["v3"]}
+	vmiOwner := map[string]string{"v1": "unknown", "v2": "unknown", "v3": "unknown"}
+	vmiGen := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	vmiIP := map[string]string{"v1": "none", "v2": "none", "v3": "none"}
+	vmiTime := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	vmiSeq := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	everActiveVMI := map[string]bool{"v1": false, "v2": false, "v3": false}
 
-	podPhase := map[string]string{"v1": a.podPhase["v1"], "v2": a.podPhase["v2"]}
-	podOwner := map[string]string{"v1": "unknown", "v2": "unknown"}
-	podGen := map[string]int{"v1": 0, "v2": 0}
-	podIP := map[string]string{"v1": "none", "v2": "none"}
-	podTime := map[string]int{"v1": 0, "v2": 0}
-	podSeq := map[string]int{"v1": 0, "v2": 0}
-	everActivePod := map[string]bool{"v1": false, "v2": false}
+	podPhase := map[string]string{"v1": a.podPhase["v1"], "v2": a.podPhase["v2"], "v3": a.podPhase["v3"]}
+	podOwner := map[string]string{"v1": "unknown", "v2": "unknown", "v3": "unknown"}
+	podGen := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	podIP := map[string]string{"v1": "none", "v2": "none", "v3": "none"}
+	podTime := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	podSeq := map[string]int{"v1": 0, "v2": 0, "v3": 0}
+	everActivePod := map[string]bool{"v1": false, "v2": false, "v3": false}
 
 	if rt != nil {
 		vmPresent = rt.vmPresent
@@ -392,18 +396,18 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 		staleSeen := make(map[string]bool)
 		for uid := range rt.staleActiveVMIUIDs {
 			s := a.lookupVMI(uid, "")
-			if (s == "v1" || s == "v2") && !staleSeen[s] {
+			if isTraceVMISlot(s) && !staleSeen[s] {
 				staleSeen[s] = true
 				staleActiveVMIs = append(staleActiveVMIs, s)
 			}
 		}
 		for name := range rt.staleActiveVMINames {
 			for key, meta := range rt.vmiMetaByKey {
-				if meta.name != name {
+				if meta.name != name || key != meta.name {
 					continue
 				}
 				s := a.lookupVMI(key, meta.name)
-				if (s == "v1" || s == "v2") && !staleSeen[s] {
+				if isTraceVMISlot(s) && !staleSeen[s] {
 					staleSeen[s] = true
 					staleActiveVMIs = append(staleActiveVMIs, s)
 				}
@@ -414,7 +418,7 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 		pendingSeen := make(map[string]bool)
 		for _, pf := range rt.pendingFailures {
 			s := a.lookupVMI(pf.vmiKey, pf.vmiName)
-			if (s == "v1" || s == "v2") && !pendingSeen[s] {
+			if isTraceVMISlot(s) && !pendingSeen[s] {
 				pendingSeen[s] = true
 				pendingFailures = append(pendingFailures, s)
 			}
@@ -423,7 +427,7 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 
 		for key, meta := range rt.vmiMetaByKey {
 			slot := a.lookupVMI(key, meta.name)
-			if slot != "v1" && slot != "v2" {
+			if !isTraceVMISlot(slot) {
 				continue
 			}
 			vmiObserved[slot] = true
@@ -442,13 +446,13 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 				name = meta.name
 			}
 			slot := a.lookupVMI(key, name)
-			if slot == "v1" || slot == "v2" {
+			if isTraceVMISlot(slot) {
 				everActiveVMI[slot] = true
 			}
 		}
 		for _, slot := range slots {
 			for key, meta := range rt.vmiMetaByKey {
-				if meta.name != "" && a.lookupVMI(key, meta.name) == slot && rt.everActiveVMIName[meta.name] {
+				if meta.name != "" && key == meta.name && a.lookupVMI(key, meta.name) == slot && rt.everActiveVMIName[meta.name] {
 					everActiveVMI[slot] = true
 				}
 			}
@@ -473,7 +477,7 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 				podIP[slot] = a.lookupIP(found.liveIPs)
 				podTime[slot] = a.canonTime(found.creationTime, true)
 				podSeq[slot] = int(found.seq)
-				if found.vmiName != "" && rt.everActiveVMIName[found.vmiName] {
+				if found.vmiUID == "" && found.vmiName != "" && rt.everActiveVMIName[found.vmiName] {
 					everActiveVMI[slot] = true
 				}
 				if found.uid != "" && rt.everActivePod[found.uid] {
