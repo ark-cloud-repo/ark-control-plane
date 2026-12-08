@@ -701,7 +701,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if isVirtLauncherPod(u) {
-			return
+		return
 	}
 	id := resourceID(u)
 	tenant := resourceTenant(u)
@@ -840,7 +840,7 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 	if isVirtLauncherPod(u) {
-			return
+		return
 	}
 	s.mu.Lock()
 	if s.podRuntime != nil {
