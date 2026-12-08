@@ -3268,6 +3268,132 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-shared", "uid-vmi-3", "vm-conform-07", "uid-u1", "2", "Failed", "10.20.9.77", &t0))
 			},
 		},
+		{
+			name:         "pending_vmi_earlier_than_launcher_empty_ip",
+			vmName:       "vm-conform-08",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-08", "10.20.9.71")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(2)
+				syncer.HandleVMUpsert(vm)
+
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-08", "uid-u1", "2", "Running", "10.20.9.71", &t0))
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-08", "2", "Running", "10.20.9.71", &t1))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-08", "uid-u1", "2", "Failed", "10.20.9.71", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-08", "uid-u1", "2", "Pending", "", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-08", "uid-u1", "2", "Running", "10.20.9.71", &t0))
+			},
+		},
+		{
+			name:         "pending_vmi_earlier_than_launcher_with_ip",
+			vmName:       "vm-conform-09",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-09", "10.20.9.71")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(2)
+				syncer.HandleVMUpsert(vm)
+
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-09", "uid-u1", "2", "Running", "10.20.9.71", &t0))
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-09", "2", "Running", "10.20.9.71", &t1))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-09", "uid-u1", "2", "Failed", "10.20.9.71", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-09", "uid-u1", "2", "Pending", "10.20.9.71", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-09", "uid-u1", "2", "Running", "10.20.9.71", &t0))
+			},
+		},
+		{
+			name:         "pending_vmi_earlier_than_launcher_foreign_owner",
+			vmName:       "vm-conform-10",
+			wantDegraded: true,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-10", "10.20.9.71")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(2)
+				syncer.HandleVMUpsert(vm)
+
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-10", "uid-u1", "2", "Running", "10.20.9.71", &t0))
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-10", "2", "Running", "10.20.9.71", &t1))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-10", "uid-u1", "2", "Failed", "10.20.9.71", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-10", "uid-u2", "2", "Pending", "", &t0))
+			},
+		},
+		{
+			name:         "active_uid_reused_name_cold_historical_vmi_suppressed",
+			vmName:       "vm-conform-11",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-11", "10.20.9.78")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				_ = unstructured.SetNestedField(vm1.Object, "uid-vmi-1", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm1.Object, "vmi-shared", "status", "vmiName")
+				syncer.HandleVMUpsert(vm1)
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-11", "10.20.9.78")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				_ = unstructured.SetNestedField(vm2.Object, "uid-vmi-2", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm2.Object, "vmi-other", "status", "vmiName")
+				syncer.HandleVMUpsert(vm2)
+
+				vm3 := makeGenerationTestVMManifest("vm-conform-11", "10.20.9.78")
+				vm3.SetUID(types.UID("uid-u1"))
+				vm3.SetGeneration(2)
+				_ = unstructured.SetNestedField(vm3.Object, "uid-vmi-3", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm3.Object, "vmi-shared", "status", "vmiName")
+				syncer.HandleVMUpsert(vm3)
+
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-shared", "uid-vmi-1", "vm-conform-11", "uid-u1", "1", "Failed", "10.20.9.78", &t0))
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-other", "uid-vmi-2", "vm-conform-11", "uid-u1", "1", "Failed", "10.20.9.78", &t0))
+			},
+		},
+		{
+			name:         "active_uid_reused_name_cold_historical_pod_suppressed",
+			vmName:       "vm-conform-12",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-12", "10.20.9.78")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				_ = unstructured.SetNestedField(vm1.Object, "uid-vmi-1", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm1.Object, "vmi-shared", "status", "vmiName")
+				syncer.HandleVMUpsert(vm1)
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-12", "10.20.9.78")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				_ = unstructured.SetNestedField(vm2.Object, "uid-vmi-2", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm2.Object, "vmi-other", "status", "vmiName")
+				syncer.HandleVMUpsert(vm2)
+
+				vm3 := makeGenerationTestVMManifest("vm-conform-12", "10.20.9.78")
+				vm3.SetUID(types.UID("uid-u1"))
+				vm3.SetGeneration(2)
+				_ = unstructured.SetNestedField(vm3.Object, "uid-vmi-3", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm3.Object, "vmi-shared", "status", "vmiName")
+				syncer.HandleVMUpsert(vm3)
+
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-1", "uid-pod-1", "vmi-shared", "uid-vmi-1", "vm-conform-12", "1", "Failed", "10.20.9.78", &t0))
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-other", "uid-vmi-2", "vm-conform-12", "1", "Failed", "10.20.9.78", &t0))
+			},
+		},
+		{
+			name:         "active_uid_cold_historical_control_emits_degraded",
+			vmName:       "vm-conform-13",
+			wantDegraded: true,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-13", "10.20.9.78")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(2)
+				_ = unstructured.SetNestedField(vm.Object, "uid-vmi-1", "status", "vmiUID")
+				_ = unstructured.SetNestedField(vm.Object, "vmi-shared", "status", "vmiName")
+				syncer.HandleVMUpsert(vm)
+
+				syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-shared", "uid-vmi-1", "vm-conform-13", "uid-u1", "1", "Failed", "10.20.9.78", &t0))
+				syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-1", "uid-pod-1", "vmi-shared", "uid-vmi-1", "vm-conform-13", "1", "Failed", "10.20.9.78", &t0))
+			},
+		},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
 			tracePath := filepath.Join(t.TempDir(), sc.name+".ndjson")
@@ -3312,6 +3438,7 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 
 func TestInformerRuntimeNameReuseUIDIsolation(t *testing.T) {
 	t0 := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Second)
 
 	rtSeq := &vmRuntimeState{
 		vmiSeqByKey:     map[string]uint64{"uid-vmi-new": 5},
@@ -3417,11 +3544,15 @@ func TestInformerRuntimeNameReuseUIDIsolation(t *testing.T) {
 		name         string
 		owner        string
 		pendingIP    string
+		podTime      time.Time
 		wantDegraded bool
 	}{
-		{name: "confirm-empty-ip", owner: "uid-u1", pendingIP: "", wantDegraded: false},
-		{name: "confirm-pod-ip", owner: "uid-u1", pendingIP: "10.20.9.78", wantDegraded: false},
-		{name: "foreign-owner-flushes", owner: "foreign-owner", pendingIP: "", wantDegraded: true},
+		{name: "confirm-empty-ip", owner: "uid-u1", pendingIP: "", podTime: t0, wantDegraded: false},
+		{name: "confirm-pod-ip", owner: "uid-u1", pendingIP: "10.20.9.78", podTime: t0, wantDegraded: false},
+		{name: "foreign-owner-flushes", owner: "foreign-owner", pendingIP: "", podTime: t0, wantDegraded: true},
+		{name: "split-ts-confirm-empty-ip", owner: "uid-u1", pendingIP: "", podTime: t1, wantDegraded: false},
+		{name: "split-ts-confirm-pod-ip", owner: "uid-u1", pendingIP: "10.20.9.78", podTime: t1, wantDegraded: false},
+		{name: "split-ts-foreign-owner-flushes", owner: "foreign-owner", pendingIP: "", podTime: t1, wantDegraded: true},
 	} {
 		t.Run("pending-vmi/"+tc.name, func(t *testing.T) {
 			store := cache.NewStore(true)
@@ -3435,7 +3566,7 @@ func TestInformerRuntimeNameReuseUIDIsolation(t *testing.T) {
 			syncer.HandleVMUpsert(vm)
 
 			syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-pending-own", "uid-u1", "2", "Running", "10.20.9.78", &t0))
-			syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-pending-own", "2", "Running", "10.20.9.78", &t0))
+			syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-pending-own", "2", "Running", "10.20.9.78", &tc.podTime))
 			syncer.HandleVMIUpsert(makeOwnedGenerationVMI("vmi-1", "uid-vmi-1", "vm-pending-own", "uid-u1", "2", "Failed", "10.20.9.78", &t0))
 
 			if hasDegradedFailedObs(obs.snapshot()) {
@@ -3509,4 +3640,80 @@ func TestInformerRuntimeNameReuseUIDIsolation(t *testing.T) {
 			t.Fatalf("expected pendingFailures cleared after confirmation, got %d", pendingCount)
 		}
 	})
+}
+
+func TestInformerColdHistoricalActiveUIDIsolation(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 4, 0, 0, 0, time.UTC)
+
+	for _, eventKind := range []string{"vmi", "pod"} {
+		for _, tc := range []struct {
+			name         string
+			activeUID    string
+			activeName   string
+			failUID      string
+			failName     string
+			wantDegraded bool
+		}{
+			{
+				name:         "same-name-older-uid-suppressed",
+				activeUID:    "uid-vmi-3",
+				activeName:   "vmi-shared",
+				failUID:      "uid-vmi-1",
+				failName:     "vmi-shared",
+				wantDegraded: false,
+			},
+			{
+				name:         "distinct-name-older-uid-suppressed",
+				activeUID:    "uid-vmi-3",
+				activeName:   "vmi-shared",
+				failUID:      "uid-vmi-2",
+				failName:     "vmi-other",
+				wantDegraded: false,
+			},
+			{
+				name:         "active-uid-emits-degraded",
+				activeUID:    "uid-vmi-1",
+				activeName:   "vmi-shared",
+				failUID:      "uid-vmi-1",
+				failName:     "vmi-shared",
+				wantDegraded: true,
+			},
+			{
+				name:         "uidless-name-fallback-emits-degraded",
+				activeUID:    "",
+				activeName:   "vmi-shared",
+				failUID:      "",
+				failName:     "vmi-shared",
+				wantDegraded: true,
+			},
+		} {
+			t.Run(eventKind+"/"+tc.name, func(t *testing.T) {
+				store := cache.NewStore(true)
+				syncer := NewClusterSyncer(nil, store, "prod-core")
+				obs := &recordedInformerObs{}
+				syncer.SetBatchObserver(obs)
+
+				vm := makeGenerationTestVMManifest("vm-cold-uid", "10.20.9.80")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(2)
+				if tc.activeUID != "" {
+					_ = unstructured.SetNestedField(vm.Object, tc.activeUID, "status", "vmiUID")
+				}
+				if tc.activeName != "" {
+					_ = unstructured.SetNestedField(vm.Object, tc.activeName, "status", "vmiName")
+				}
+				syncer.HandleVMUpsert(vm)
+
+				if eventKind == "vmi" {
+					syncer.HandleVMIUpsert(makeOwnedGenerationVMI(tc.failName, tc.failUID, "vm-cold-uid", "uid-u1", "1", "Failed", "10.20.9.80", &t0))
+				} else {
+					syncer.HandlePodUpsert(makeGenLabeledLauncherPod("pod-cold", "uid-pod-cold", tc.failName, tc.failUID, "vm-cold-uid", "1", "Failed", "10.20.9.80", &t0))
+				}
+
+				if got := hasDegradedFailedObs(obs.snapshot()); got != tc.wantDegraded {
+					t.Fatalf("%s/%s: DEGRADED/Failed mismatch: got %v want %v (obs=%+v)", eventKind, tc.name, got, tc.wantDegraded, obs.snapshot())
+				}
+			})
+		}
+	}
 }
