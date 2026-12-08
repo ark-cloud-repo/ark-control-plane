@@ -1,0 +1,133 @@
+package k8s
+
+import (
+	"strings"
+
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+func appendCleanedIPs(dst []string, seen map[string]bool, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		cleaned := strings.TrimSpace(strings.SplitN(strings.TrimSpace(part), "/", 2)[0])
+		if cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			dst = append(dst, cleaned)
+		}
+	}
+	return dst
+}
+
+func extractVMDesiredIPs(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	var ips []string
+	seen := make(map[string]bool)
+	for _, nic := range extractSpecNicsOnly(u) {
+		if nic.IpAddress != "" {
+			ips = appendCleanedIPs(ips, seen, nic.IpAddress)
+		}
+	}
+	if tmplAnns, ok, _ := unstructured.NestedStringMap(u.Object, "spec", "template", "metadata", "annotations"); ok {
+		if raw := tmplAnns["ovn.kubernetes.io/ip_address"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+		for k, v := range tmplAnns {
+			if strings.HasSuffix(k, ".ovn.kubernetes.io/ip_address") && v != "" {
+				ips = appendCleanedIPs(ips, seen, v)
+			}
+		}
+	}
+	if anns := u.GetAnnotations(); anns != nil {
+		if raw := anns["ovn.kubernetes.io/ip_address"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+		for k, v := range anns {
+			if strings.HasSuffix(k, ".ovn.kubernetes.io/ip_address") && v != "" {
+				ips = appendCleanedIPs(ips, seen, v)
+			}
+		}
+	}
+	return ips
+}
+
+func extractVMILiveIPs(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	var ips []string
+	seen := make(map[string]bool)
+	if ifaces, ok, _ := unstructured.NestedSlice(u.Object, "status", "interfaces"); ok {
+		for _, item := range ifaces {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if raw := asString(m["ipAddress"]); raw != "" {
+				ips = appendCleanedIPs(ips, seen, raw)
+			}
+			if rawList, ok := m["ipAddresses"].([]any); ok {
+				for _, entry := range rawList {
+					if raw := asString(entry); raw != "" {
+						ips = appendCleanedIPs(ips, seen, raw)
+					}
+				}
+			}
+		}
+	}
+	return ips
+}
+
+func extractPodLiveIPs(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	var ips []string
+	seen := make(map[string]bool)
+	if podIP, ok, _ := unstructured.NestedString(u.Object, "status", "podIP"); ok && podIP != "" {
+		ips = appendCleanedIPs(ips, seen, podIP)
+	}
+	if podIPs, ok, _ := unstructured.NestedSlice(u.Object, "status", "podIPs"); ok {
+		for _, item := range podIPs {
+			if m, ok := item.(map[string]any); ok {
+				if raw := asString(m["ip"]); raw != "" {
+					ips = appendCleanedIPs(ips, seen, raw)
+				}
+			}
+		}
+	}
+	if anns := u.GetAnnotations(); anns != nil {
+		if raw := anns["ovn.kubernetes.io/ip_address"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+		for k, v := range anns {
+			if strings.HasSuffix(k, ".ovn.kubernetes.io/ip_address") && v != "" {
+				ips = appendCleanedIPs(ips, seen, v)
+			}
+		}
+		if raw := anns["ark.cloud/observed-ips"]; raw != "" {
+			ips = appendCleanedIPs(ips, seen, raw)
+		}
+	}
+	return ips
+}
+
+func extractSpecNicsOnly(u *unstructured.Unstructured) []*arkv1.NetworkAttachment {
+	var nics []*arkv1.NetworkAttachment
+	if rawNics, ok, _ := unstructured.NestedSlice(u.Object, "spec", "nics"); ok {
+		for _, item := range rawNics {
+			if m, ok := item.(map[string]any); ok {
+				nics = append(nics, &arkv1.NetworkAttachment{
+					NicName:    asString(m["nic_name"]),
+					SubnetId:   asString(m["subnet_id"]),
+					IpAddress:  asString(m["ip_address"]),
+					MacAddress: asString(m["mac_address"]),
+					FloatingIp: asString(m["floating_ip"]),
+					VlanId:     asUint32(m["vlan_id"]),
+				})
+			}
+		}
+	}
+	return nics
+}
