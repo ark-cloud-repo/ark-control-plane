@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -25,18 +26,69 @@ func hasActiveLauncherForVMI(rt *vmRuntimeState, vmiKey, vmiName string) bool {
 	return false
 }
 
+func (s *ClusterSyncer) emitVMRuntimeObservation(
+	tenant, vmName, ownerID string,
+	emitFailed, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent bool,
+	aggStatus arkv1.WorkloadStatus,
+	aggDetail string,
+	aggIPs []string,
+) {
+	obs := s.getBatchObserver()
+	if emitFailed && obs != nil {
+		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+			TenantID:     tenant,
+			Name:         vmName,
+			OwnerID:      ownerID,
+			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+			StatusDetail: "Failed",
+			LiveIPs:      aggIPs,
+		})
+		if !hasActiveVMI && !hasActivePods && !hasPending {
+			if vmDeleted {
+				s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+			} else if !vmPresent {
+				obs.OnRuntimeSyncComplete(context.Background())
+			}
+		}
+		return
+	}
+	if !hasActiveVMI && !hasActivePods && !hasPending {
+		if vmDeleted {
+			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
+		} else if !vmPresent && obs != nil {
+			obs.OnRuntimeSyncComplete(context.Background())
+		}
+		return
+	}
+	if hasActiveVMI && obs != nil {
+		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
+			TenantID:     tenant,
+			Name:         vmName,
+			OwnerID:      ownerID,
+			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Status:       aggStatus,
+			StatusDetail: aggDetail,
+			LiveIPs:      aggIPs,
+		})
+	}
+}
+
 func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	vmName := vmiOwnerVMName(u)
 	vmiKey := runtimeObjKey(u)
 	vmiTime := u.GetCreationTimestamp().Time
 	failDeletion := u.GetDeletionTimestamp() != nil
-	ownerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
-	vmiGen := extractRuntimeGeneration(u)
+	rawOwnerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
+	rawVMIGen := extractRuntimeGeneration(u)
+	rawVMIIPs := extractVMILiveIPs(u)
+	ownerVMUID := rawOwnerVMUID
+	vmiGen := rawVMIGen
 	vmiVCPU := extractVMIVCPU(u)
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	nodeName, _, _ := unstructured.NestedString(u.Object, "status", "nodeName")
-	vmiIPs := extractVMILiveIPs(u)
+	vmiIPs := rawVMIIPs
 	isFailed := strings.EqualFold(phase, "Failed")
 	isSucceeded := strings.EqualFold(phase, "Succeeded")
 	isTerminal := isFailed || isSucceeded
@@ -48,7 +100,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		rt.ownerID = vmName
 	}
 	ownerID := rt.ownerID
-	vmiSeq := ensureRuntimeSeqLocked(rt, &rt.vmiSeqByKey, vmiKey)
+	ownVMISeq := ensureRuntimeSeqLocked(rt, &rt.vmiSeqByKey, vmiKey)
 	prevMeta, hasMeta := rt.vmiMetaByKey[vmiKey]
 	if ownerVMUID == "" && hasMeta {
 		ownerVMUID = prevMeta.ownerVMUID
@@ -73,6 +125,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		vcpu:         vmiVCPU,
 		creationTime: vmiTime,
 		liveIPs:      vmiIPs,
+		terminal:     isTerminal,
 	}
 	for pk, pod := range rt.launcherPods {
 		if pod.vmiUID == vmiKey || (pod.vmiUID == "" && u.GetName() != "" && pod.vmiName == u.GetName()) {
@@ -89,6 +142,14 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 				pod.vmGen = vmiGen
 				changed = true
 			}
+			if pod.seq > 0 {
+				if vmiKey != "" && rt.podSeqByVMIKey[vmiKey] == 0 {
+					rt.podSeqByVMIKey[vmiKey] = pod.seq
+				}
+				if u.GetName() != "" && rt.podSeqByVMIName[u.GetName()] == 0 {
+					rt.podSeqByVMIName[u.GetName()] = pod.seq
+				}
+			}
 			if changed {
 				rt.launcherPods[pk] = pod
 			}
@@ -97,9 +158,11 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	wasEverActive := rt.everActiveVMI[vmiKey] ||
 		(u.GetName() != "" && rt.everActiveVMIName[u.GetName()]) ||
 		hasActiveLauncherForVMI(rt, vmiKey, u.GetName())
+	failSeq := firstActiveRuntimeSeq(rt, vmiKey, u.GetName(), "")
 	if isTerminal {
 		delete(rt.vmis, vmiKey)
 	} else {
+		delete(rt.pendingFailures, vmiKey)
 		rt.everActiveVMI[vmiKey] = true
 		if u.GetName() != "" {
 			rt.everActiveVMIName[u.GetName()] = true
@@ -111,7 +174,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 			vmGen:        vmiGen,
 			vcpu:         vmiVCPU,
 			creationTime: vmiTime,
-			seq:          vmiSeq,
+			seq:          ownVMISeq,
 			phase:        phase,
 			liveIPs:      vmiIPs,
 		}
@@ -120,6 +183,8 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	allowSynthesizeNICs := !staleVMCallback && len(desiredIPs) == 0 && len(rt.desiredIPs) == 0
 	supersededFailure := false
+	deferThis := false
+	emitThis := false
 	if isFailed {
 		if rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 			supersededFailure = true
@@ -127,7 +192,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		if !supersededFailure && hasActiveVMI {
 			for _, entry := range rt.vmis {
 				if isVMIFailureSupersededByEntry(
-					rt, failDeletion, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, vmiSeq, wasEverActive,
+					rt, failDeletion, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiVCPU, vmiIPs, failSeq, wasEverActive,
 					desiredIPs, desiredVCPU, entry,
 				) {
 					supersededFailure = true
@@ -138,7 +203,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		if !supersededFailure && hasActivePods {
 			for _, pod := range rt.launcherPods {
 				if isVMIFailureSupersededByLauncherPod(
-					rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs,
+					rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
 					desiredIPs, desiredVCPU, pod,
 				) {
 					supersededFailure = true
@@ -152,13 +217,61 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 			(rt.activeVMIName == "" || rt.activeVMIName != u.GetName()) {
 			supersededFailure = true
 		}
+		if !supersededFailure {
+			if !rt.vmDeleted && isFailureDeferrableByCandidatePod(
+				rt, staleVMCallback, vmiKey, u.GetName(), ownerVMUID, vmiTime, vmiGen, vmiIPs, failSeq, wasEverActive,
+				desiredIPs, desiredVCPU,
+			) {
+				deferThis = true
+			} else {
+				emitThis = true
+			}
+		}
 	}
+	excludeKey := ""
+	if isFailed {
+		excludeKey = vmiKey
+	}
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, vmName, rt, excludeKey)
+	if isFailed {
+		if deferThis {
+			rt.pendingFailures[vmiKey] = pendingRuntimeFailure{
+				vmiKey:       vmiKey,
+				vmiName:      u.GetName(),
+				ownerVMUID:   ownerVMUID,
+				vmGen:        vmiGen,
+				vcpu:         vmiVCPU,
+				liveIPs:      append([]string(nil), vmiIPs...),
+				creationTime: vmiTime,
+				seq:          failSeq,
+				everActive:   wasEverActive,
+				failDeletion: failDeletion,
+				fromVMI:      true,
+			}
+		} else {
+			delete(rt.pendingFailures, vmiKey)
+		}
+	}
+	emitDegraded := emitThis || flushedPending
+	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
+		traceRec, traceObs = s.traceAdapter.recordVMIUpsertLocked(
+			rt, vmiKey, u.GetName(), rawOwnerVMUID, rawVMIGen, rawVMIIPs, vmiTime, phase,
+			emitDegraded && s.batchObserver != nil,
+		)
+	}
+	if !hasActiveVMI && !hasActivePods && !hasPending && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
+
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
+	}
 
 	if !isTerminal && len(vmiIPs) > 0 {
 		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs, allowSynthesizeNICs); synthesized {
@@ -171,45 +284,11 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		}
 	}
 
-	obs := s.getBatchObserver()
-	if isFailed && !supersededFailure && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
-			StatusDetail: "Failed",
-			LiveIPs:      aggIPs,
-		})
-		if !hasActiveVMI && !hasActivePods {
-			if vmDeleted {
-				s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-			} else if !vmPresent {
-				obs.OnRuntimeSyncComplete(context.Background())
-			}
-		}
-		return
-	}
-	if !hasActiveVMI && !hasActivePods {
-		if vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-		} else if !vmPresent && obs != nil {
-			obs.OnRuntimeSyncComplete(context.Background())
-		}
-		return
-	}
-	if hasActiveVMI && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       aggStatus,
-			StatusDetail: aggDetail,
-			LiveIPs:      aggIPs,
-		})
-	}
+	s.emitVMRuntimeObservation(
+		tenant, vmName, ownerID,
+		emitDegraded, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
+		aggStatus, aggDetail, aggIPs,
+	)
 }
 
 func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
@@ -224,34 +303,30 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 		ownerID = vmName
 	}
 	delete(rt.vmis, vmiKey)
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, vmName, rt, "")
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
+		traceRec, traceObs = s.traceAdapter.recordVMIDeleteLocked(rt, vmiKey, u.GetName(), flushedPending && s.batchObserver != nil)
+	}
+	if !hasActiveVMI && !hasActivePods && !hasPending && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
 
-	obs := s.getBatchObserver()
-	if !hasActiveVMI && !hasActivePods {
-		if vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-		} else if !vmPresent && obs != nil {
-			obs.OnRuntimeSyncComplete(context.Background())
-		}
-		return
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
 	}
-	if hasActiveVMI && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       aggStatus,
-			StatusDetail: aggDetail,
-			LiveIPs:      aggIPs,
-		})
-	}
+
+	s.emitVMRuntimeObservation(
+		tenant, vmName, ownerID,
+		flushedPending, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
+		aggStatus, aggDetail, aggIPs,
+	)
 }
 
 func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string, allowSynthesizeNICs bool) bool {
@@ -308,7 +383,9 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	podKey := runtimeObjKey(u)
 	podTime := u.GetCreationTimestamp().Time
 	failDeletion := u.GetDeletionTimestamp() != nil
-	podGen := extractRuntimeGeneration(u)
+	rawPodGen := extractRuntimeGeneration(u)
+	rawOwnerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
+	podGen := rawPodGen
 	var ownerVMIName string
 	for _, ref := range u.GetOwnerReferences() {
 		if ref.Kind == "VirtualMachineInstance" {
@@ -317,7 +394,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
-	podIPs := extractPodLiveIPs(u)
+	rawPodIPs := extractPodLiveIPs(u)
+	podIPs := rawPodIPs
 	isFailed := strings.EqualFold(phase, "Failed")
 	isSucceeded := strings.EqualFold(phase, "Succeeded")
 	isTerminal := isFailed || isSucceeded
@@ -330,11 +408,17 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	}
 	ownerID := rt.ownerID
 	podSeq := ensureRuntimeSeqLocked(rt, &rt.podSeqByKey, podKey)
+	if vmiUID != "" && rt.podSeqByVMIKey[vmiUID] == 0 {
+		rt.podSeqByVMIKey[vmiUID] = podSeq
+	}
+	if ownerVMIName != "" && rt.podSeqByVMIName[ownerVMIName] == 0 {
+		rt.podSeqByVMIName[ownerVMIName] = podSeq
+	}
 	wasEverActive := rt.everActivePod[podKey]
 
 	ownerMeta, hasOwnerMeta := rt.vmiMetaByKey[vmiUID]
 	ownerActive, ownsActive := rt.vmis[vmiUID]
-	ownerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
+	ownerVMUID := rawOwnerVMUID
 	ownerVCPU := uint32(0)
 	if ownsActive {
 		if ownerVMUID == "" {
@@ -353,6 +437,18 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			podGen = ownerMeta.vmGen
 		}
 	}
+	podSnapshot := launcherPodEntry{
+		uid:          podKey,
+		name:         u.GetName(),
+		vmiUID:       vmiUID,
+		vmiName:      ownerVMIName,
+		ownerVMUID:   ownerVMUID,
+		vmGen:        podGen,
+		creationTime: podTime,
+		seq:          podSeq,
+		phase:        phase,
+		liveIPs:      podIPs,
+	}
 	if isTerminal {
 		delete(rt.launcherPods, podKey)
 	} else {
@@ -363,61 +459,59 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 		if ownerVMIName != "" {
 			rt.everActiveVMIName[ownerVMIName] = true
 		}
-		rt.launcherPods[podKey] = launcherPodEntry{
-			uid:          podKey,
-			name:         u.GetName(),
-			vmiUID:       vmiUID,
-			vmiName:      ownerVMIName,
-			ownerVMUID:   ownerVMUID,
-			vmGen:        podGen,
-			creationTime: podTime,
-			seq:          podSeq,
-			phase:        phase,
-			liveIPs:      podIPs,
-		}
+		rt.launcherPods[podKey] = podSnapshot
+	}
+	failKey := vmiUID
+	if failKey == "" {
+		failKey = ownerVMIName
+	}
+	if failKey == "" {
+		failKey = podKey
 	}
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
 	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
 	supersededFailure := false
+	deferThis := false
+	emitThis := false
+	refTime := podTime
+	refName := ownerVMIName
+	refIPs := podIPs
+	refEverActive := wasEverActive || rt.everActiveVMI[vmiUID] ||
+		(ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName])
+	if ownsActive {
+		if !ownerActive.creationTime.IsZero() {
+			refTime = ownerActive.creationTime
+		}
+		if ownerActive.name != "" {
+			refName = ownerActive.name
+		}
+		if len(refIPs) == 0 {
+			refIPs = ownerActive.liveIPs
+		}
+	} else if hasOwnerMeta {
+		if !ownerMeta.creationTime.IsZero() {
+			refTime = ownerMeta.creationTime
+		}
+		if ownerMeta.name != "" {
+			refName = ownerMeta.name
+		}
+		if len(refIPs) == 0 {
+			refIPs = ownerMeta.liveIPs
+		}
+	}
+	failSeq := firstActiveRuntimeSeq(rt, vmiUID, refName, podKey)
 	if isFailed {
 		if rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 			supersededFailure = true
 		}
 		if !supersededFailure && (hasActiveVMI || hasActivePods) {
 			if hasActiveVMI {
-				ownerSeq := rt.vmiSeqByKey[vmiUID]
-				refTime := podTime
-				refName := ownerVMIName
-				refIPs := podIPs
-				refEverActive := wasEverActive || rt.everActiveVMI[vmiUID] ||
-					(ownerVMIName != "" && rt.everActiveVMIName[ownerVMIName])
-				if ownsActive {
-					if !ownerActive.creationTime.IsZero() {
-						refTime = ownerActive.creationTime
-					}
-					if ownerActive.name != "" {
-						refName = ownerActive.name
-					}
-					if len(refIPs) == 0 {
-						refIPs = ownerActive.liveIPs
-					}
-				} else if hasOwnerMeta {
-					if !ownerMeta.creationTime.IsZero() {
-						refTime = ownerMeta.creationTime
-					}
-					if ownerMeta.name != "" {
-						refName = ownerMeta.name
-					}
-					if len(refIPs) == 0 {
-						refIPs = ownerMeta.liveIPs
-					}
-				}
 				for _, entry := range rt.vmis {
 					if entry.uid == vmiUID {
 						continue
 					}
 					if isVMIFailureSupersededByEntry(
-						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, ownerSeq, refEverActive,
+						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, ownerVCPU, refIPs, failSeq, refEverActive,
 						desiredIPs, desiredVCPU, entry,
 					) {
 						supersededFailure = true
@@ -427,7 +521,7 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 						!(rt.vmUID != "" && entry.ownerVMUID != "" && entry.ownerVMUID != rt.vmUID) &&
 						!(entry.ownerVMUID != "" && ownerVMUID != "" && entry.ownerVMUID != ownerVMUID) &&
 						!(rt.vmUID != "" && entry.ownerVMUID == "" && rt.vmGeneration > 0 && entry.vmGen > rt.vmGeneration) &&
-						!(rt.vmUID != "" && entry.ownerVMUID == "" && ownerVMUID == rt.vmUID && (rt.vmGeneration == 0 || podGen >= rt.vmGeneration)) &&
+						!(rt.vmUID != "" && entry.ownerVMUID == "" && ownerVMUID == rt.vmUID) &&
 						!(rt.vmGeneration > 0 && podGen >= rt.vmGeneration && entry.vmGen < rt.vmGeneration) &&
 						!(rt.vmGeneration > 0 && entry.vmGen > 0 && entry.vmGen < rt.vmGeneration) &&
 						(entry.creationTime.IsZero() || refTime.IsZero() || !refTime.After(entry.creationTime)) &&
@@ -440,8 +534,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			if !supersededFailure {
 				for _, entry := range rt.launcherPods {
 					if isLauncherPodFailureSupersededByPod(
-						rt, failDeletion, staleVMCallback, vmiUID, ownerVMIName, ownerVMUID,
-						podTime, podGen, podIPs, podSeq, wasEverActive, desiredIPs, desiredVCPU, entry,
+						rt, failDeletion, staleVMCallback, vmiUID, refName, ownerVMUID,
+						refTime, podGen, refIPs, failSeq, refEverActive, desiredIPs, desiredVCPU, entry,
 					) {
 						supersededFailure = true
 						break
@@ -456,61 +550,82 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 			(rt.activeVMIName == "" || rt.activeVMIName != ownerVMIName) {
 			supersededFailure = true
 		}
+		if !supersededFailure {
+			if !rt.vmDeleted && isFailureDeferrableByCandidatePod(
+				rt, staleVMCallback, vmiUID, refName, ownerVMUID, refTime, podGen, refIPs, failSeq, refEverActive,
+				desiredIPs, desiredVCPU,
+			) {
+				deferThis = true
+			} else {
+				emitThis = true
+			}
+		}
 	}
+	excludeKey := ""
+	if isFailed {
+		excludeKey = failKey
+	}
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, vmName, rt, excludeKey)
+	if isFailed {
+		if deferThis {
+			rt.pendingFailures[failKey] = pendingRuntimeFailure{
+				vmiKey:       vmiUID,
+				vmiName:      refName,
+				ownerVMUID:   ownerVMUID,
+				vmGen:        podGen,
+				vcpu:         ownerVCPU,
+				liveIPs:      append([]string(nil), refIPs...),
+				creationTime: refTime,
+				seq:          failSeq,
+				everActive:   refEverActive,
+				failDeletion: failDeletion,
+				fromVMI:      false,
+			}
+		} else {
+			delete(rt.pendingFailures, failKey)
+		}
+	}
+	emitDegraded := emitThis || flushedPending
+	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
+		traceRec, traceObs = s.traceAdapter.recordLauncherPodUpsertLocked(
+			rt, vmiUID, ownerVMIName, rawOwnerVMUID, rawPodGen, rawPodIPs, podTime, phase,
+			podSnapshot, emitDegraded && s.batchObserver != nil,
+		)
+	}
+	if !hasActiveVMI && !hasActivePods && !hasPending && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
 
-	obs := s.getBatchObserver()
-	if isFailed && !supersededFailure && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
-			StatusDetail: "Failed",
-			LiveIPs:      aggIPs,
-		})
-		if !hasActiveVMI && !hasActivePods {
-			if vmDeleted {
-				s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-			} else if !vmPresent {
-				obs.OnRuntimeSyncComplete(context.Background())
-			}
-		}
-		return
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
 	}
-	if !hasActiveVMI && !hasActivePods {
-		if vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-		} else if !vmPresent && obs != nil {
-			obs.OnRuntimeSyncComplete(context.Background())
-		}
-		return
-	}
-	if hasActiveVMI && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       aggStatus,
-			StatusDetail: aggDetail,
-			LiveIPs:      aggIPs,
-		})
-	}
+
+	s.emitVMRuntimeObservation(
+		tenant, vmName, ownerID,
+		emitDegraded, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
+		aggStatus, aggDetail, aggIPs,
+	)
 }
 
 func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
-	tenant, vmName, _ := s.resolveLauncherPodOwner(u)
+	tenant, vmName, vmiUID := s.resolveLauncherPodOwner(u)
 	if vmName == "" {
 		return
 	}
 	podKey := runtimeObjKey(u)
+	var ownerVMIName string
+	for _, ref := range u.GetOwnerReferences() {
+		if ref.Kind == "VirtualMachineInstance" {
+			ownerVMIName = ref.Name
+			break
+		}
+	}
 
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, vmName)
@@ -518,35 +633,42 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	if ownerID == "" {
 		ownerID = vmName
 	}
+	podSnapshot, hasPodSnapshot := rt.launcherPods[podKey]
+	if hasPodSnapshot {
+		if vmiUID == "" {
+			vmiUID = podSnapshot.vmiUID
+		}
+		if ownerVMIName == "" {
+			ownerVMIName = podSnapshot.vmiName
+		}
+	}
 	delete(rt.launcherPods, podKey)
+	flushedPending := s.reevaluatePendingFailuresLocked(tenant, vmName, rt, "")
 	hasActiveVMI, aggStatus, aggDetail, hasActivePods, aggIPs := summarizeVMRuntimeLocked(rt)
+	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	if !hasActiveVMI && !hasActivePods && (vmDeleted || !vmPresent) {
+	var traceRec *trace.Recorder
+	var traceObs trace.Observation
+	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
+		traceRec, traceObs = s.traceAdapter.recordLauncherPodDeleteLocked(
+			rt, vmiUID, ownerVMIName, podSnapshot, hasPodSnapshot, flushedPending && s.batchObserver != nil,
+		)
+	}
+	if !hasActiveVMI && !hasActivePods && !hasPending && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
 
-	obs := s.getBatchObserver()
-	if !hasActiveVMI && !hasActivePods {
-		if vmDeleted {
-			s.finishVMRuntimeDeletion(tenant, vmName, ownerID, obs)
-		} else if !vmPresent && obs != nil {
-			obs.OnRuntimeSyncComplete(context.Background())
-		}
-		return
+	if traceRec != nil {
+		_ = traceRec.Record(traceObs)
 	}
-	if hasActiveVMI && obs != nil {
-		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
-			TenantID:     tenant,
-			Name:         vmName,
-			OwnerID:      ownerID,
-			Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
-			Status:       aggStatus,
-			StatusDetail: aggDetail,
-			LiveIPs:      aggIPs,
-		})
-	}
+
+	s.emitVMRuntimeObservation(
+		tenant, vmName, ownerID,
+		flushedPending, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
+		aggStatus, aggDetail, aggIPs,
+	)
 }
 
 func (s *ClusterSyncer) HandleVMIUpsert(u *unstructured.Unstructured) {
@@ -614,4 +736,3 @@ func (s *ClusterSyncer) resolveLauncherPodOwner(u *unstructured.Unstructured) (s
 	}
 	return tenant, "", vmiUID
 }
-
