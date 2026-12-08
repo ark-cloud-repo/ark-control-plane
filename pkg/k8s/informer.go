@@ -422,28 +422,20 @@ func (s *ClusterSyncer) ensureVMRuntimeLocked(tenant, vmName string) *vmRuntimeS
 	rt := s.vmRuntime[key]
 	if rt == nil {
 		rt = &vmRuntimeState{
-			ownerID:             vmName,
-			staleActiveVMIUIDs:  make(map[string]bool),
-			staleActiveVMINames: make(map[string]bool),
-			vmiSeqByKey:         make(map[string]uint64),
-			podSeqByKey:         make(map[string]uint64),
-			podSeqByVMIKey:      make(map[string]uint64),
-			podSeqByVMIName:     make(map[string]uint64),
-			everActiveVMI:       make(map[string]bool),
-			everActiveVMIName:   make(map[string]bool),
-			everActivePod:       make(map[string]bool),
-			vmiMetaByKey:        make(map[string]vmiRuntimeMeta),
-			vmis:                make(map[string]vmiLiveEntry),
-			launcherPods:        make(map[string]launcherPodEntry),
-			pendingFailures:     make(map[string]pendingRuntimeFailure),
+			ownerID:           vmName,
+			vmiSeqByKey:       make(map[string]uint64),
+			podSeqByKey:       make(map[string]uint64),
+			podSeqByVMIKey:    make(map[string]uint64),
+			podSeqByVMIName:   make(map[string]uint64),
+			everActiveVMI:     make(map[string]bool),
+			everActiveVMIName: make(map[string]bool),
+			everActivePod:     make(map[string]bool),
+			vmiMetaByKey:      make(map[string]vmiRuntimeMeta),
+			vmis:              make(map[string]vmiLiveEntry),
+			launcherPods:      make(map[string]launcherPodEntry),
+			pendingFailures:   make(map[string]pendingRuntimeFailure),
 		}
 		s.vmRuntime[key] = rt
-	}
-	if rt.staleActiveVMIUIDs == nil {
-		rt.staleActiveVMIUIDs = make(map[string]bool)
-	}
-	if rt.staleActiveVMINames == nil {
-		rt.staleActiveVMINames = make(map[string]bool)
 	}
 	if rt.podSeqByVMIKey == nil {
 		rt.podSeqByVMIKey = make(map[string]uint64)
@@ -473,20 +465,20 @@ func (s *ClusterSyncer) reevaluatePendingFailuresLocked(tenant, vmName string, r
 	if rt == nil || len(rt.pendingFailures) == 0 {
 		return false
 	}
-	desiredIPs, desiredVCPU, staleVMCallback := s.desiredVMSpecLocked(tenant, vmName, rt)
+	desiredIPs, desiredVCPU, _ := s.desiredVMSpecLocked(tenant, vmName, rt)
 	flushed := false
 	for k, pf := range rt.pendingFailures {
 		if excludeKey != "" && k == excludeKey {
 			continue
 		}
-		if rt.vmDeleted || isDeferredFailureSuperseded(rt, staleVMCallback, desiredIPs, desiredVCPU, pf) {
+		if rt.vmDeleted || isDeferredFailureSuperseded(rt, desiredIPs, desiredVCPU, pf) {
 			delete(rt.pendingFailures, k)
 			continue
 		}
 		if isFailureDeferrableByCandidatePod(
-			rt, staleVMCallback,
+			rt,
 			pf.vmiKey, pf.vmiName, pf.ownerVMUID, pf.creationTime, pf.vmGen, pf.liveIPs, pf.seq, pf.everActive,
-			desiredIPs, desiredVCPU,
+			desiredIPs,
 		) {
 			continue
 		}
@@ -640,38 +632,9 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	rt.ownerID = id
 	sameUID := rt.vmUID == "" || u.GetUID() == "" || string(u.GetUID()) == rt.vmUID
 	skipOlderRTUpdate := sameUID && rt.vmGeneration > 0 && u.GetGeneration() > 0 && u.GetGeneration() < rt.vmGeneration
-	newActiveUID, newActiveName := extractVMActiveVMIIdentity(u)
 	if !skipOlderRTUpdate {
-		prevActiveUID := rt.activeVMIUID
-		prevActiveName := rt.activeVMIName
-		ipsChanged := (len(eventIPs) > 0 && len(rt.desiredIPs) > 0 && !sameIPSet(eventIPs, rt.desiredIPs)) ||
-			(len(eventIPs) == 0 && len(rt.desiredIPs) > 0 && !preserveExistingSpec)
-		templateChanged := rt.vmPresent && sameUID &&
-			((u.GetGeneration() > 0 && rt.vmGeneration > 0 && u.GetGeneration() > rt.vmGeneration) ||
-				ipsChanged ||
-				(vcpu > 0 && rt.desiredVCPU > 0 && vcpu != rt.desiredVCPU) ||
-				(memMib > 0 && rt.desiredMemoryMib > 0 && memMib != rt.desiredMemoryMib) ||
-				(imgRef != "" && rt.desiredImageRef != "" && imgRef != rt.desiredImageRef))
-		if !sameUID {
-			rt.staleActiveVMIUIDs = make(map[string]bool)
-			rt.staleActiveVMINames = make(map[string]bool)
-		} else if templateChanged {
-			if prevActiveUID != "" {
-				rt.staleActiveVMIUIDs[prevActiveUID] = true
-			}
-			if prevActiveName != "" {
-				rt.staleActiveVMINames[prevActiveName] = true
-			}
-		}
-		if newActiveUID != "" && newActiveUID != prevActiveUID {
-			delete(rt.staleActiveVMIUIDs, newActiveUID)
-		}
-		if newActiveName != "" && newActiveName != prevActiveName {
-			delete(rt.staleActiveVMINames, newActiveName)
-		}
 		rt.vmUID = string(u.GetUID())
 		rt.vmGeneration = u.GetGeneration()
-		rt.activeVMIUID, rt.activeVMIName = newActiveUID, newActiveName
 		if vcpu > 0 {
 			rt.desiredVCPU = vcpu
 		}
@@ -700,7 +663,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	var traceObs trace.Observation
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
 		traceRec, traceObs = s.traceAdapter.recordVMUpsertLocked(
-			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs, newActiveUID, newActiveName,
+			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs,
 			fatalVM, flushedPending && s.batchObserver != nil,
 		)
 	}
