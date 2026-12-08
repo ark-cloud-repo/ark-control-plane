@@ -62,10 +62,6 @@ type vmRuntimeState struct {
 	ownerID              string
 	vmUID                string
 	vmGeneration         int64
-	activeVMIUID         string
-	activeVMIName        string
-	staleActiveVMIUIDs   map[string]bool
-	staleActiveVMINames  map[string]bool
 	desiredIPs           []string
 	desiredVCPU          uint32
 	desiredMemoryMib     uint64

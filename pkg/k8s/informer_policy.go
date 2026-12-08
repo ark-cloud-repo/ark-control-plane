@@ -8,9 +8,6 @@ import (
 func isVMIFailureSupersededByEntry(
 	rt *vmRuntimeState,
 	failDeletion bool,
-	staleVMCallback bool,
-	failKey string,
-	failName string,
 	failOwnerVMUID string,
 	failTime time.Time,
 	failGen int64,
@@ -69,11 +66,7 @@ func isVMIFailureSupersededByEntry(
 			return false
 		}
 		if entryOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID {
-			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
-				((rt.activeVMIUID != "" && entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID) ||
-					(rt.activeVMIUID == "" && rt.activeVMIName != "" && entry.name == rt.activeVMIName && failName != rt.activeVMIName))) {
-				return false
-			}
+			return false
 		}
 		if entry.ownerVMUID == "" && failOwnerVMUID == "" && entry.vmGen > 0 && failGen > 0 && entry.vmGen > failGen &&
 			(rt == nil || rt.vmGeneration == 0 || (entry.vmGen <= rt.vmGeneration && failGen < rt.vmGeneration)) {
@@ -88,23 +81,6 @@ func isVMIFailureSupersededByEntry(
 	}
 	if !entry.creationTime.IsZero() && !failTime.IsZero() && !entry.creationTime.Equal(failTime) {
 		return entry.creationTime.After(failTime)
-	}
-	if isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) {
-		if rt.activeVMIUID != "" {
-			if entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) {
-				return true
-			}
-			if failKey == rt.activeVMIUID && entry.uid != rt.activeVMIUID {
-				return false
-			}
-		} else if rt.activeVMIName != "" {
-			if entry.name == rt.activeVMIName && failName != rt.activeVMIName && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) {
-				return true
-			}
-			if failName == rt.activeVMIName && entry.name != rt.activeVMIName {
-				return false
-			}
-		}
 	}
 	if len(desiredIPs) > 0 {
 		entryHealthyDesired := strings.EqualFold(entry.phase, "Running") && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU)
