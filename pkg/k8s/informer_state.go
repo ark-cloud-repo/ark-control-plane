@@ -28,6 +28,21 @@ type vmiRuntimeMeta struct {
 	vcpu         uint32
 	creationTime time.Time
 	liveIPs      []string
+	terminal     bool
+}
+
+type pendingRuntimeFailure struct {
+	vmiKey       string
+	vmiName      string
+	ownerVMUID   string
+	vmGen        int64
+	vcpu         uint32
+	liveIPs      []string
+	creationTime time.Time
+	seq          uint64
+	everActive   bool
+	failDeletion bool
+	fromVMI      bool
 }
 
 type launcherPodEntry struct {
@@ -63,12 +78,38 @@ type vmRuntimeState struct {
 	nextRuntimeSeq       uint64
 	vmiSeqByKey          map[string]uint64
 	podSeqByKey          map[string]uint64
+	podSeqByVMIKey       map[string]uint64
+	podSeqByVMIName      map[string]uint64
 	everActiveVMI        map[string]bool
 	everActiveVMIName    map[string]bool
 	everActivePod        map[string]bool
 	vmiMetaByKey         map[string]vmiRuntimeMeta
 	vmis                 map[string]vmiLiveEntry
 	launcherPods         map[string]launcherPodEntry
+	pendingFailures      map[string]pendingRuntimeFailure
+}
+
+func firstActiveRuntimeSeq(rt *vmRuntimeState, vmiKey, vmiName, podKey string) uint64 {
+	if rt == nil {
+		return 0
+	}
+	var best uint64
+	consider := func(seq uint64) {
+		if seq > 0 && (best == 0 || seq < best) {
+			best = seq
+		}
+	}
+	if vmiKey != "" {
+		consider(rt.vmiSeqByKey[vmiKey])
+		consider(rt.podSeqByVMIKey[vmiKey])
+	}
+	if vmiName != "" {
+		consider(rt.podSeqByVMIName[vmiName])
+	}
+	if podKey != "" {
+		consider(rt.podSeqByKey[podKey])
+	}
+	return best
 }
 
 func hasAllIPs(live []string, desired []string) bool {
