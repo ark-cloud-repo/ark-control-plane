@@ -278,10 +278,13 @@ func (a *informerTraceAdapter) recordVMIUpsertLocked(
 	}
 }
 
-func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey, vmiName string) (*trace.Recorder, trace.Observation) {
+func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey, vmiName string, degradedEmitted bool) (*trace.Recorder, trace.Observation) {
 	slot := a.canonVMI(vmiKey, vmiName)
 	if slot == "v1" || slot == "v2" {
 		a.vmiPhase[slot] = "Deleted"
+	}
+	if degradedEmitted {
+		a.emittedDegraded = true
 	}
 	return a.rec, trace.Observation{
 		Action: "VMIDelete",
