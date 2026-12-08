@@ -28,6 +28,54 @@ func entryMatchesDesiredTarget(rt *vmRuntimeState, entry vmiLiveEntry, desiredIP
 	return runtimeTargetMatches(rt, entry.ownerVMUID, entry.vmGen, entry.liveIPs, entry.vcpu, desiredIPs, desiredVCPU)
 }
 
+func isParentVMITerminal(rt *vmRuntimeState, vmiUID, vmiName string) bool {
+	if rt == nil {
+		return false
+	}
+	if vmiUID != "" {
+		if meta, ok := rt.vmiMetaByKey[vmiUID]; ok {
+			return meta.terminal
+		}
+		return false
+	}
+	if vmiName != "" {
+		for _, meta := range rt.vmiMetaByKey {
+			if meta.name == vmiName && meta.terminal {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isParentVMIObserved(rt *vmRuntimeState, vmiUID, vmiName string) bool {
+	if rt == nil {
+		return false
+	}
+	if vmiUID != "" {
+		if _, ok := rt.vmiMetaByKey[vmiUID]; ok {
+			return true
+		}
+		if _, ok := rt.vmis[vmiUID]; ok {
+			return true
+		}
+		return false
+	}
+	if vmiName != "" {
+		for _, meta := range rt.vmiMetaByKey {
+			if meta.name == vmiName {
+				return true
+			}
+		}
+		for _, entry := range rt.vmis {
+			if entry.name == vmiName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, desiredIPs []string, desiredVCPU uint32) bool {
 	if rt == nil || staleVMCallback {
 		return false
@@ -40,10 +88,11 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 			return entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU)
 		}
 		if meta, ok := rt.vmiMetaByKey[rt.activeVMIUID]; ok {
-			return runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
+			return !meta.terminal && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
 		}
 		for _, pod := range rt.launcherPods {
-			if pod.vmiUID == rt.activeVMIUID && strings.EqualFold(pod.phase, "Running") &&
+			if pod.vmiUID == rt.activeVMIUID && !isParentVMITerminal(rt, pod.vmiUID, pod.vmiName) &&
+				strings.EqualFold(pod.phase, "Running") &&
 				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
 				return true
 			}
@@ -60,12 +109,13 @@ func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, de
 			}
 		}
 		for _, meta := range rt.vmiMetaByKey {
-			if meta.name == rt.activeVMIName && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU) {
+			if meta.name == rt.activeVMIName && !meta.terminal && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU) {
 				return true
 			}
 		}
 		for _, pod := range rt.launcherPods {
-			if pod.vmiName == rt.activeVMIName && strings.EqualFold(pod.phase, "Running") &&
+			if pod.vmiName == rt.activeVMIName && !isParentVMITerminal(rt, pod.vmiUID, pod.vmiName) &&
+				strings.EqualFold(pod.phase, "Running") &&
 				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
 				return true
 			}
@@ -138,8 +188,7 @@ func isVMIFailureSupersededByEntry(
 		if entryOwnerUnverifiedAgainstRT && rt != nil && rt.vmGeneration > 0 && entry.vmGen > rt.vmGeneration {
 			return false
 		}
-		if entryOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID &&
-			(rt.vmGeneration == 0 || failGen >= rt.vmGeneration) {
+		if entryOwnerUnverifiedAgainstRT && failOwnerVMUID == rt.vmUID {
 			if !(isActiveVMIIdentityTrustworthy(rt, staleVMCallback, desiredIPs, desiredVCPU) &&
 				((rt.activeVMIUID != "" && entry.uid == rt.activeVMIUID && failKey != rt.activeVMIUID) ||
 					(rt.activeVMIUID == "" && rt.activeVMIName != "" && entry.name == rt.activeVMIName && failName != rt.activeVMIName))) {
