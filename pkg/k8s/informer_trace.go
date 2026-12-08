@@ -217,15 +217,12 @@ func (a *informerTraceAdapter) recordVMUpsertLocked(
 	rawUID string,
 	rawGen int64,
 	rawDesiredIPs []string,
-	rawActiveUID string,
-	rawActiveName string,
 	fatalStatus bool,
 	degradedEmitted bool,
 ) (*trace.Recorder, trace.Observation) {
 	inUID := a.canonUID(rawUID, "none")
 	inGen := a.canonGen(rawGen)
 	inDesiredIP := a.canonIP(rawDesiredIPs)
-	inActiveVMI := a.canonVMI(rawActiveUID, rawActiveName)
 	if !sameUID {
 		a.vmMaxGen = inGen
 	} else if inGen > a.vmMaxGen {
@@ -239,7 +236,7 @@ func (a *informerTraceAdapter) recordVMUpsertLocked(
 	}
 	return a.rec, trace.Observation{
 		Action: "VMUpsert",
-		Params: []any{inUID, inGen, inDesiredIP, inActiveVMI, fatalStatus},
+		Params: []any{inUID, inGen, inDesiredIP, fatalStatus},
 		State:  a.buildStateLocked(rt),
 	}
 }
@@ -362,8 +359,6 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 	vmUID := "none"
 	vmGen := 0
 	vmDesiredIP := "none"
-	activeVMI := "none"
-	staleActiveVMIs := make([]string, 0)
 	pendingFailures := make([]string, 0)
 	nextSeq := 0
 
@@ -390,30 +385,7 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 		vmUID = a.lookupUID(rt.vmUID, "none")
 		vmGen = a.canonGen(rt.vmGeneration)
 		vmDesiredIP = a.lookupIP(rt.desiredIPs)
-		activeVMI = a.lookupVMI(rt.activeVMIUID, rt.activeVMIName)
 		nextSeq = int(rt.nextRuntimeSeq)
-
-		staleSeen := make(map[string]bool)
-		for uid := range rt.staleActiveVMIUIDs {
-			s := a.lookupVMI(uid, "")
-			if isTraceVMISlot(s) && !staleSeen[s] {
-				staleSeen[s] = true
-				staleActiveVMIs = append(staleActiveVMIs, s)
-			}
-		}
-		for name := range rt.staleActiveVMINames {
-			for key, meta := range rt.vmiMetaByKey {
-				if meta.name != name || key != meta.name {
-					continue
-				}
-				s := a.lookupVMI(key, meta.name)
-				if isTraceVMISlot(s) && !staleSeen[s] {
-					staleSeen[s] = true
-					staleActiveVMIs = append(staleActiveVMIs, s)
-				}
-			}
-		}
-		sort.Strings(staleActiveVMIs)
 
 		pendingSeen := make(map[string]bool)
 		for _, pf := range rt.pendingFailures {
@@ -495,8 +467,6 @@ func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]a
 		"vmGen":           vmGen,
 		"vmMaxGen":        a.vmMaxGen,
 		"vmDesiredIP":     vmDesiredIP,
-		"activeVMI":       activeVMI,
-		"staleActiveVMIs": staleActiveVMIs,
 		"vmiObserved":     vmiObserved,
 		"vmiPhase":        vmiPhase,
 		"vmiOwner":        vmiOwner,

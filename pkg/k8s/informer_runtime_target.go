@@ -1,9 +1,5 @@
 package k8s
 
-import (
-	"strings"
-)
-
 func runtimeTargetMatches(rt *vmRuntimeState, ownerVMUID string, vmGen int64, liveIPs []string, vcpu uint32, desiredIPs []string, desiredVCPU uint32) bool {
 	if rt != nil && rt.vmUID != "" && ownerVMUID != "" && ownerVMUID != rt.vmUID {
 		return false
@@ -75,51 +71,28 @@ func isParentVMIObserved(rt *vmRuntimeState, vmiUID, vmiName string) bool {
 	return false
 }
 
-func isActiveVMIIdentityTrustworthy(rt *vmRuntimeState, staleVMCallback bool, desiredIPs []string, desiredVCPU uint32) bool {
-	if rt == nil || staleVMCallback {
+func hasConfirmedCurrentGenVMI(rt *vmRuntimeState, failKey, failVMIUID, failVMIName string, failGen int64) bool {
+	if rt == nil || rt.vmGeneration <= 0 || failGen <= 0 || failGen >= rt.vmGeneration {
 		return false
 	}
-	if rt.activeVMIUID != "" {
-		if rt.staleActiveVMIUIDs[rt.activeVMIUID] {
-			return false
-		}
-		if entry, ok := rt.vmis[rt.activeVMIUID]; ok {
-			return entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU)
-		}
-		if meta, ok := rt.vmiMetaByKey[rt.activeVMIUID]; ok {
-			return !meta.terminal && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU)
-		}
-		for _, pod := range rt.launcherPods {
-			if pod.vmiUID == rt.activeVMIUID && !isParentVMITerminal(rt, pod.vmiUID, pod.vmiName) &&
-				strings.EqualFold(pod.phase, "Running") &&
-				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
-				return true
+	for k, meta := range rt.vmiMetaByKey {
+		if failVMIUID != "" && meta.uid != "" {
+			if meta.uid == failVMIUID {
+				continue
 			}
+		} else if k == failKey || (failVMIName != "" && meta.name == failVMIName) {
+			continue
 		}
-		return false
-	}
-	if rt.activeVMIName != "" {
-		if rt.staleActiveVMINames[rt.activeVMIName] {
-			return false
+		everActive := rt.everActiveVMI[k] || (meta.uid == "" && meta.name != "" && rt.everActiveVMIName[meta.name])
+		if !everActive {
+			continue
 		}
-		for _, entry := range rt.vmis {
-			if entry.name == rt.activeVMIName && entryMatchesDesiredTarget(rt, entry, desiredIPs, desiredVCPU) {
-				return true
-			}
+		if rt.vmUID != "" && meta.ownerVMUID != rt.vmUID {
+			continue
 		}
-		for _, meta := range rt.vmiMetaByKey {
-			if meta.name == rt.activeVMIName && !meta.terminal && runtimeTargetMatches(rt, meta.ownerVMUID, meta.vmGen, meta.liveIPs, meta.vcpu, desiredIPs, desiredVCPU) {
-				return true
-			}
+		if meta.vmGen >= rt.vmGeneration && meta.vmGen > failGen {
+			return true
 		}
-		for _, pod := range rt.launcherPods {
-			if pod.vmiName == rt.activeVMIName && !isParentVMITerminal(rt, pod.vmiUID, pod.vmiName) &&
-				strings.EqualFold(pod.phase, "Running") &&
-				runtimeTargetMatches(rt, pod.ownerVMUID, pod.vmGen, pod.liveIPs, 0, desiredIPs, 0) {
-				return true
-			}
-		}
-		return false
 	}
 	return false
 }
