@@ -317,10 +317,11 @@ func isFailureDeferrableByCandidatePod(
 		if pod.vmiUID == "" && pod.vmiName != "" && failVMIName != "" && pod.vmiName == failVMIName {
 			continue
 		}
-		if pod.vmiUID != "" && rt.staleActiveVMIUIDs[pod.vmiUID] {
-			continue
-		}
-		if pod.vmiName != "" && rt.staleActiveVMINames[pod.vmiName] {
+		if pod.vmiUID != "" {
+			if rt.staleActiveVMIUIDs[pod.vmiUID] {
+				continue
+			}
+		} else if pod.vmiName != "" && rt.staleActiveVMINames[pod.vmiName] {
 			continue
 		}
 		if isParentVMIObserved(rt, pod.vmiUID, pod.vmiName) {
