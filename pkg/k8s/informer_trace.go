@@ -3,12 +3,15 @@ package k8s
 import (
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 )
 
 type informerTraceAdapter struct {
+	drainMu         sync.Mutex
+	queue           []trace.Observation
 	rec             *trace.Recorder
 	tenant          string
 	vmName          string
@@ -43,14 +46,49 @@ func newInformerTraceAdapter(rec *trace.Recorder, tenant, vmName string, baseTim
 	}
 }
 
+func (a *informerTraceAdapter) enqueueLocked(obs trace.Observation) {
+	if a == nil || a.rec == nil {
+		return
+	}
+	a.queue = append(a.queue, obs)
+}
+
+func (s *ClusterSyncer) flushInformerTrace(a *informerTraceAdapter) error {
+	if a == nil || a.rec == nil {
+		return nil
+	}
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
+	var firstErr error
+	for {
+		s.mu.Lock()
+		if len(a.queue) == 0 {
+			s.mu.Unlock()
+			return firstErr
+		}
+		batch := a.queue
+		a.queue = nil
+		s.mu.Unlock()
+		for _, obs := range batch {
+			if err := a.rec.Record(obs); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+}
+
 func (s *ClusterSyncer) SetInformerTraceRecorder(rec *trace.Recorder, tenant, vmName string, baseTime time.Time) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	prev := s.traceAdapter
 	if rec == nil {
 		s.traceAdapter = nil
+		s.mu.Unlock()
+		_ = s.flushInformerTrace(prev)
 		return
 	}
 	s.traceAdapter = newInformerTraceAdapter(rec, tenant, vmName, baseTime)
+	s.mu.Unlock()
+	_ = s.flushInformerTrace(prev)
 }
 
 func (s *ClusterSyncer) RecordInitialInformerState() error {
@@ -61,10 +99,9 @@ func (s *ClusterSyncer) RecordInitialInformerState() error {
 		return nil
 	}
 	rt := s.vmRuntime[a.tenant+"/"+a.vmName]
-	state := a.buildStateLocked(rt)
-	rec := a.rec
+	a.enqueueLocked(trace.Observation{State: a.buildStateLocked(rt)})
 	s.mu.Unlock()
-	return rec.Record(trace.Observation{State: state})
+	return s.flushInformerTrace(a)
 }
 
 func (a *informerTraceAdapter) matchesVM(tenant, vmName string) bool {
@@ -219,7 +256,7 @@ func (a *informerTraceAdapter) recordVMUpsertLocked(
 	rawDesiredIPs []string,
 	fatalStatus bool,
 	degradedEmitted bool,
-) (*trace.Recorder, trace.Observation) {
+) {
 	inUID := a.canonUID(rawUID, "none")
 	inGen := a.canonGen(rawGen)
 	inDesiredIP := a.canonIP(rawDesiredIPs)
@@ -234,19 +271,19 @@ func (a *informerTraceAdapter) recordVMUpsertLocked(
 	if fatalStatus {
 		a.emittedFatalVM = true
 	}
-	return a.rec, trace.Observation{
+	a.enqueueLocked(trace.Observation{
 		Action: "VMUpsert",
 		Params: []any{inUID, inGen, inDesiredIP, fatalStatus},
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
-func (a *informerTraceAdapter) recordVMDeleteLocked(rt *vmRuntimeState) (*trace.Recorder, trace.Observation) {
-	return a.rec, trace.Observation{
+func (a *informerTraceAdapter) recordVMDeleteLocked(rt *vmRuntimeState) {
+	a.enqueueLocked(trace.Observation{
 		Action: "VMDelete",
 		Params: nil,
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
 func (a *informerTraceAdapter) recordVMIUpsertLocked(
@@ -259,7 +296,7 @@ func (a *informerTraceAdapter) recordVMIUpsertLocked(
 	inTimeRaw time.Time,
 	inPhaseRaw string,
 	degradedEmitted bool,
-) (*trace.Recorder, trace.Observation) {
+) {
 	slot := a.canonVMI(vmiKey, vmiName)
 	inOwner := a.canonUID(inOwnerRaw, "unknown")
 	inGen := a.canonGen(inGenRaw)
@@ -272,14 +309,14 @@ func (a *informerTraceAdapter) recordVMIUpsertLocked(
 	if degradedEmitted {
 		a.emittedDegraded = true
 	}
-	return a.rec, trace.Observation{
+	a.enqueueLocked(trace.Observation{
 		Action: "VMIUpsert",
 		Params: []any{slot, inOwner, inGen, inIP, inTime, inPhase},
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
-func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey, vmiName string, degradedEmitted bool) (*trace.Recorder, trace.Observation) {
+func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey, vmiName string, degradedEmitted bool) {
 	slot := a.canonVMI(vmiKey, vmiName)
 	if isTraceVMISlot(slot) {
 		a.vmiPhase[slot] = "Deleted"
@@ -287,11 +324,11 @@ func (a *informerTraceAdapter) recordVMIDeleteLocked(rt *vmRuntimeState, vmiKey,
 	if degradedEmitted {
 		a.emittedDegraded = true
 	}
-	return a.rec, trace.Observation{
+	a.enqueueLocked(trace.Observation{
 		Action: "VMIDelete",
 		Params: []any{slot},
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
 func (a *informerTraceAdapter) recordLauncherPodUpsertLocked(
@@ -305,7 +342,7 @@ func (a *informerTraceAdapter) recordLauncherPodUpsertLocked(
 	inPhaseRaw string,
 	podSnapshot launcherPodEntry,
 	degradedEmitted bool,
-) (*trace.Recorder, trace.Observation) {
+) {
 	slot := a.canonVMI(vmiKey, vmiName)
 	inOwner := a.canonUID(inOwnerRaw, "unknown")
 	inGen := a.canonGen(inGenRaw)
@@ -319,11 +356,11 @@ func (a *informerTraceAdapter) recordLauncherPodUpsertLocked(
 	if degradedEmitted {
 		a.emittedDegraded = true
 	}
-	return a.rec, trace.Observation{
+	a.enqueueLocked(trace.Observation{
 		Action: "LauncherPodUpsert",
 		Params: []any{slot, inOwner, inGen, inIP, inTime, inPhase},
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
 func (a *informerTraceAdapter) recordLauncherPodDeleteLocked(
@@ -333,7 +370,7 @@ func (a *informerTraceAdapter) recordLauncherPodDeleteLocked(
 	podSnapshot launcherPodEntry,
 	hasSnapshot bool,
 	degradedEmitted bool,
-) (*trace.Recorder, trace.Observation) {
+) {
 	slot := a.canonVMI(vmiKey, vmiName)
 	if isTraceVMISlot(slot) {
 		a.podPhase[slot] = "Deleted"
@@ -344,11 +381,11 @@ func (a *informerTraceAdapter) recordLauncherPodDeleteLocked(
 	if degradedEmitted {
 		a.emittedDegraded = true
 	}
-	return a.rec, trace.Observation{
+	a.enqueueLocked(trace.Observation{
 		Action: "LauncherPodDelete",
 		Params: []any{slot},
 		State:  a.buildStateLocked(rt),
-	}
+	})
 }
 
 func (a *informerTraceAdapter) buildStateLocked(rt *vmRuntimeState) map[string]any {
