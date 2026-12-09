@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ark-cloud-repo/ark-planning
-          ref: ${{ github.event_name == 'pull_request' && 'e29c2608cbf053affbfb05597e55d0de65a81393' || 'main' }}
+          ref: ${{ github.event_name == 'pull_request' && '624cebc9e9af66ecfbe6f1595819feecd73729ce' || 'main' }}
           path: ark-planning
 
       - name: Setup Go
@@ -52,6 +52,10 @@ jobs:
 
       - name: Install everystate
         run: npm install -g everystate@0.4.6
+
+      - name: Run exhaustive InformerRuntimeOwnership TLA+ model check
+        working-directory: ark-planning/specs/tla
+        run: everystate -workers auto -config InformerRuntimeOwnership.cfg InformerRuntimeOwnership.tla
 
       - name: Run unit, K8s fake, plugin & everystate conform tests
         working-directory: ark-control-plane
