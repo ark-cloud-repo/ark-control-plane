@@ -10,6 +10,7 @@ import (
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -47,6 +48,7 @@ func vmiConformMakeVMI(name, uid, vmName, vmUID, genStr, phase, ip string, creat
 
 func TestInformerVMISameUIDGenBumpConform(t *testing.T) {
 	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Second)
 
 	t.Run("same_uid_vmi_gen_1_to_2", func(t *testing.T) {
 		tracePath := filepath.Join(t.TempDir(), "vmi_bump_1_2.ndjson")
@@ -100,6 +102,106 @@ func TestInformerVMISameUIDGenBumpConform(t *testing.T) {
 		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-vmi-bump-3", "uid-u1", "3", "Running", "10.20.9.81", &t0))
 		syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
 		_ = rec.Close()
+
+		vmConformRunEverystate(t, tracePath)
+	})
+
+	t.Run("same_uid_first_vmi_bucket2_gen_1_to_2", func(t *testing.T) {
+		tracePath := filepath.Join(t.TempDir(), "vmi_bucket2_bump_1_2.ndjson")
+		rec, err := trace.NewFileRecorder(tracePath)
+		if err != nil {
+			t.Fatalf("NewFileRecorder: %v", err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &vmConformObserver{}
+		syncer.SetBatchObserver(obs)
+		syncer.SetInformerTraceRecorder(rec, "prod-core", "vm-vmi-bump-b2", t0)
+		if err := syncer.RecordInitialInformerState(); err != nil {
+			t.Fatalf("RecordInitialInformerState: %v", err)
+		}
+
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-bump-b2", "uid-u1", 1, "10.20.9.81", "Running"))
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-vmi-bump-b2", "uid-u1", "1", "Running", "10.20.9.81", &t1))
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-bump-b2", "uid-u1", 2, "10.20.9.81", "Running"))
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-vmi-bump-b2", "uid-u1", "2", "Running", "10.20.9.81", &t1))
+		syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
+		_ = rec.Close()
+
+		vmConformRunEverystate(t, tracePath)
+	})
+
+	t.Run("same_uid_replacement_v2_split_gen_1_to_2", func(t *testing.T) {
+		tracePath := filepath.Join(t.TempDir(), "vmi_v2_split_bump_1_2.ndjson")
+		rec, err := trace.NewFileRecorder(tracePath)
+		if err != nil {
+			t.Fatalf("NewFileRecorder: %v", err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &vmConformObserver{}
+		syncer.SetBatchObserver(obs)
+		syncer.SetInformerTraceRecorder(rec, "prod-core", "vm-vmi-v2-bump", t0)
+		if err := syncer.RecordInitialInformerState(); err != nil {
+			t.Fatalf("RecordInitialInformerState: %v", err)
+		}
+
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-v2-bump", "uid-u1", 1, "10.20.9.81", "Running"))
+		vmi1 := vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-vmi-v2-bump", "uid-u1", "1", "Running", "10.20.9.81", &t0)
+		syncer.HandleVMIUpsert(vmi1)
+		syncer.HandleVMIDelete(vmi1)
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-vmi-v2-bump", "uid-u1", "1", "Running", "10.20.9.81", &t0))
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-v2-bump", "uid-u1", 2, "10.20.9.81", "Running"))
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-vmi-v2-bump", "uid-u1", "2", "Running", "10.20.9.81", &t0))
+		syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
+		_ = rec.Close()
+
+		vmConformRunEverystate(t, tracePath)
+	})
+
+	t.Run("same_uid_replacement_v2_bucket2_gen_1_to_2_failed", func(t *testing.T) {
+		tracePath := filepath.Join(t.TempDir(), "vmi_v2_b2_bump_failed.ndjson")
+		rec, err := trace.NewFileRecorder(tracePath)
+		if err != nil {
+			t.Fatalf("NewFileRecorder: %v", err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "prod-core")
+		obs := &vmConformObserver{}
+		syncer.SetBatchObserver(obs)
+		syncer.SetInformerTraceRecorder(rec, "prod-core", "vm-vmi-v2-fail", t0)
+		if err := syncer.RecordInitialInformerState(); err != nil {
+			t.Fatalf("RecordInitialInformerState: %v", err)
+		}
+
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-v2-fail", "uid-u1", 1, "10.20.9.81", "Running"))
+		vmi1 := vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-vmi-v2-fail", "uid-u1", "1", "Running", "10.20.9.81", &t0)
+		syncer.HandleVMIUpsert(vmi1)
+		syncer.HandleVMIDelete(vmi1)
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-vmi-v2-fail", "uid-u1", "1", "Running", "10.20.9.81", &t1))
+		syncer.HandleVMUpsert(vmConformMakeVM("vm-vmi-v2-fail", "uid-u1", 2, "10.20.9.81", "Running"))
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-vmi-v2-fail", "uid-u1", "2", "Running", "10.20.9.81", &t1))
+		syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-vmi-v2-fail", "uid-u1", "2", "Failed", "10.20.9.81", &t1))
+		syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
+		_ = rec.Close()
+
+		observed, _ := obs.snapshot()
+		gotDegraded := false
+		for _, o := range observed {
+			if o.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED && o.StatusDetail == "Failed" {
+				gotDegraded = true
+				break
+			}
+		}
+		if !gotDegraded {
+			t.Fatalf("expected DEGRADED/Failed observation, got %+v", observed)
+		}
 
 		vmConformRunEverystate(t, tracePath)
 	})
