@@ -239,6 +239,7 @@ func runInformerEverystateConform(t *testing.T, tracePath string) {
 func TestInformerRuntimeOwnershipConform(t *testing.T) {
 	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Second)
+	t2 := t0.Add(2 * time.Second)
 
 	for _, sc := range []struct {
 		name         string
@@ -693,6 +694,185 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 				syncer.HandleVMUpsert(vm3)
 
 				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-23", "uid-u1", "3", "Running", "10.20.9.79", &t0))
+			},
+		},
+		{
+			name:         "first_vmi_bucket2_same_uid_running_gen_bump_healthy",
+			vmName:       "vm-conform-24",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-24", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-24", "uid-u1", "1", "Running", "10.20.9.79", &t1))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-24", "1", "Running", "10.20.9.79", &t1))
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-24", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-24", "uid-u1", "2", "Running", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:         "replacement_v2_split_same_uid_running_gen_bump_healthy",
+			vmName:       "vm-conform-25",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-25", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-25", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandleVMIDelete(vmi1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-25", "uid-u1", "1", "Running", "10.20.9.79", &t0))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-25", "1", "Running", "10.20.9.79", &t1))
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-25", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-25", "uid-u1", "2", "Running", "10.20.9.79", &t0))
+			},
+		},
+		{
+			name:         "replacement_v2_bucket2_same_uid_gen_bump_failed",
+			vmName:       "vm-conform-26",
+			wantDegraded: true,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-26", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-26", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandleVMIDelete(vmi1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-26", "uid-u1", "1", "Running", "10.20.9.79", &t1))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-26", "1", "Running", "10.20.9.79", &t2))
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-26", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-26", "uid-u1", "2", "Running", "10.20.9.79", &t1))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-26", "1", "Failed", "10.20.9.79", &t2))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-26", "uid-u1", "2", "Failed", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:         "replacement_v2_running_before_launcher_gen3",
+			vmName:       "vm-conform-27",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-27", "10.20.9.79")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(3)
+				syncer.HandleVMUpsert(vm)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-27", "uid-u1", "3", "Running", "10.20.9.79", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandleVMIDelete(vmi1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-27", "uid-u1", "3", "Running", "10.20.9.79", &t0))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-27", "3", "Running", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:         "replacement_v2_running_before_launcher_gen3_failed",
+			vmName:       "vm-conform-28",
+			wantDegraded: true,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-28", "10.20.9.79")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(3)
+				syncer.HandleVMUpsert(vm)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-28", "uid-u1", "3", "Running", "10.20.9.79", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandleVMIDelete(vmi1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-28", "uid-u1", "3", "Running", "10.20.9.79", &t0))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-28", "3", "Running", "10.20.9.79", &t1))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-28", "uid-u1", "3", "Failed", "10.20.9.79", &t0))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-28", "3", "Failed", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:         "replacement_v2_launcher_before_vmi_gen3",
+			vmName:       "vm-conform-29",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-29", "10.20.9.79")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(3)
+				syncer.HandleVMUpsert(vm)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-29", "uid-u1", "3", "Running", "10.20.9.79", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandleVMIDelete(vmi1)
+
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-29", "3", "Running", "10.20.9.79", &t1))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-29", "uid-u1", "3", "Pending", "", &t0))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-29", "uid-u1", "3", "Running", "10.20.9.79", &t0))
+			},
+		},
+		{
+			name:         "replacement_v2_after_v1_pod_deleted_bucket2_same_uid_gen_bump",
+			vmName:       "vm-conform-30",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-30", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-30", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-30", "1", "Running", "10.20.9.79", &t1)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMIDelete(vmi1)
+				syncer.HandlePodDelete(pod1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-30", "uid-u1", "1", "Running", "10.20.9.79", &t1))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-30", "1", "Running", "10.20.9.79", &t2))
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-30", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-30", "uid-u1", "2", "Running", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:         "replacement_v2_after_v1_pod_deleted_gen3_split",
+			vmName:       "vm-conform-31",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm := makeGenerationTestVMManifest("vm-conform-31", "10.20.9.79")
+				vm.SetUID(types.UID("uid-u1"))
+				vm.SetGeneration(3)
+				syncer.HandleVMUpsert(vm)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-31", "uid-u1", "3", "Running", "10.20.9.79", &t0)
+				pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-31", "3", "Running", "10.20.9.79", &t1)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMIDelete(vmi1)
+				syncer.HandlePodDelete(pod1)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-31", "uid-u1", "3", "Running", "10.20.9.79", &t0))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-31", "3", "Running", "10.20.9.79", &t1))
 			},
 		},
 	} {
