@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -262,10 +261,10 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
-		traceRec, traceObs = s.traceAdapter.recordVMIUpsertLocked(
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordVMIUpsertLocked(
 			rt, vmiKey, u.GetName(), rawOwnerVMUID, rawVMIGen, rawVMIIPs, vmiTime, phase,
 			emitDegraded && s.batchObserver != nil,
 		)
@@ -275,8 +274,8 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	if !isTerminal && len(vmiIPs) > 0 {
@@ -314,18 +313,18 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
-		traceRec, traceObs = s.traceAdapter.recordVMIDeleteLocked(rt, vmiKey, u.GetName(), flushedPending && s.batchObserver != nil)
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordVMIDeleteLocked(rt, vmiKey, u.GetName(), flushedPending && s.batchObserver != nil)
 	}
 	if !hasActiveVMI && !hasActivePods && !hasPending && (vmDeleted || !vmPresent) {
 		delete(s.vmRuntime, tenant+"/"+vmName)
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	s.emitVMRuntimeObservation(
