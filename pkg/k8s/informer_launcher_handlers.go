@@ -3,7 +3,6 @@ package k8s
 import (
 	"strings"
 
-	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -222,10 +221,10 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
-		traceRec, traceObs = s.traceAdapter.recordLauncherPodUpsertLocked(
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordLauncherPodUpsertLocked(
 			rt, vmiUID, ownerVMIName, rawOwnerVMUID, rawPodGen, rawPodIPs, podTime, phase,
 			podSnapshot, emitDegraded && s.batchObserver != nil,
 		)
@@ -235,8 +234,8 @@ func (s *ClusterSyncer) onLauncherPodUpsert(u *unstructured.Unstructured) {
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	s.emitVMRuntimeObservation(
@@ -281,10 +280,10 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
-		traceRec, traceObs = s.traceAdapter.recordLauncherPodDeleteLocked(
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordLauncherPodDeleteLocked(
 			rt, vmiUID, ownerVMIName, podSnapshot, hasPodSnapshot, flushedPending && s.batchObserver != nil,
 		)
 	}
@@ -293,8 +292,8 @@ func (s *ClusterSyncer) onLauncherPodDelete(u *unstructured.Unstructured) {
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	s.emitVMRuntimeObservation(
