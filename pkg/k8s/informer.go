@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
-	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -659,18 +658,18 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	flushedPending := s.reevaluatePendingFailuresLocked(tenant, u.GetName(), rt, "")
 	_, _, _, _, aggIPs := summarizeVMRuntimeLocked(rt)
 	fatalVM := isFatalVMStatusString(detail)
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
-		traceRec, traceObs = s.traceAdapter.recordVMUpsertLocked(
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordVMUpsertLocked(
 			rt, sameUID, string(u.GetUID()), u.GetGeneration(), eventIPs,
 			fatalVM, flushedPending && s.batchObserver != nil,
 		)
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	if obs := s.getBatchObserver(); obs != nil {
@@ -817,18 +816,18 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	rt.pendingFailures = make(map[string]pendingRuntimeFailure)
 	hasActiveVMI, _, _, hasActivePods, _ := summarizeVMRuntimeLocked(rt)
 	everHad := rt.everHadRuntime
-	var traceRec *trace.Recorder
-	var traceObs trace.Observation
+	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, u.GetName()) {
-		traceRec, traceObs = s.traceAdapter.recordVMDeleteLocked(rt)
+		traceAdapter = s.traceAdapter
+		s.traceAdapter.recordVMDeleteLocked(rt)
 	}
 	if !hasActiveVMI && !hasActivePods {
 		delete(s.vmRuntime, tenant+"/"+u.GetName())
 	}
 	s.mu.Unlock()
 
-	if traceRec != nil {
-		_ = traceRec.Record(traceObs)
+	if traceAdapter != nil {
+		_ = s.flushInformerTrace(traceAdapter)
 	}
 
 	if !hasActiveVMI && !hasActivePods {
