@@ -265,6 +265,46 @@ func TestInformerLauncherGen3SplitAndSameUIDGenBumpConform(t *testing.T) {
 				syncer.HandlePodUpsert(launcherConformMakePod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-lconf-31", "3", "Running", "10.20.9.81", &t1))
 			},
 		},
+		{
+			name:         "retired_v1_same_uid_gen_bump_restart_v2_gen3",
+			vmName:       "vm-lconf-32",
+			wantDegraded: false,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-32", "uid-u1", 1, "10.20.9.81", "Running"))
+				vmi1 := vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-lconf-32", "uid-u1", "1", "Running", "10.20.9.81", &t0)
+				pod1 := launcherConformMakePod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-lconf-32", "1", "Running", "10.20.9.81", &t0)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-32", "uid-u1", 2, "10.20.9.81", "Running"))
+				syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-lconf-32", "uid-u1", "2", "Running", "10.20.9.81", &t0))
+				syncer.HandlePodDelete(pod1)
+				syncer.HandleVMIDelete(vmi1)
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-32", "uid-u1", 3, "10.20.9.81", "Running"))
+				syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-lconf-32", "uid-u1", "3", "Running", "10.20.9.81", &t1))
+				syncer.HandlePodUpsert(launcherConformMakePod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-lconf-32", "3", "Running", "10.20.9.81", &t1))
+			},
+		},
+		{
+			name:         "retired_v1_same_uid_gen_bump_vmi_first_delete_v2_gen3_failed",
+			vmName:       "vm-lconf-33",
+			wantDegraded: true,
+			runCallbacks: func(syncer *ClusterSyncer) {
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-33", "uid-u1", 1, "10.20.9.81", "Running"))
+				vmi1 := vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-lconf-33", "uid-u1", "1", "Running", "10.20.9.81", &t0)
+				pod1 := launcherConformMakePod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-lconf-33", "1", "Running", "10.20.9.81", &t1)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-33", "uid-u1", 2, "10.20.9.81", "Running"))
+				syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-1", "uid-vmi-1", "vm-lconf-33", "uid-u1", "2", "Running", "10.20.9.81", &t0))
+				syncer.HandleVMIDelete(vmi1)
+				syncer.HandlePodDelete(pod1)
+				syncer.HandleVMUpsert(vmConformMakeVM("vm-lconf-33", "uid-u1", 3, "10.20.9.81", "Running"))
+				syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-lconf-33", "uid-u1", "3", "Running", "10.20.9.81", &t1))
+				syncer.HandlePodUpsert(launcherConformMakePod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-lconf-33", "3", "Running", "10.20.9.81", &t2))
+				syncer.HandleVMIUpsert(vmiConformMakeVMI("vmi-2", "uid-vmi-2", "vm-lconf-33", "uid-u1", "3", "Failed", "10.20.9.81", &t1))
+				syncer.HandlePodUpsert(launcherConformMakePod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-lconf-33", "3", "Failed", "10.20.9.81", &t2))
+			},
+		},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
 			tracePath := filepath.Join(t.TempDir(), sc.name+".ndjson")
