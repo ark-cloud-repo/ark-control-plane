@@ -21,3 +21,11 @@ type StagedTraceObserver interface {
 	OnCommitBatchUnderLease(batchID, commitRevID string, ops []*arkv1.TransactionOperation)
 	OnPostCommitCrashBeforeWatchdog(batchID string)
 }
+
+type CherryPickTraceObserver interface {
+	OnScrubRevisionSnapshot(sourceRevID, headRevID string)
+	OnSimulateCherryPick(sourceRevID, headRevID, target string, ok bool, conflict string)
+	OnAcquireCherryPickLease(target, desiredIP, prevIP string)
+	OnCommitCherryPickUnderLease(target, commitRevID string)
+	OnPostCommitCrashBeforeWatchdog(batchID string)
+}
