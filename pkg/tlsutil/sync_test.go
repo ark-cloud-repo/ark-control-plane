@@ -1,0 +1,288 @@
+package tlsutil
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+func makeTestChain(t *testing.T, caTTL, leafTTL time.Duration) (caPEM, caKeyPEM, chainPEM, keyPEM []byte) {
+	t.Helper()
+	now := time.Now().UTC()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen ca key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ark-test-ca", Organization: []string{"ark"}},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(caTTL),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create ca cert: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caKeyDER, _ := x509.MarshalECPrivateKey(caKey)
+	caKeyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER})
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen leaf key: %v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "ark-control-plane", Organization: []string{"ark"}},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(leafTTL),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost", "ark-control-plane.ark-system.svc.cluster.local"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	chainPEM = append(leafPEM, caPEM...)
+	leafKeyDER, _ := x509.MarshalECPrivateKey(leafKey)
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+	return caPEM, caKeyPEM, chainPEM, keyPEM
+}
+
+func TestSyncTLSAndFluxCA(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fresh install seeds PVC and out dir without ca.key and patches Flux CA idempotently", func(t *testing.T) {
+		tmp := t.TempDir()
+		secDir := filepath.Join(tmp, "sec")
+		pvcDir := filepath.Join(tmp, "pvc")
+		outDir := filepath.Join(tmp, "out")
+		_ = os.MkdirAll(secDir, 0o755)
+
+		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(secDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(secDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(secDir, "tls.crt"), chainPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(secDir, "tls.key"), keyPEM, 0o600)
+
+		client := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+			Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+		})
+		patches := 0
+		client.PrependReactor("patch", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+
+		cfg := SyncConfig{
+			SecretDir:  secDir,
+			PVCDir:     pvcDir,
+			OutDir:     outDir,
+			NodeIP:     "192.168.200.72",
+			KubeClient: client,
+		}
+		if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+			t.Fatalf("first SyncTLSAndFluxCA: %v", err)
+		}
+		if patches != 1 {
+			t.Fatalf("patches = %d, want 1", patches)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "ca.key")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ca.key must not be written to outDir, err=%v", err)
+		}
+		pvcInfo, _ := os.Stat(pvcDir)
+		if pvcInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("pvcDir mode = %o, want 0700", pvcInfo.Mode().Perm())
+		}
+		keyInfo, _ := os.Stat(filepath.Join(outDir, "tls.key"))
+		if keyInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("out tls.key mode = %o, want 0600", keyInfo.Mode().Perm())
+		}
+
+		sec, err := client.CoreV1().Secrets("flux-system").Get(ctx, "ark-git-internal-token", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get secret: %v", err)
+		}
+		if !bytes.Equal(sec.Data["ca.crt"], caPEM) {
+			t.Fatalf("patched ca.crt mismatch")
+		}
+
+		if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+			t.Fatalf("second SyncTLSAndFluxCA: %v", err)
+		}
+		if patches != 1 {
+			t.Fatalf("expected idempotent 2nd run with 1 total patch, got %d", patches)
+		}
+	})
+
+	t.Run("v0.2.1 upgrade missing secret reuses PVC certs and patches Flux CA", func(t *testing.T) {
+		tmp := t.TempDir()
+		secDir := filepath.Join(tmp, "missing-sec")
+		pvcDir := filepath.Join(tmp, "pvc")
+		outDir := filepath.Join(tmp, "out")
+		_ = os.MkdirAll(pvcDir, 0o700)
+
+		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(pvcDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(pvcDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(pvcDir, "tls.crt"), chainPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(pvcDir, "tls.key"), keyPEM, 0o600)
+
+		client := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+			Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+		})
+
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir:  secDir,
+			PVCDir:     pvcDir,
+			OutDir:     outDir,
+			KubeClient: client,
+		}); err != nil {
+			t.Fatalf("SyncTLSAndFluxCA upgrade: %v", err)
+		}
+		gotOutTLS, _ := os.ReadFile(filepath.Join(outDir, "tls.crt"))
+		if !bytes.Equal(gotOutTLS, chainPEM) {
+			t.Fatalf("expected PVC leaf reused on v0.2.1 upgrade")
+		}
+		sec, _ := client.CoreV1().Secrets("flux-system").Get(ctx, "ark-git-internal-token", metav1.GetOptions{})
+		if !bytes.Equal(sec.Data["ca.crt"], caPEM) {
+			t.Fatalf("expected Flux CA patched on upgrade")
+		}
+	})
+
+	t.Run("expiring leaf renews keeping CA and persists across restarts", func(t *testing.T) {
+		tmp := t.TempDir()
+		secDir := filepath.Join(tmp, "sec")
+		pvcDir := filepath.Join(tmp, "pvc")
+		outDir := filepath.Join(tmp, "out")
+		_ = os.MkdirAll(secDir, 0o755)
+		_ = os.MkdirAll(pvcDir, 0o700)
+
+		caPEM, caKeyPEM, expChain, expKey := makeTestChain(t, 365*24*time.Hour, 5*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(secDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(secDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(secDir, "tls.crt"), expChain, 0o644)
+		_ = os.WriteFile(filepath.Join(secDir, "tls.key"), expKey, 0o600)
+
+		_ = os.WriteFile(filepath.Join(pvcDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(pvcDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(pvcDir, "tls.crt"), expChain, 0o644)
+		_ = os.WriteFile(filepath.Join(pvcDir, "tls.key"), expKey, 0o600)
+
+		cfg := SyncConfig{SecretDir: secDir, PVCDir: pvcDir, OutDir: outDir, NodeIP: "192.168.200.72"}
+		if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+			t.Fatalf("first sync renew: %v", err)
+		}
+		firstCerts, _, err := readCertChainPEM(filepath.Join(outDir, "tls.crt"))
+		if err != nil {
+			t.Fatalf("read renewed leaf: %v", err)
+		}
+		if firstCerts[0].SerialNumber.Cmp(big.NewInt(2)) == 0 {
+			t.Fatalf("expected renewed leaf serial != 2")
+		}
+		if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+			t.Fatalf("second sync: %v", err)
+		}
+		secondCerts, _, err := readCertChainPEM(filepath.Join(outDir, "tls.crt"))
+		if err != nil {
+			t.Fatalf("read 2nd leaf: %v", err)
+		}
+		if secondCerts[0].SerialNumber.Cmp(firstCerts[0].SerialNumber) != 0 {
+			t.Fatalf("expected renewed PVC leaf preserved instead of overwritten from stale Secret")
+		}
+	})
+
+	t.Run("blank PVC and missing secret generates CA and leaf with NodeIP SAN", func(t *testing.T) {
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "out")
+		client := fake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+			Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+		})
+
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir:  filepath.Join(tmp, "no-sec"),
+			PVCDir:     filepath.Join(tmp, "empty-pvc"),
+			OutDir:     outDir,
+			NodeIP:     "192.168.200.72",
+			KubeClient: client,
+		}); err != nil {
+			t.Fatalf("SyncTLSAndFluxCA blank: %v", err)
+		}
+
+		cert, err := tls.LoadX509KeyPair(filepath.Join(outDir, "tls.crt"), filepath.Join(outDir, "tls.key"))
+		if err != nil {
+			t.Fatalf("LoadX509KeyPair: %v", err)
+		}
+		leaf, _ := x509.ParseCertificate(cert.Certificate[0])
+		caCerts, _, _ := readCertChainPEM(filepath.Join(outDir, "ca.crt"))
+		roots := x509.NewCertPool()
+		roots.AddCert(caCerts[0])
+		for _, host := range []string{"ark-control-plane.ark-system.svc.cluster.local", "192.168.200.72"} {
+			if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: host}); err != nil {
+				t.Fatalf("verify %s: %v", host, err)
+			}
+		}
+		sec, _ := client.CoreV1().Secrets("flux-system").Get(ctx, "ark-git-internal-token", metav1.GetOptions{})
+		if len(sec.Data["ca.crt"]) == 0 {
+			t.Fatalf("expected ca.crt patched")
+		}
+	})
+
+	t.Run("NotFound secret succeeds while Forbidden fails loudly", func(t *testing.T) {
+		tmp := t.TempDir()
+		notFoundClient := fake.NewSimpleClientset()
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir:  filepath.Join(tmp, "no-sec"),
+			PVCDir:     filepath.Join(tmp, "pvc1"),
+			OutDir:     filepath.Join(tmp, "out1"),
+			KubeClient: notFoundClient,
+		}); err != nil {
+			t.Fatalf("expected NotFound to succeed, got %v", err)
+		}
+
+		forbiddenClient := fake.NewSimpleClientset()
+		forbiddenClient.PrependReactor("get", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "ark-git-internal-token", errors.New("forbidden"))
+		})
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir:  filepath.Join(tmp, "no-sec"),
+			PVCDir:     filepath.Join(tmp, "pvc2"),
+			OutDir:     filepath.Join(tmp, "out2"),
+			KubeClient: forbiddenClient,
+		}); err == nil {
+			t.Fatalf("expected Forbidden error to fail loudly")
+		}
+	})
+}

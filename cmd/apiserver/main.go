@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -78,6 +79,13 @@ func main() {
 	fluxNamespace := flag.String("flux-namespace", k8s.DefaultFluxNamespace, "namespace of Flux Kustomization observed for tenant batches")
 	fluxKustomizationName := flag.String("flux-kustomization-name", "ark-tenants", "name of Flux Kustomization observed for tenant batches")
 	fluxSourceName := flag.String("flux-source-name", "ark-state-git", "name of Flux GitRepository source for tenant batches")
+	tlsSyncOnly := flag.Bool("tls-sync-only", false, "run TLS and Flux CA sync and exit")
+	tlsSecretDir := flag.String("tls-secret-dir", "/etc/ark/tls-secret", "source directory for pre-seeded TLS secret")
+	tlsPVCDir := flag.String("tls-pvc-dir", "/var/lib/ark/tls", "persistent PVC directory for TLS state")
+	tlsOutDir := flag.String("tls-out-dir", "/etc/ark/tls", "output directory for effective serving TLS files")
+	tlsNodeIP := flag.String("tls-node-ip", "", "node IP SAN for generated leaf certificate")
+	tlsRenewBeforeSecs := flag.Int64("tls-renew-before-secs", 2592000, "renew certificate window in seconds")
+	fluxGitSecretName := flag.String("flux-git-secret-name", "ark-git-internal-token", "Flux Git repository secret name for CA sync")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
@@ -113,6 +121,46 @@ func main() {
 	applyEnvFallback(fluxNamespace, "ARK_FLUX_NAMESPACE")
 	applyEnvFallback(fluxKustomizationName, "ARK_FLUX_KUSTOMIZATION_NAME")
 	applyEnvFallback(fluxSourceName, "ARK_FLUX_SOURCE_NAME")
+	applyEnvFallback(tlsSecretDir, "ARK_TLS_SECRET_DIR")
+	applyEnvFallback(tlsPVCDir, "ARK_PVC_TLS_DIR")
+	applyEnvFallback(tlsOutDir, "ARK_OUT_TLS_DIR")
+	applyEnvFallback(tlsNodeIP, "ARK_NODE_IP")
+	if v := strings.TrimSpace(os.Getenv("ARK_TLS_RENEW_BEFORE_SECS")); v != "" && !explicit["tls-renew-before-secs"] {
+		if parsed, pErr := strconv.ParseInt(v, 10, 64); pErr == nil && parsed > 0 {
+			*tlsRenewBeforeSecs = parsed
+		}
+	}
+
+	if *tlsSyncOnly {
+		var syncKube kubernetes.Interface
+		if *mode == "kubernetes" {
+			cfg, cfgErr := k8s.LoadConfig(*kubeconfig)
+			if cfgErr != nil {
+				log.Fatalf("load kubernetes config for tls-sync: %v", cfgErr)
+			}
+			var kErr error
+			syncKube, kErr = kubernetes.NewForConfig(cfg)
+			if kErr != nil {
+				log.Fatalf("create kubernetes client for tls-sync: %v", kErr)
+			}
+		}
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer syncCancel()
+		if syncErr := tlsutil.SyncTLSAndFluxCA(syncCtx, tlsutil.SyncConfig{
+			SecretDir:      *tlsSecretDir,
+			PVCDir:         *tlsPVCDir,
+			OutDir:         *tlsOutDir,
+			NodeIP:         *tlsNodeIP,
+			RenewBefore:    time.Duration(*tlsRenewBeforeSecs) * time.Second,
+			FluxNamespace:  *fluxNamespace,
+			FluxSecretName: *fluxGitSecretName,
+			KubeClient:     syncKube,
+		}); syncErr != nil {
+			log.Fatalf("tls-sync: %v", syncErr)
+		}
+		log.Printf("tls-sync completed (pvc=%s, out=%s)", *tlsPVCDir, *tlsOutDir)
+		return
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
@@ -211,7 +259,7 @@ func main() {
 					{Path: "tenants/.gitkeep", Content: []byte("")},
 					{
 						Path:    "core/system-release.yaml",
-						Content: []byte("apiVersion: ark.cloudos.io/v1\nkind: SystemRelease\nmetadata:\n  name: ark-cluster-release\n  namespace: ark-system\nspec:\n  version: v0.2.1\n"),
+						Content: []byte("apiVersion: ark.cloudos.io/v1\nkind: SystemRelease\nmetadata:\n  name: ark-cluster-release\n  namespace: ark-system\nspec:\n  version: v0.3.1\n"),
 					},
 				},
 			)

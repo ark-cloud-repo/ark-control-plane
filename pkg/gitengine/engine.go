@@ -23,11 +23,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
-	"github.com/go-git/go-git/v5/plumbing/transport"
-	"github.com/go-git/go-git/v5/plumbing/transport/server"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -944,25 +940,7 @@ func (e *Engine) handleHead(w http.ResponseWriter) {
 func (e *Engine) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 	service := r.URL.Query().Get("service")
 	if service == "git-upload-pack" {
-		e.mu.RLock()
-		srv := server.NewServer(server.MapLoader{"/state.git": e.repo.Storer})
-		sess, err := srv.NewUploadPackSession(&transport.Endpoint{Path: "/state.git"}, nil)
-		if err != nil {
-			e.mu.RUnlock()
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		adv, err := sess.AdvertisedReferencesContext(r.Context())
-		_ = sess.Close()
-		e.mu.RUnlock()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		adv.Prefix = [][]byte{[]byte("# service=git-upload-pack"), pktline.Flush}
-		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
-		w.Header().Set("Cache-Control", "no-cache")
-		_ = adv.Encode(w)
+		e.handleUploadPackInfoRefs(w)
 		return
 	}
 
@@ -982,39 +960,6 @@ func (e *Engine) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 	})
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write(buf.Bytes())
-}
-
-func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	req := packp.NewUploadPackRequest()
-	if err := req.UploadRequest.Decode(bytes.NewReader(body)); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	req.UploadHaves.Haves = parseHaves(body)
-
-	e.mu.RLock()
-	srv := server.NewServer(server.MapLoader{"/state.git": e.repo.Storer})
-	sess, err := srv.NewUploadPackSession(&transport.Endpoint{Path: "/state.git"}, nil)
-	if err != nil {
-		e.mu.RUnlock()
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := sess.UploadPack(r.Context(), req)
-	_ = sess.Close()
-	e.mu.RUnlock()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
-	w.Header().Set("Cache-Control", "no-cache")
-	_ = resp.Encode(w)
 }
 
 func (e *Engine) handleObject(w http.ResponseWriter, objPath string) {
@@ -1049,18 +994,6 @@ func (e *Engine) handleObject(w http.ResponseWriter, objPath string) {
 	_ = zw.Close()
 	w.Header().Set("Content-Type", "application/x-git-loose-object")
 	_, _ = w.Write(out.Bytes())
-}
-
-func parseHaves(body []byte) []plumbing.Hash {
-	scanner := pktline.NewScanner(bytes.NewReader(body))
-	var haves []plumbing.Hash
-	for scanner.Scan() {
-		line := strings.TrimSpace(string(scanner.Bytes()))
-		if strings.HasPrefix(line, "have ") {
-			haves = append(haves, plumbing.NewHash(strings.TrimPrefix(line, "have ")))
-		}
-	}
-	return haves
 }
 
 func (e *Engine) findActivityCommitLocked(activityID string) (*object.Commit, *arkv1.ActivityEvent, error) {
