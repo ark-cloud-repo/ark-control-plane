@@ -37,18 +37,24 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Second)
 	t2 := t0.Add(2 * time.Second)
+	tPrev := t0.Add(-time.Second)
 
 	for _, sc := range []struct {
-		name         string
-		vmName       string
-		wantDegraded bool
-		wantFatalVM  bool
-		runCallbacks func(syncer *ClusterSyncer)
+		name           string
+		vmName         string
+		baseTime       time.Time
+		wantDegraded   bool
+		wantFatalVM    bool
+		wantObs        int
+		wantLastAction string
+		runCallbacks   func(syncer *ClusterSyncer)
 	}{
 		{
-			name:         "same_gen_replacement_launcher_first",
-			vmName:       "vm-conform-01",
-			wantDegraded: false,
+			name:           "same_gen_replacement_launcher_first",
+			vmName:         "vm-conform-01",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-01", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -62,9 +68,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "deferred_disproved_foreign_owner",
-			vmName:       "vm-conform-02",
-			wantDegraded: true,
+			name:           "deferred_disproved_foreign_owner",
+			vmName:         "vm-conform-02",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-02", "10.20.9.72")
 				vm.SetUID(types.UID("uid-u1"))
@@ -78,9 +86,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "r3_recreate_unverified_high_gen",
-			vmName:       "vm-conform-03",
-			wantDegraded: true,
+			name:           "r3_recreate_unverified_high_gen",
+			vmName:         "vm-conform-03",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-03", "10.20.9.73")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -99,9 +109,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "r3_launcher_before_vmi_cold_historical",
-			vmName:       "vm-conform-04",
-			wantDegraded: true,
+			name:           "r3_launcher_before_vmi_cold_historical",
+			vmName:         "vm-conform-04",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-04", "10.20.9.74")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -121,9 +133,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:        "vm_callback_stale_and_fatal",
-			vmName:      "vm-conform-05",
-			wantFatalVM: true,
+			name:           "vm_callback_stale_and_fatal",
+			vmName:         "vm-conform-05",
+			wantFatalVM:    true,
+			wantObs:        4,
+			wantLastAction: "VMUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-05", "10.20.9.75")
 				vm.SetUID(types.UID("uid-u1"))
@@ -143,9 +157,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_confirms_ownership_empty_ip",
-			vmName:       "vm-conform-06a",
-			wantDegraded: false,
+			name:           "pending_vmi_confirms_ownership_empty_ip",
+			vmName:         "vm-conform-06a",
+			wantDegraded:   false,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-06a", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -160,9 +176,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_confirms_ownership_with_ip",
-			vmName:       "vm-conform-06b",
-			wantDegraded: false,
+			name:           "pending_vmi_confirms_ownership_with_ip",
+			vmName:         "vm-conform-06b",
+			wantDegraded:   false,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-06b", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -177,9 +195,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_foreign_owner_flushes",
-			vmName:       "vm-conform-06c",
-			wantDegraded: true,
+			name:           "pending_vmi_foreign_owner_flushes",
+			vmName:         "vm-conform-06c",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-06c", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -193,9 +213,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "name_reuse_distinct_uid_no_false_deferral",
-			vmName:       "vm-conform-07",
-			wantDegraded: true,
+			name:           "name_reuse_distinct_uid_no_false_deferral",
+			vmName:         "vm-conform-07",
+			wantDegraded:   true,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-07", "10.20.9.77")
 				vm.SetUID(types.UID("uid-u1"))
@@ -212,9 +234,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_earlier_than_launcher_empty_ip",
-			vmName:       "vm-conform-08",
-			wantDegraded: false,
+			name:           "pending_vmi_earlier_than_launcher_empty_ip",
+			vmName:         "vm-conform-08",
+			wantDegraded:   false,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-08", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -229,9 +253,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_earlier_than_launcher_with_ip",
-			vmName:       "vm-conform-09",
-			wantDegraded: false,
+			name:           "pending_vmi_earlier_than_launcher_with_ip",
+			vmName:         "vm-conform-09",
+			wantDegraded:   false,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-09", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -246,9 +272,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "pending_vmi_earlier_than_launcher_foreign_owner",
-			vmName:       "vm-conform-10",
-			wantDegraded: true,
+			name:           "pending_vmi_earlier_than_launcher_foreign_owner",
+			vmName:         "vm-conform-10",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-10", "10.20.9.71")
 				vm.SetUID(types.UID("uid-u1"))
@@ -262,9 +290,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "confirmed_vmi_reused_name_cold_historical_vmi_suppressed",
-			vmName:       "vm-conform-11",
-			wantDegraded: false,
+			name:           "confirmed_vmi_reused_name_cold_historical_vmi_suppressed",
+			vmName:         "vm-conform-11",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-11", "10.20.9.78")
 				vm.SetUID(types.UID("uid-u1"))
@@ -280,9 +310,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "confirmed_vmi_reused_name_cold_historical_pod_suppressed",
-			vmName:       "vm-conform-12",
-			wantDegraded: false,
+			name:           "confirmed_vmi_reused_name_cold_historical_pod_suppressed",
+			vmName:         "vm-conform-12",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-12", "10.20.9.78")
 				vm.SetUID(types.UID("uid-u1"))
@@ -298,9 +330,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "unknown_active_uid_cold_vmi_emits_degraded",
-			vmName:       "vm-conform-13",
-			wantDegraded: true,
+			name:           "unknown_active_uid_cold_vmi_emits_degraded",
+			vmName:         "vm-conform-13",
+			wantDegraded:   true,
+			wantObs:        3,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-13", "10.20.9.78")
 				vm.SetUID(types.UID("uid-u1"))
@@ -311,9 +345,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "unknown_active_uid_cold_pod_emits_degraded",
-			vmName:       "vm-conform-14",
-			wantDegraded: true,
+			name:           "unknown_active_uid_cold_pod_emits_degraded",
+			vmName:         "vm-conform-14",
+			wantDegraded:   true,
+			wantObs:        3,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-14", "10.20.9.78")
 				vm.SetUID(types.UID("uid-u1"))
@@ -324,9 +360,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_vmi_running_before_launcher_gen2",
-			vmName:       "vm-conform-15",
-			wantDegraded: false,
+			name:           "first_vmi_running_before_launcher_gen2",
+			vmName:         "vm-conform-15",
+			wantDegraded:   false,
+			wantObs:        4,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-15", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -338,9 +376,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_vmi_running_before_launcher_gen1_failed",
-			vmName:       "vm-conform-16",
-			wantDegraded: true,
+			name:           "first_vmi_running_before_launcher_gen1_failed",
+			vmName:         "vm-conform-16",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-16", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -354,9 +394,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_vmi_running_before_launcher_gen3",
-			vmName:       "vm-conform-17",
-			wantDegraded: false,
+			name:           "first_vmi_running_before_launcher_gen3",
+			vmName:         "vm-conform-17",
+			wantDegraded:   false,
+			wantObs:        4,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-17", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -368,9 +410,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_vmi_running_before_launcher_gen3_failed",
-			vmName:       "vm-conform-18",
-			wantDegraded: true,
+			name:           "first_vmi_running_before_launcher_gen3_failed",
+			vmName:         "vm-conform-18",
+			wantDegraded:   true,
+			wantObs:        6,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-18", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -384,9 +428,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_launcher_before_vmi_gen3",
-			vmName:       "vm-conform-19",
-			wantDegraded: false,
+			name:           "first_launcher_before_vmi_gen3",
+			vmName:         "vm-conform-19",
+			wantDegraded:   false,
+			wantObs:        5,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-19", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -399,9 +445,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "same_uid_running_vmi_gen_bump_healthy",
-			vmName:       "vm-conform-20",
-			wantDegraded: false,
+			name:           "same_uid_running_vmi_gen_bump_healthy",
+			vmName:         "vm-conform-20",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-20", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -420,9 +468,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "same_uid_running_vmi_gen_bump_launcher_then_vmi_failed",
-			vmName:       "vm-conform-21",
-			wantDegraded: true,
+			name:           "same_uid_running_vmi_gen_bump_launcher_then_vmi_failed",
+			vmName:         "vm-conform-21",
+			wantDegraded:   true,
+			wantObs:        8,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-21", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -443,9 +493,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "same_uid_running_vmi_gen_bump_cold_pod_and_vmi_then_pod_failed",
-			vmName:       "vm-conform-22",
-			wantDegraded: true,
+			name:           "same_uid_running_vmi_gen_bump_cold_pod_and_vmi_then_pod_failed",
+			vmName:         "vm-conform-22",
+			wantDegraded:   true,
+			wantObs:        8,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-22", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -466,9 +518,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "same_uid_running_vmi_gen_bump_to_gen3",
-			vmName:       "vm-conform-23",
-			wantDegraded: false,
+			name:           "same_uid_running_vmi_gen_bump_to_gen3",
+			vmName:         "vm-conform-23",
+			wantDegraded:   false,
+			wantObs:        8,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-23", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -494,9 +548,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "first_vmi_bucket2_same_uid_running_gen_bump_healthy",
-			vmName:       "vm-conform-24",
-			wantDegraded: false,
+			name:           "first_vmi_bucket2_same_uid_running_gen_bump_healthy",
+			vmName:         "vm-conform-24",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-24", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -515,9 +571,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_split_same_uid_running_gen_bump_healthy",
-			vmName:       "vm-conform-25",
-			wantDegraded: false,
+			name:           "replacement_v2_split_same_uid_running_gen_bump_healthy",
+			vmName:         "vm-conform-25",
+			wantDegraded:   false,
+			wantObs:        8,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-25", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -540,9 +598,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_bucket2_same_uid_gen_bump_failed",
-			vmName:       "vm-conform-26",
-			wantDegraded: true,
+			name:           "replacement_v2_bucket2_same_uid_gen_bump_failed",
+			vmName:         "vm-conform-26",
+			wantDegraded:   true,
+			wantObs:        10,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-26", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -567,9 +627,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_running_before_launcher_gen3",
-			vmName:       "vm-conform-27",
-			wantDegraded: false,
+			name:           "replacement_v2_running_before_launcher_gen3",
+			vmName:         "vm-conform-27",
+			wantDegraded:   false,
+			wantObs:        6,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-27", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -585,9 +647,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_running_before_launcher_gen3_failed",
-			vmName:       "vm-conform-28",
-			wantDegraded: true,
+			name:           "replacement_v2_running_before_launcher_gen3_failed",
+			vmName:         "vm-conform-28",
+			wantDegraded:   true,
+			wantObs:        8,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-28", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -605,9 +669,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_launcher_before_vmi_gen3",
-			vmName:       "vm-conform-29",
-			wantDegraded: false,
+			name:           "replacement_v2_launcher_before_vmi_gen3",
+			vmName:         "vm-conform-29",
+			wantDegraded:   false,
+			wantObs:        7,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-29", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -624,9 +690,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_after_v1_pod_deleted_bucket2_same_uid_gen_bump",
-			vmName:       "vm-conform-30",
-			wantDegraded: false,
+			name:           "replacement_v2_after_v1_pod_deleted_bucket2_same_uid_gen_bump",
+			vmName:         "vm-conform-30",
+			wantDegraded:   false,
+			wantObs:        10,
+			wantLastAction: "VMIUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-30", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -652,9 +720,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "replacement_v2_after_v1_pod_deleted_gen3_split",
-			vmName:       "vm-conform-31",
-			wantDegraded: false,
+			name:           "replacement_v2_after_v1_pod_deleted_gen3_split",
+			vmName:         "vm-conform-31",
+			wantDegraded:   false,
+			wantObs:        8,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm := makeGenerationTestVMManifest("vm-conform-31", "10.20.9.79")
 				vm.SetUID(types.UID("uid-u1"))
@@ -673,9 +743,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "retired_v1_same_uid_gen_bump_restart_v2_gen3",
-			vmName:       "vm-conform-32",
-			wantDegraded: false,
+			name:           "retired_v1_same_uid_gen_bump_restart_v2_gen3",
+			vmName:         "vm-conform-32",
+			wantDegraded:   false,
+			wantObs:        11,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-32", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -706,9 +778,11 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			},
 		},
 		{
-			name:         "retired_v1_same_uid_gen_bump_vmi_first_delete_v2_gen3_failed",
-			vmName:       "vm-conform-33",
-			wantDegraded: true,
+			name:           "retired_v1_same_uid_gen_bump_vmi_first_delete_v2_gen3_failed",
+			vmName:         "vm-conform-33",
+			wantDegraded:   true,
+			wantObs:        13,
+			wantLastAction: "LauncherPodUpsert",
 			runCallbacks: func(syncer *ClusterSyncer) {
 				vm1 := makeGenerationTestVMManifest("vm-conform-33", "10.20.9.79")
 				vm1.SetUID(types.UID("uid-u1"))
@@ -740,6 +814,115 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-33", "3", "Failed", "10.20.9.79", &t2))
 			},
 		},
+		{
+			name:           "retired_v1_bucket2_same_uid_gen_bump_restart_v2_gen3",
+			vmName:         "vm-conform-34",
+			baseTime:       tPrev,
+			wantDegraded:   false,
+			wantObs:        11,
+			wantLastAction: "LauncherPodUpsert",
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-34", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-34", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-34", "1", "Running", "10.20.9.79", &t1)
+				syncer.HandleVMIUpsert(vmi1)
+				syncer.HandlePodUpsert(pod1)
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-34", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-34", "uid-u1", "2", "Running", "10.20.9.79", &t0))
+
+				syncer.HandlePodDelete(pod1)
+				syncer.HandleVMIDelete(vmi1)
+
+				vm3 := makeGenerationTestVMManifest("vm-conform-34", "10.20.9.79")
+				vm3.SetUID(types.UID("uid-u1"))
+				vm3.SetGeneration(3)
+				syncer.HandleVMUpsert(vm3)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-34", "uid-u1", "3", "Running", "10.20.9.79", &t2))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-34", "3", "Running", "10.20.9.79", &t2))
+			},
+		},
+		{
+			name:           "retired_v1_pod_first_bucket1_same_uid_gen_bump_restart_v2_gen3",
+			vmName:         "vm-conform-35",
+			wantDegraded:   false,
+			wantObs:        11,
+			wantLastAction: "VMIUpsert",
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-35", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-35", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-35", "1", "Running", "10.20.9.79", &t0)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMIUpsert(vmi1)
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-35", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-35", "uid-u1", "2", "Running", "10.20.9.79", &t0))
+
+				syncer.HandlePodDelete(pod1)
+				syncer.HandleVMIDelete(vmi1)
+
+				vm3 := makeGenerationTestVMManifest("vm-conform-35", "10.20.9.79")
+				vm3.SetUID(types.UID("uid-u1"))
+				vm3.SetGeneration(3)
+				syncer.HandleVMUpsert(vm3)
+
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-35", "3", "Running", "10.20.9.79", &t1))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-35", "uid-u1", "3", "Running", "10.20.9.79", &t1))
+			},
+		},
+		{
+			name:           "retired_v1_pod_first_bucket2_same_uid_gen_bump_restart_v2_gen3_failed",
+			vmName:         "vm-conform-36",
+			baseTime:       tPrev,
+			wantDegraded:   true,
+			wantObs:        13,
+			wantLastAction: "LauncherPodUpsert",
+			runCallbacks: func(syncer *ClusterSyncer) {
+				vm1 := makeGenerationTestVMManifest("vm-conform-36", "10.20.9.79")
+				vm1.SetUID(types.UID("uid-u1"))
+				vm1.SetGeneration(1)
+				syncer.HandleVMUpsert(vm1)
+
+				vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-36", "uid-u1", "1", "Running", "10.20.9.79", &t0)
+				pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", "vm-conform-36", "1", "Running", "10.20.9.79", &t1)
+				syncer.HandlePodUpsert(pod1)
+				syncer.HandleVMIUpsert(vmi1)
+
+				vm2 := makeGenerationTestVMManifest("vm-conform-36", "10.20.9.79")
+				vm2.SetUID(types.UID("uid-u1"))
+				vm2.SetGeneration(2)
+				syncer.HandleVMUpsert(vm2)
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", "vm-conform-36", "uid-u1", "2", "Running", "10.20.9.79", &t0))
+
+				syncer.HandleVMIDelete(vmi1)
+				syncer.HandlePodDelete(pod1)
+
+				vm3 := makeGenerationTestVMManifest("vm-conform-36", "10.20.9.79")
+				vm3.SetUID(types.UID("uid-u1"))
+				vm3.SetGeneration(3)
+				syncer.HandleVMUpsert(vm3)
+
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-36", "uid-u1", "3", "Running", "10.20.9.79", &t2))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-36", "3", "Running", "10.20.9.79", &t2))
+				syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", "vm-conform-36", "uid-u1", "3", "Failed", "10.20.9.79", &t2))
+				syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", "vm-conform-36", "3", "Failed", "10.20.9.79", &t2))
+			},
+		},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
 			tracePath := filepath.Join(t.TempDir(), sc.name+".ndjson")
@@ -749,18 +932,35 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = rec.Close() })
 
+			baseTime := sc.baseTime
+			if baseTime.IsZero() {
+				baseTime = t0
+			}
+
 			store := cache.NewStore(true)
 			syncer := NewClusterSyncer(nil, store, "prod-core")
 			obs := &recordedInformerObs{}
 			syncer.SetBatchObserver(obs)
-			syncer.SetInformerTraceRecorder(rec, "prod-core", sc.vmName, t0)
+			syncer.SetInformerTraceRecorder(rec, "prod-core", sc.vmName, baseTime)
 			if err := syncer.RecordInitialInformerState(); err != nil {
 				t.Fatalf("RecordInitialInformerState: %v", err)
 			}
 
 			sc.runCallbacks(syncer)
-			syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
-			_ = rec.Close()
+			if err := syncer.DetachInformerTraceRecorder(); err != nil {
+				t.Fatalf("DetachInformerTraceRecorder: %v", err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("rec.Close: %v", err)
+			}
+
+			entries := readTraceObservationsFile(t, tracePath)
+			if len(entries) != sc.wantObs {
+				t.Fatalf("observation count mismatch: got %d want %d", len(entries), sc.wantObs)
+			}
+			if gotLast := entries[len(entries)-1].Action; gotLast != sc.wantLastAction {
+				t.Fatalf("last action mismatch: got %q want %q", gotLast, sc.wantLastAction)
+			}
 
 			if got := hasDegradedFailedObs(obs.snapshot()); got != sc.wantDegraded {
 				t.Fatalf("DEGRADED/Failed mismatch: got %v want %v (obs=%+v)", got, sc.wantDegraded, obs.snapshot())
@@ -776,6 +976,202 @@ func TestInformerRuntimeOwnershipConform(t *testing.T) {
 				if !foundFatal {
 					t.Fatalf("expected DEGRADED/CrashLoopBackOff fatal VM observation, got %+v", obs.snapshot())
 				}
+			}
+
+			runInformerEverystateConform(t, tracePath)
+		})
+	}
+}
+
+func TestInformerRuntimeOwnershipRetiredV1Gen3RestartMatrixConform(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Second)
+	t2 := t0.Add(2 * time.Second)
+	tPrev := t0.Add(-time.Second)
+
+	caseIdx := 0
+	for _, v1Bucket := range []int{1, 2} {
+		baseTime := t0
+		if v1Bucket == 2 {
+			baseTime = tPrev
+		}
+		for _, v1First := range []string{"vmi", "pod"} {
+			for _, deleteOrder := range []string{"pod_first", "vmi_first"} {
+				for _, v2First := range []string{"vmi", "pod"} {
+					for _, v2Failed := range []bool{false, true} {
+						caseIdx++
+						name := fmt.Sprintf("b%d_%s1_%s_%s2_fail_%t", v1Bucket, v1First, deleteOrder, v2First, v2Failed)
+						vmName := fmt.Sprintf("vm-mat-%02d", caseIdx)
+						wantObs := 11
+						wantLastAction := "LauncherPodUpsert"
+						if v2First == "pod" && !v2Failed {
+							wantLastAction = "VMIUpsert"
+						}
+						if v2Failed {
+							wantObs = 13
+						}
+						t.Run(name, func(t *testing.T) {
+							tracePath := filepath.Join(t.TempDir(), name+".ndjson")
+							rec, err := trace.NewFileRecorder(tracePath)
+							if err != nil {
+								t.Fatalf("NewFileRecorder: %v", err)
+							}
+							t.Cleanup(func() { _ = rec.Close() })
+
+							store := cache.NewStore(true)
+							syncer := NewClusterSyncer(nil, store, "prod-core")
+							obs := &recordedInformerObs{}
+							syncer.SetBatchObserver(obs)
+							syncer.SetInformerTraceRecorder(rec, "prod-core", vmName, baseTime)
+							if err := syncer.RecordInitialInformerState(); err != nil {
+								t.Fatalf("RecordInitialInformerState: %v", err)
+							}
+
+							vm1 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+							vm1.SetUID(types.UID("uid-u1"))
+							vm1.SetGeneration(1)
+							syncer.HandleVMUpsert(vm1)
+
+							vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", vmName, "uid-u1", "1", "Running", "10.20.9.79", &t0)
+							pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", vmName, "1", "Running", "10.20.9.79", &t1)
+							if v1First == "vmi" {
+								syncer.HandleVMIUpsert(vmi1)
+								syncer.HandlePodUpsert(pod1)
+							} else {
+								syncer.HandlePodUpsert(pod1)
+								syncer.HandleVMIUpsert(vmi1)
+							}
+
+							vm2 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+							vm2.SetUID(types.UID("uid-u1"))
+							vm2.SetGeneration(2)
+							syncer.HandleVMUpsert(vm2)
+							syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", vmName, "uid-u1", "2", "Running", "10.20.9.79", &t0))
+
+							if deleteOrder == "pod_first" {
+								syncer.HandlePodDelete(pod1)
+								syncer.HandleVMIDelete(vmi1)
+							} else {
+								syncer.HandleVMIDelete(vmi1)
+								syncer.HandlePodDelete(pod1)
+							}
+
+							vm3 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+							vm3.SetUID(types.UID("uid-u1"))
+							vm3.SetGeneration(3)
+							syncer.HandleVMUpsert(vm3)
+
+							vmi2 := makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", vmName, "uid-u1", "3", "Running", "10.20.9.79", &t1)
+							pod2 := makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", vmName, "3", "Running", "10.20.9.79", &t2)
+							if v2First == "vmi" {
+								syncer.HandleVMIUpsert(vmi2)
+								syncer.HandlePodUpsert(pod2)
+							} else {
+								syncer.HandlePodUpsert(pod2)
+								syncer.HandleVMIUpsert(vmi2)
+							}
+
+							if v2Failed {
+								syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", vmName, "uid-u1", "3", "Failed", "10.20.9.79", &t1))
+								syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", vmName, "3", "Failed", "10.20.9.79", &t2))
+							}
+
+							if err := syncer.DetachInformerTraceRecorder(); err != nil {
+								t.Fatalf("DetachInformerTraceRecorder: %v", err)
+							}
+							if err := rec.Close(); err != nil {
+								t.Fatalf("rec.Close: %v", err)
+							}
+
+							entries := readTraceObservationsFile(t, tracePath)
+							if len(entries) != wantObs {
+								t.Fatalf("observation count mismatch: got %d want %d", len(entries), wantObs)
+							}
+							if gotLast := entries[len(entries)-1].Action; gotLast != wantLastAction {
+								t.Fatalf("last action mismatch: got %q want %q", gotLast, wantLastAction)
+							}
+
+							if got := hasDegradedFailedObs(obs.snapshot()); got != v2Failed {
+								t.Fatalf("DEGRADED/Failed mismatch: got %v want %v", got, v2Failed)
+							}
+
+							runInformerEverystateConform(t, tracePath)
+						})
+					}
+				}
+			}
+		}
+	}
+
+	for _, v1Bucket := range []int{1, 2} {
+		baseTime := t0
+		if v1Bucket == 2 {
+			baseTime = tPrev
+		}
+		name := fmt.Sprintf("b%d_v2_pending_to_running", v1Bucket)
+		vmName := fmt.Sprintf("vm-mat-pend-%d", v1Bucket)
+		t.Run(name, func(t *testing.T) {
+			tracePath := filepath.Join(t.TempDir(), name+".ndjson")
+			rec, err := trace.NewFileRecorder(tracePath)
+			if err != nil {
+				t.Fatalf("NewFileRecorder: %v", err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "prod-core")
+			obs := &recordedInformerObs{}
+			syncer.SetBatchObserver(obs)
+			syncer.SetInformerTraceRecorder(rec, "prod-core", vmName, baseTime)
+			if err := syncer.RecordInitialInformerState(); err != nil {
+				t.Fatalf("RecordInitialInformerState: %v", err)
+			}
+
+			vm1 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+			vm1.SetUID(types.UID("uid-u1"))
+			vm1.SetGeneration(1)
+			syncer.HandleVMUpsert(vm1)
+
+			vmi1 := makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", vmName, "uid-u1", "1", "Running", "10.20.9.79", &t0)
+			pod1 := makeAnnotatedGenerationLauncherPod("pod-1", "uid-pod-1", "vmi-1", "uid-vmi-1", vmName, "1", "Running", "10.20.9.79", &t1)
+			syncer.HandlePodUpsert(pod1)
+			syncer.HandleVMIUpsert(vmi1)
+
+			vm2 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+			vm2.SetUID(types.UID("uid-u1"))
+			vm2.SetGeneration(2)
+			syncer.HandleVMUpsert(vm2)
+			syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-1", "uid-vmi-1", vmName, "uid-u1", "2", "Running", "10.20.9.79", &t0))
+
+			syncer.HandlePodDelete(pod1)
+			syncer.HandleVMIDelete(vmi1)
+
+			vm3 := makeGenerationTestVMManifest(vmName, "10.20.9.79")
+			vm3.SetUID(types.UID("uid-u1"))
+			vm3.SetGeneration(3)
+			syncer.HandleVMUpsert(vm3)
+
+			syncer.HandlePodUpsert(makeAnnotatedGenerationLauncherPod("pod-2", "uid-pod-2", "vmi-2", "uid-vmi-2", vmName, "3", "Running", "10.20.9.79", &t2))
+			syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", vmName, "uid-u1", "3", "Pending", "", &t1))
+			syncer.HandleVMIUpsert(makeAnnotatedGenerationVMI("vmi-2", "uid-vmi-2", vmName, "uid-u1", "3", "Running", "10.20.9.79", &t1))
+
+			if err := syncer.DetachInformerTraceRecorder(); err != nil {
+				t.Fatalf("DetachInformerTraceRecorder: %v", err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("rec.Close: %v", err)
+			}
+
+			entries := readTraceObservationsFile(t, tracePath)
+			if len(entries) != 12 {
+				t.Fatalf("observation count mismatch: got %d want 12", len(entries))
+			}
+			if gotLast := entries[len(entries)-1].Action; gotLast != "VMIUpsert" {
+				t.Fatalf("last action mismatch: got %q want VMIUpsert", gotLast)
+			}
+
+			if hasDegradedFailedObs(obs.snapshot()) {
+				t.Fatalf("unexpected DEGRADED/Failed observation: %+v", obs.snapshot())
 			}
 
 			runInformerEverystateConform(t, tracePath)
@@ -825,8 +1221,12 @@ func TestInformerRuntimeOwnershipConcurrentCallbackConform(t *testing.T) {
 			}()
 			close(start)
 			wg.Wait()
-			syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
-			_ = rec.Close()
+			if err := syncer.DetachInformerTraceRecorder(); err != nil {
+				t.Fatalf("iter %d DetachInformerTraceRecorder: %v", i, err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("iter %d rec.Close: %v", i, err)
+			}
 
 			entries := readTraceObservationsFile(t, tracePath)
 			if len(entries) != 3 {
@@ -909,8 +1309,12 @@ func TestInformerRuntimeOwnershipConcurrentCallbackConform(t *testing.T) {
 			}()
 			close(start)
 			wg.Wait()
-			syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
-			_ = rec.Close()
+			if err := syncer.DetachInformerTraceRecorder(); err != nil {
+				t.Fatalf("iter %d DetachInformerTraceRecorder: %v", i, err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatalf("iter %d rec.Close: %v", i, err)
+			}
 
 			entries := readTraceObservationsFile(t, tracePath)
 			if len(entries) != 5 {
