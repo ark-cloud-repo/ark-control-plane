@@ -1285,7 +1285,7 @@ func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedOb
 		}
 		reserved += sz
 		if tracedUnits > prevUnits && e.uploadPackAfterReserve != nil {
-			e.uploadPackAfterReserve(reqID, tracedUnits)
+			e.uploadPackAfterReserve(ctx, reqID, tracedUnits)
 		}
 		dstObj := snap.NewEncodedObject()
 		dstObj.SetType(obj.Type())

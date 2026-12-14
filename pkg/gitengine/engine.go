@@ -129,7 +129,7 @@ type Engine struct {
 	uploadPackReadTimeout  time.Duration
 	uploadPackWriteTimeout time.Duration
 	uploadPackTracer       *uploadPackTraceSession
-	uploadPackAfterReserve func(reqID string, heldUnits int)
+	uploadPackAfterReserve func(ctx context.Context, reqID string, heldUnits int)
 	uploadPackBeforeStream func(reqID string)
 }
 
