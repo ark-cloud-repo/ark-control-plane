@@ -1857,6 +1857,256 @@ func TestSyncTLSAndFluxCA(t *testing.T) {
 				t.Fatalf("expected distinct chains")
 			}
 		})
+
+		t.Run("preserves keyless external CA when leaf is within renewal window or expired across NodeIP keep and change", func(t *testing.T) {
+			makeKeylessWithWindowAndIP := func(
+				t *testing.T,
+				caKey *ecdsa.PrivateKey,
+				caCert *x509.Certificate,
+				caPEM []byte,
+				notBefore, notAfter time.Time,
+				ipStr string,
+			) ([]byte, []byte) {
+				t.Helper()
+				leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatalf("gen leaf key: %v", err)
+				}
+				leafDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+					SerialNumber:          big.NewInt(time.Now().UnixNano()),
+					Subject:               pkix.Name{CommonName: "ark-control-plane"},
+					NotBefore:             notBefore,
+					NotAfter:              notAfter,
+					KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+					ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+					BasicConstraintsValid: true,
+					DNSNames:              []string{"ark-control-plane.ark-system.svc.cluster.local"},
+					IPAddresses:           []net.IP{net.ParseIP(ipStr)},
+				}, caCert, &leafKey.PublicKey, caKey)
+				if err != nil {
+					t.Fatalf("create leaf: %v", err)
+				}
+				keyDER, err := x509.MarshalECPrivateKey(leafKey)
+				if err != nil {
+					t.Fatalf("marshal leaf key: %v", err)
+				}
+				chain := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), caPEM...)
+				key := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+				return chain, key
+			}
+
+			cases := []struct {
+				name       string
+				leafTTL    time.Duration
+				syncOffset time.Duration
+				targetIP   string
+			}{
+				{name: "20d remaining, NodeIP kept", leafTTL: 20 * 24 * time.Hour, syncOffset: 0, targetIP: "192.0.2.1"},
+				{name: "20d remaining, NodeIP changed", leafTTL: 20 * 24 * time.Hour, syncOffset: 0, targetIP: "192.0.2.2"},
+				{name: "expired -5d, NodeIP kept", leafTTL: 5 * 24 * time.Hour, syncOffset: 10 * 24 * time.Hour, targetIP: "192.0.2.1"},
+				{name: "expired -5d, NodeIP changed", leafTTL: 5 * 24 * time.Hour, syncOffset: 10 * 24 * time.Hour, targetIP: "192.0.2.2"},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tmp := t.TempDir()
+					legacyDir := filepath.Join(tmp, "legacy")
+					pvcDir := filepath.Join(tmp, "pvc")
+					outDir := filepath.Join(tmp, "out")
+					staleSecDir := filepath.Join(tmp, "stale-sec")
+					validSecDir := filepath.Join(tmp, "valid-sec")
+					_ = os.MkdirAll(legacyDir, 0o700)
+					_ = os.MkdirAll(staleSecDir, 0o755)
+					_ = os.MkdirAll(validSecDir, 0o755)
+
+					caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+					if err != nil {
+						t.Fatalf("gen ca key: %v", err)
+					}
+					baseNow := time.Now().UTC()
+					syncNow := baseNow.Add(tc.syncOffset)
+					caTmpl := &x509.Certificate{
+						SerialNumber:          big.NewInt(1),
+						Subject:               pkix.Name{CommonName: "external-keyless-ca"},
+						NotBefore:             baseNow.Add(-48 * time.Hour),
+						NotAfter:              baseNow.Add(365 * 24 * time.Hour),
+						KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+						BasicConstraintsValid: true,
+						IsCA:                  true,
+					}
+					caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+					if err != nil {
+						t.Fatalf("create ca: %v", err)
+					}
+					caCert, _ := x509.ParseCertificate(caDER)
+					caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+					wantCAFP := CertFingerprintSHA256(caCert)
+
+					origChain, origKey := makeKeylessWithWindowAndIP(
+						t, caKey, caCert, caPEM,
+						baseNow.Add(-48*time.Hour), baseNow.Add(tc.leafTTL), "192.0.2.1",
+					)
+					_ = os.WriteFile(filepath.Join(legacyDir, "ca.crt"), caPEM, 0o644)
+					_ = os.WriteFile(filepath.Join(legacyDir, "tls.crt"), origChain, 0o644)
+					_ = os.WriteFile(filepath.Join(legacyDir, "tls.key"), origKey, 0o600)
+
+					if err := MigrateLegacyTLS(LegacyMigrateConfig{
+						LegacyDir: legacyDir,
+						PVCDir:    pvcDir,
+						TargetUID: os.Geteuid(),
+						TargetGID: os.Getegid(),
+					}); err != nil {
+						t.Fatalf("MigrateLegacyTLS keyless bundle: %v", err)
+					}
+					if _, sErr := os.Stat(filepath.Join(pvcDir, "ca.key")); !errors.Is(sErr, os.ErrNotExist) {
+						t.Fatalf("expected no ca.key after keyless migration, err=%v", sErr)
+					}
+
+					client := fake.NewSimpleClientset(&corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+						Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+					})
+					patches := 0
+					client.PrependReactor("patch", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						patches++
+						return false, nil, nil
+					})
+
+					assertPVCAndOutUntouched := func(t *testing.T) {
+						t.Helper()
+						for name, want := range map[string][]byte{
+							"ca.crt":  caPEM,
+							"tls.crt": origChain,
+							"tls.key": origKey,
+						} {
+							got, rErr := os.ReadFile(filepath.Join(pvcDir, name))
+							if rErr != nil || !bytes.Equal(got, want) {
+								t.Fatalf("pvc %s altered: err=%v eq=%v", name, rErr, bytes.Equal(got, want))
+							}
+						}
+						if _, sErr := os.Stat(filepath.Join(pvcDir, "ca.key")); !errors.Is(sErr, os.ErrNotExist) {
+							t.Fatalf("unexpected pvc ca.key created: err=%v", sErr)
+						}
+						for _, name := range []string{"ca.crt", "ca.key", "tls.crt", "tls.key"} {
+							if _, sErr := os.Stat(filepath.Join(outDir, name)); !errors.Is(sErr, os.ErrNotExist) {
+								t.Fatalf("unexpected out %s written on error: err=%v", name, sErr)
+							}
+						}
+						if patches != 0 {
+							t.Fatalf("Flux secret patched %d times on error, want 0", patches)
+						}
+					}
+
+					err = SyncTLSAndFluxCA(ctx, SyncConfig{
+						SecretDir:  filepath.Join(tmp, "missing-sec"),
+						PVCDir:     pvcDir,
+						OutDir:     outDir,
+						NodeIP:     tc.targetIP,
+						KubeClient: client,
+						Now:        func() time.Time { return syncNow },
+					})
+					if !errors.Is(err, ErrCAKeyRequiredForReissue) {
+						t.Fatalf("missing secret: expected ErrCAKeyRequiredForReissue, got %v", err)
+					}
+					assertPVCAndOutUntouched(t)
+
+					staleTTL := 20 * 24 * time.Hour
+					staleIP := tc.targetIP
+					if tc.targetIP != "192.0.2.1" {
+						staleTTL = 90 * 24 * time.Hour
+						staleIP = "192.0.2.1"
+					}
+					staleChain, staleKey := makeKeylessWithWindowAndIP(
+						t, caKey, caCert, caPEM,
+						syncNow.Add(-48*time.Hour), syncNow.Add(staleTTL), staleIP,
+					)
+					_ = os.WriteFile(filepath.Join(staleSecDir, "ca.crt"), caPEM, 0o644)
+					_ = os.WriteFile(filepath.Join(staleSecDir, "tls.crt"), staleChain, 0o644)
+					_ = os.WriteFile(filepath.Join(staleSecDir, "tls.key"), staleKey, 0o600)
+
+					err = SyncTLSAndFluxCA(ctx, SyncConfig{
+						SecretDir:  staleSecDir,
+						PVCDir:     pvcDir,
+						OutDir:     outDir,
+						NodeIP:     tc.targetIP,
+						KubeClient: client,
+						Now:        func() time.Time { return syncNow },
+					})
+					if !errors.Is(err, ErrCAKeyRequiredForReissue) {
+						t.Fatalf("stale secret: expected ErrCAKeyRequiredForReissue, got %v", err)
+					}
+					assertPVCAndOutUntouched(t)
+
+					validChain, validKey := makeKeylessWithWindowAndIP(
+						t, caKey, caCert, caPEM,
+						syncNow.Add(-48*time.Hour), syncNow.Add(90*24*time.Hour), tc.targetIP,
+					)
+					_ = os.WriteFile(filepath.Join(validSecDir, "ca.crt"), caPEM, 0o644)
+					_ = os.WriteFile(filepath.Join(validSecDir, "tls.crt"), validChain, 0o644)
+					_ = os.WriteFile(filepath.Join(validSecDir, "tls.key"), validKey, 0o600)
+
+					if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+						SecretDir:  validSecDir,
+						PVCDir:     pvcDir,
+						OutDir:     outDir,
+						NodeIP:     tc.targetIP,
+						KubeClient: client,
+						Now:        func() time.Time { return syncNow },
+					}); err != nil {
+						t.Fatalf("valid updated keyless secret failed: %v", err)
+					}
+					if _, sErr := os.Stat(filepath.Join(pvcDir, "ca.key")); !errors.Is(sErr, os.ErrNotExist) {
+						t.Fatalf("unexpected pvc ca.key after valid secret sync, err=%v", sErr)
+					}
+					if _, sErr := os.Stat(filepath.Join(outDir, "ca.key")); !errors.Is(sErr, os.ErrNotExist) {
+						t.Fatalf("unexpected out ca.key after valid secret sync, err=%v", sErr)
+					}
+					outCA, _, err := readCertChainPEM(filepath.Join(outDir, "ca.crt"))
+					if err != nil {
+						t.Fatalf("read out ca.crt: %v", err)
+					}
+					if gotFP := CertFingerprintSHA256(outCA[0]); gotFP != wantCAFP {
+						t.Fatalf("external CA fingerprint changed: got %s, want %s", gotFP, wantCAFP)
+					}
+					outLeaf, _, err := readCertChainPEM(filepath.Join(outDir, "tls.crt"))
+					if err != nil {
+						t.Fatalf("read out tls.crt: %v", err)
+					}
+					roots := x509.NewCertPool()
+					roots.AddCert(caCert)
+					for _, host := range []string{"ark-control-plane.ark-system.svc.cluster.local", tc.targetIP} {
+						if _, vErr := outLeaf[0].Verify(x509.VerifyOptions{
+							Roots:       roots,
+							DNSName:     host,
+							CurrentTime: syncNow,
+						}); vErr != nil {
+							t.Fatalf("updated keyless leaf failed verify for %s: %v", host, vErr)
+						}
+					}
+					secObj, gErr := client.CoreV1().Secrets("flux-system").Get(ctx, "ark-git-internal-token", metav1.GetOptions{})
+					if gErr != nil || !bytes.Equal(secObj.Data["ca.crt"], caPEM) {
+						t.Fatalf("Flux secret ca.crt mismatch: err=%v eq=%v", gErr, bytes.Equal(secObj.Data["ca.crt"], caPEM))
+					}
+					if patches != 1 {
+						t.Fatalf("Flux patches = %d, want 1", patches)
+					}
+
+					if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+						SecretDir:  validSecDir,
+						PVCDir:     pvcDir,
+						OutDir:     outDir,
+						NodeIP:     tc.targetIP,
+						KubeClient: client,
+						Now:        func() time.Time { return syncNow },
+					}); err != nil {
+						t.Fatalf("idempotent second sync failed: %v", err)
+					}
+					if patches != 1 {
+						t.Fatalf("expected idempotent Flux patches = 1, got %d", patches)
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("SyncTLSAndFluxCA rejects extra hardlink on PVCDir ca.key or OutDir files", func(t *testing.T) {

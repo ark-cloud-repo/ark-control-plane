@@ -41,7 +41,7 @@ var (
 
 var (
 	ErrTLSMigrationConflict   = errors.New("tls migration target conflicts with legacy material")
-	ErrCAKeyRequiredForReissue = errors.New("ca.key is required to reissue leaf certificate for updated NodeIP without replacing external CA")
+	ErrCAKeyRequiredForReissue = errors.New("ca.key is required to reissue leaf certificate without replacing external CA")
 )
 
 type SyncConfig struct {
@@ -1278,6 +1278,86 @@ func parseSyncDirStrict(files map[string][]byte, source string) (*parsedSyncDir,
 	return out, nil
 }
 
+type secretCandidate struct {
+	caPEM      []byte
+	caKeyPEM   []byte
+	leafPEM    []byte
+	leafKeyPEM []byte
+	caCert     *x509.Certificate
+	caSigner   crypto.Signer
+	writeCA    bool
+	fullValid  bool
+	hasValidCA bool
+}
+
+func buildAndValidateSecretCandidate(
+	secParsed, pvcParsed *parsedSyncDir,
+	now time.Time,
+	renewBefore time.Duration,
+	verifyHostname, nodeIP string,
+) (*secretCandidate, error) {
+	var candCAPEM []byte
+	writeCA := false
+	switch {
+	case len(secParsed.caCerts) > 0:
+		candCAPEM = secParsed.caPEM
+		writeCA = true
+	case pvcParsed != nil && len(pvcParsed.caCerts) > 0:
+		candCAPEM = pvcParsed.caPEM
+	case len(secParsed.leafCerts) > 0 && len(secParsed.leafKeyPEM) > 0:
+		var buf bytes.Buffer
+		for _, c := range secParsed.leafCerts[1:] {
+			if c.IsCA && !publicKeysEqual(c.PublicKey, secParsed.leafSigner.Public()) {
+				_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+			}
+		}
+		if buf.Len() == 0 {
+			return nil, errors.New("secret tls bundle lacks CA certificate")
+		}
+		candCAPEM = buf.Bytes()
+		writeCA = true
+	default:
+		return nil, fmt.Errorf("%w: secret lacks usable CA or leaf certificate bundle", ErrCAKeyRequiredForReissue)
+	}
+
+	candFiles := map[string][]byte{
+		"ca.crt": candCAPEM,
+	}
+	if len(secParsed.leafCerts) > 0 && len(secParsed.leafKeyPEM) > 0 {
+		candFiles["tls.crt"] = secParsed.leafPEM
+		candFiles["tls.key"] = secParsed.leafKeyPEM
+	}
+	if len(secParsed.caKeyPEM) > 0 {
+		candCACerts, _, err := parseStrictCertChainPEMBytes(candCAPEM)
+		if err != nil || len(candCACerts) == 0 || !certMatchesSigner(candCACerts[0], secParsed.caSigner) {
+			return nil, fmt.Errorf("%w: secret ca.key does not match candidate CA certificate", ErrCAKeyRequiredForReissue)
+		}
+		candFiles["ca.key"] = secParsed.caKeyPEM
+	}
+
+	if _, err := parseSyncDirStrict(candFiles, "secret"); err != nil {
+		return nil, err
+	}
+
+	fullValid := evalLeafValidity(candFiles, now, renewBefore, verifyHostname, nodeIP)
+	caCert, caSigner, validCAPEM, hasValidCA := loadValidCAForRenewFromBytes(candFiles, now, renewBefore)
+	if hasValidCA {
+		candCAPEM = validCAPEM
+	}
+
+	return &secretCandidate{
+		caPEM:      candCAPEM,
+		caKeyPEM:   candFiles["ca.key"],
+		leafPEM:    candFiles["tls.crt"],
+		leafKeyPEM: candFiles["tls.key"],
+		caCert:     caCert,
+		caSigner:   caSigner,
+		writeCA:    writeCA,
+		fullValid:  fullValid,
+		hasValidCA: hasValidCA,
+	}, nil
+}
+
 func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	cfg = cfg.withDefaults()
 	pvcPath, err := cleanDistinctPath(cfg.PVCDir)
@@ -1325,7 +1405,8 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	if err != nil {
 		return err
 	}
-	if _, err := parseSyncDirStrict(pvcFiles, "pvc"); err != nil {
+	pvcParsed, err := parseSyncDirStrict(pvcFiles, "pvc")
+	if err != nil {
 		return err
 	}
 	secFiles, err := readSecretTLSFiles(cfg.SecretDir)
@@ -1337,68 +1418,84 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 		return err
 	}
 
-	pvcDNSValid, pvcFullValid := evalLeafValidity(pvcFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
+	pvcEmpty := len(pvcFiles) == 0
+	pvcFullValid := evalLeafValidity(pvcFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
 	caCert, caSigner, caPEM, pvcHasValidCA := loadValidCAForRenewFromBytes(pvcFiles, now, cfg.RenewBefore)
 
-	hasSecTLS := len(secParsed.leafCerts) > 0
-	hasSecKey := len(secParsed.leafKeyPEM) > 0
-	hasSecCA := len(secParsed.caCerts) > 0
+	hasPVCCA := len(pvcParsed.caCerts) > 0
+	hasPVCCAKey := len(pvcParsed.caKeyPEM) > 0
 	hasSecCAKey := len(secParsed.caKeyPEM) > 0
-	hasPVCCA := len(pvcFiles["ca.crt"]) > 0
-	hasPVCCAKey := len(pvcFiles["ca.key"]) > 0
 
-	if !pvcFullValid && !pvcHasValidCA && hasSecTLS && hasSecKey {
-		_, secFullValid := evalLeafValidity(secFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
-		if !pvcDNSValid || secFullValid {
-			var seedCAPEM []byte
-			if hasSecCA {
-				seedCAPEM = secParsed.caPEM
-			} else if !hasPVCCA {
-				var buf bytes.Buffer
-				for _, c := range secParsed.leafCerts[1:] {
-					if c.IsCA && !publicKeysEqual(c.PublicKey, secParsed.leafSigner.Public()) {
-						_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-					}
-				}
-				if buf.Len() == 0 {
-					return errors.New("secret tls bundle lacks CA certificate")
-				}
-				seedCAPEM = buf.Bytes()
-			}
-			if len(seedCAPEM) > 0 {
-				if err := writeFileAtomicHandle(pvcHandle, "ca.crt", seedCAPEM, 0o644); err != nil {
-					return fmt.Errorf("copy secret ca.crt: %w", err)
-				}
-				pvcFiles["ca.crt"] = seedCAPEM
-				hasPVCCA = true
-			}
-			if err := writeFileAtomicHandle(pvcHandle, "tls.crt", secParsed.leafPEM, 0o644); err != nil {
-				return fmt.Errorf("copy secret tls.crt: %w", err)
-			}
-			if err := writeFileAtomicHandle(pvcHandle, "tls.key", secParsed.leafKeyPEM, 0o600); err != nil {
-				return fmt.Errorf("copy secret tls.key: %w", err)
-			}
-			pvcFiles["tls.crt"] = secParsed.leafPEM
-			pvcFiles["tls.key"] = secParsed.leafKeyPEM
+	if !pvcHasValidCA && hasSecCAKey && !hasPVCCAKey && hasPVCCA && certMatchesSigner(pvcParsed.caCerts[0], secParsed.caSigner) {
+		probe := map[string][]byte{
+			"ca.crt": pvcParsed.caPEM,
+			"ca.key": secParsed.caKeyPEM,
 		}
-	}
-
-	if !pvcHasValidCA && hasSecCAKey && !hasPVCCAKey && hasPVCCA {
-		pvcParsed, pErr := parseSyncDirStrict(pvcFiles, "pvc")
-		if pErr == nil && len(pvcParsed.caCerts) > 0 && certMatchesSigner(pvcParsed.caCerts[0], secParsed.caSigner) {
+		if c, s, pemBytes, ok := loadValidCAForRenewFromBytes(probe, now, cfg.RenewBefore); ok {
 			if err := writeFileAtomicHandle(pvcHandle, "ca.key", secParsed.caKeyPEM, 0o600); err != nil {
 				return fmt.Errorf("copy secret ca.key: %w", err)
 			}
 			pvcFiles["ca.key"] = secParsed.caKeyPEM
-			caCert, caSigner, caPEM, pvcHasValidCA = loadValidCAForRenewFromBytes(pvcFiles, now, cfg.RenewBefore)
+			hasPVCCAKey = true
+			caCert, caSigner, caPEM, pvcHasValidCA = c, s, pemBytes, true
 		}
 	}
 
-	pvcDNSValid, pvcFullValid = evalLeafValidity(pvcFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
+	if !pvcFullValid && !pvcHasValidCA {
+		if len(secFiles) > 0 {
+			cand, candErr := buildAndValidateSecretCandidate(secParsed, pvcParsed, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
+			if candErr != nil {
+				return candErr
+			}
+			if cand.fullValid {
+				if cand.writeCA {
+					if err := writeFileAtomicHandle(pvcHandle, "ca.crt", cand.caPEM, 0o644); err != nil {
+						return fmt.Errorf("copy secret ca.crt: %w", err)
+					}
+					pvcFiles["ca.crt"] = cand.caPEM
+				}
+				if err := writeFileAtomicHandle(pvcHandle, "tls.crt", cand.leafPEM, 0o644); err != nil {
+					return fmt.Errorf("copy secret tls.crt: %w", err)
+				}
+				if err := writeFileAtomicHandle(pvcHandle, "tls.key", cand.leafKeyPEM, 0o600); err != nil {
+					return fmt.Errorf("copy secret tls.key: %w", err)
+				}
+				pvcFiles["tls.crt"] = cand.leafPEM
+				pvcFiles["tls.key"] = cand.leafKeyPEM
+				if len(cand.caKeyPEM) > 0 {
+					if err := writeFileAtomicHandle(pvcHandle, "ca.key", cand.caKeyPEM, 0o600); err != nil {
+						return fmt.Errorf("copy secret ca.key: %w", err)
+					}
+					pvcFiles["ca.key"] = cand.caKeyPEM
+				} else if hasPVCCAKey && !bytes.Equal(pvcParsed.caPEM, cand.caPEM) {
+					if err := unlinkManagedFileStrict(pvcHandle, "ca.key"); err != nil {
+						return fmt.Errorf("remove stale pvc ca.key: %w", err)
+					}
+					delete(pvcFiles, "ca.key")
+				}
+				pvcFullValid = true
+			} else if cand.hasValidCA {
+				if err := writeFileAtomicHandle(pvcHandle, "ca.crt", cand.caPEM, 0o644); err != nil {
+					return fmt.Errorf("copy secret ca.crt: %w", err)
+				}
+				if err := writeFileAtomicHandle(pvcHandle, "ca.key", cand.caKeyPEM, 0o600); err != nil {
+					return fmt.Errorf("copy secret ca.key: %w", err)
+				}
+				pvcFiles["ca.crt"] = cand.caPEM
+				pvcFiles["ca.key"] = cand.caKeyPEM
+				caCert, caSigner, caPEM, pvcHasValidCA = cand.caCert, cand.caSigner, cand.caPEM, true
+			} else {
+				return fmt.Errorf("%w: secret bundle is not valid for current renewal window or NodeIP %q and provides no usable ca.key", ErrCAKeyRequiredForReissue, strings.TrimSpace(cfg.NodeIP))
+			}
+		} else if !pvcEmpty {
+			return fmt.Errorf("%w: existing PVC TLS material cannot be reissued without ca.key or a valid replacement secret", ErrCAKeyRequiredForReissue)
+		}
+	}
+
 	if !pvcFullValid {
 		if !pvcHasValidCA {
-			if pvcDNSValid {
-				return fmt.Errorf("%w: existing leaf certificate lacks NodeIP %q", ErrCAKeyRequiredForReissue, strings.TrimSpace(cfg.NodeIP))
+			if !pvcEmpty {
+				return fmt.Errorf("%w: refusing to generate new CA over existing PVC material", ErrCAKeyRequiredForReissue)
 			}
 			caCert, caSigner, caPEM, err = createSyncCAHandle(pvcHandle, now)
 			if err != nil {
@@ -1423,7 +1520,7 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := evalLeafValidity(finalPVCFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP); !ok {
+	if !evalLeafValidity(finalPVCFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP) {
 		return errors.New("pvc tls bundle failed final verification before publish")
 	}
 
@@ -1689,41 +1786,41 @@ func leafMatchesNodeIP(leaf *x509.Certificate, nodeIP string) bool {
 	return leaf.VerifyHostname(want) == nil
 }
 
-func evalLeafValidity(files map[string][]byte, now time.Time, renewBefore time.Duration, verifyHostname, nodeIP string) (bool, bool) {
+func evalLeafValidity(files map[string][]byte, now time.Time, renewBefore time.Duration, verifyHostname, nodeIP string) bool {
 	tlsRaw := files["tls.crt"]
 	keyRaw := files["tls.key"]
 	caRaw := files["ca.crt"]
 	if len(tlsRaw) == 0 || len(keyRaw) == 0 || len(caRaw) == 0 {
-		return false, false
+		return false
 	}
 	caCerts, _, err := parseStrictCertChainPEMBytes(caRaw)
 	if err != nil || len(caCerts) == 0 {
-		return false, false
+		return false
 	}
 	for _, c := range caCerts {
 		if !c.IsCA {
-			return false, false
+			return false
 		}
 	}
 	ca := caCerts[0]
 	if !now.Add(renewBefore).Before(ca.NotAfter) || now.Before(ca.NotBefore) {
-		return false, false
+		return false
 	}
 	leafCerts, _, err := parseStrictCertChainPEMBytes(tlsRaw)
 	if err != nil || len(leafCerts) == 0 {
-		return false, false
+		return false
 	}
 	leaf := leafCerts[0]
 	if leaf.IsCA || !now.Add(renewBefore).Before(leaf.NotAfter) || now.Before(leaf.NotBefore) {
-		return false, false
+		return false
 	}
 	signer, _, err := parseStrictPrivateKeySignerBytes(keyRaw)
 	if err != nil || !certMatchesSigner(leaf, signer) {
-		return false, false
+		return false
 	}
 	for _, c := range caCerts {
 		if publicKeysEqual(signer.Public(), c.PublicKey) {
-			return false, false
+			return false
 		}
 	}
 	roots := x509.NewCertPool()
@@ -1741,9 +1838,9 @@ func evalLeafValidity(files map[string][]byte, now time.Time, renewBefore time.D
 		CurrentTime:   now,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}); err != nil {
-		return false, false
+		return false
 	}
-	return true, leafMatchesNodeIP(leaf, nodeIP)
+	return leafMatchesNodeIP(leaf, nodeIP)
 }
 
 func createSyncCAHandle(pvcHandle *dirHandle, now time.Time) (*x509.Certificate, crypto.Signer, []byte, error) {
