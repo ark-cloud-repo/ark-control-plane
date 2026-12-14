@@ -30,16 +30,28 @@ type Store struct {
 	plugins           map[string]*arkv1.PluginManifest
 	activities        []*arkv1.ActivityEvent
 
-	ipMu    sync.Mutex
-	ipLocks map[string]string
+	ipMu                 sync.Mutex
+	ipLocks              map[string]string
+	ipPendingTokens      map[string]uint64
+	ipHandoffHoldCount   map[string]int
+	ipDeferredReleases   map[string]string
+	ipProtectEpoch       uint64
+	nextIPToken          uint64
+	activeBatchIPChecker func(ip string) bool
 
 	broker *Broker
+}
+
+type topologySub struct {
+	tenantID string
+	vpcID    string
+	ch       chan *arkv1.WatchTopologyResponse
 }
 
 type Broker struct {
 	mu           sync.Mutex
 	workloadSubs map[uint64]chan *arkv1.WatchWorkloadsResponse
-	topologySubs map[uint64]chan *arkv1.WatchTopologyResponse
+	topologySubs map[uint64]topologySub
 	storageSubs  map[uint64]chan *arkv1.WatchStorageResponse
 	activitySubs map[uint64]chan *arkv1.WatchActivitiesResponse
 	pluginSubs   map[uint64]chan *arkv1.WatchPluginsResponse
@@ -50,7 +62,7 @@ type Broker struct {
 func newBroker() *Broker {
 	return &Broker{
 		workloadSubs: make(map[uint64]chan *arkv1.WatchWorkloadsResponse),
-		topologySubs: make(map[uint64]chan *arkv1.WatchTopologyResponse),
+		topologySubs: make(map[uint64]topologySub),
 		storageSubs:  make(map[uint64]chan *arkv1.WatchStorageResponse),
 		activitySubs: make(map[uint64]chan *arkv1.WatchActivitiesResponse),
 		pluginSubs:   make(map[uint64]chan *arkv1.WatchPluginsResponse),
@@ -60,17 +72,20 @@ func newBroker() *Broker {
 
 func NewStore(singleNode bool) *Store {
 	return &Store{
-		singleNodeCluster: singleNode,
-		workloads:         make(map[string]*arkv1.Workload),
-		vpcs:              make(map[string]*arkv1.Vpc),
-		subnets:           make(map[string]*arkv1.Subnet),
-		volumes:           make(map[string]*arkv1.Volume),
-		snapshots:         make(map[string]*arkv1.VolumeSnapshot),
-		pools:             make(map[string]*arkv1.StoragePool),
-		nodes:             make(map[string]*arkv1.Node),
-		plugins:           make(map[string]*arkv1.PluginManifest),
-		ipLocks:           make(map[string]string),
-		broker:            newBroker(),
+		singleNodeCluster:  singleNode,
+		workloads:          make(map[string]*arkv1.Workload),
+		vpcs:               make(map[string]*arkv1.Vpc),
+		subnets:            make(map[string]*arkv1.Subnet),
+		volumes:            make(map[string]*arkv1.Volume),
+		snapshots:          make(map[string]*arkv1.VolumeSnapshot),
+		pools:              make(map[string]*arkv1.StoragePool),
+		nodes:              make(map[string]*arkv1.Node),
+		plugins:            make(map[string]*arkv1.PluginManifest),
+		ipLocks:            make(map[string]string),
+		ipPendingTokens:    make(map[string]uint64),
+		ipHandoffHoldCount: make(map[string]int),
+		ipDeferredReleases: make(map[string]string),
+		broker:             newBroker(),
 	}
 }
 
@@ -92,11 +107,46 @@ func (s *Store) ReserveIP(ip, owner string) error {
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
+	if s.ipPendingTokens[ip] != 0 {
+		return fmt.Errorf("ip %s already reserved by in-flight batch", ip)
+	}
 	if existing, ok := s.ipLocks[ip]; ok && existing != owner {
 		return fmt.Errorf("ip %s already allocated to %s", ip, existing)
 	}
 	s.ipLocks[ip] = owner
+	if s.ipDeferredReleases != nil {
+		delete(s.ipDeferredReleases, ip)
+	}
 	return nil
+}
+
+func (s *Store) SetActiveBatchIPChecker(fn func(ip string) bool) {
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	s.activeBatchIPChecker = fn
+}
+
+func (s *Store) hasActiveBatchIPChecker() bool {
+	s.ipMu.Lock()
+	defer s.ipMu.Unlock()
+	return s.activeBatchIPChecker != nil
+}
+
+func (s *Store) isIPProtectedLocked(ip string) bool {
+	return s.ipPendingTokens[ip] != 0 || s.ipHandoffHoldCount[ip] > 0
+}
+
+func (s *Store) deferIPReleaseLocked(ip, owner string) {
+	curOwner, ok := s.ipLocks[ip]
+	if !ok {
+		return
+	}
+	if owner == "" || curOwner == owner {
+		if s.ipDeferredReleases == nil {
+			s.ipDeferredReleases = make(map[string]string)
+		}
+		s.ipDeferredReleases[ip] = curOwner
+	}
 }
 
 func (s *Store) ReleaseIP(ip, owner string) {
@@ -105,8 +155,157 @@ func (s *Store) ReleaseIP(ip, owner string) {
 	}
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
+	if s.isIPProtectedLocked(ip) {
+		s.deferIPReleaseLocked(ip, owner)
+		return
+	}
 	if owner == "" || s.ipLocks[ip] == owner {
 		delete(s.ipLocks, ip)
+		if s.ipDeferredReleases != nil {
+			delete(s.ipDeferredReleases, ip)
+		}
+	}
+}
+
+func (s *Store) FlushDeferredIPReleases(isProtected func(ip string) bool) {
+	s.ipMu.Lock()
+	if len(s.ipDeferredReleases) == 0 {
+		s.ipMu.Unlock()
+		return
+	}
+	epoch := s.ipProtectEpoch
+	check := make(map[string]string, len(s.ipDeferredReleases))
+	for ip, deferredOwner := range s.ipDeferredReleases {
+		curOwner, ok := s.ipLocks[ip]
+		if !ok || curOwner != deferredOwner {
+			delete(s.ipDeferredReleases, ip)
+			continue
+		}
+		if !s.isIPProtectedLocked(ip) {
+			check[ip] = deferredOwner
+		}
+	}
+	s.ipMu.Unlock()
+	if len(check) == 0 {
+		return
+	}
+	for {
+		toDelete := make(map[string]string, len(check))
+		for ip, deferredOwner := range check {
+			if isProtected == nil || !isProtected(ip) {
+				toDelete[ip] = deferredOwner
+			}
+		}
+		if len(toDelete) == 0 {
+			return
+		}
+		s.ipMu.Lock()
+		if s.ipProtectEpoch == epoch {
+			for ip, deferredOwner := range toDelete {
+				if s.isIPProtectedLocked(ip) {
+					continue
+				}
+				if s.ipDeferredReleases[ip] == deferredOwner && s.ipLocks[ip] == deferredOwner {
+					delete(s.ipLocks, ip)
+					delete(s.ipDeferredReleases, ip)
+				}
+			}
+			s.ipMu.Unlock()
+			return
+		}
+		epoch = s.ipProtectEpoch
+		retry := make(map[string]string, len(toDelete))
+		for ip, deferredOwner := range toDelete {
+			if s.isIPProtectedLocked(ip) {
+				continue
+			}
+			if s.ipDeferredReleases[ip] == deferredOwner && s.ipLocks[ip] == deferredOwner {
+				retry[ip] = deferredOwner
+			}
+		}
+		s.ipMu.Unlock()
+		if len(retry) == 0 {
+			return
+		}
+		check = retry
+	}
+}
+
+func (s *Store) ReleaseObservedPriorIP(ownerID, ip string) {
+	s.ReleaseIP(ip, ownerID)
+}
+
+func (s *Store) ReleaseObservedWorkloadIPs(ownerID, name string) {
+	s.ReleaseUnprotectedWorkloadIPs(ownerID, name, nil)
+}
+
+func (s *Store) ReleaseUnprotectedWorkloadIPs(ownerID, name string, isProtected func(ip string) bool) {
+	if ownerID == "" && name == "" {
+		return
+	}
+	s.ipMu.Lock()
+	var candidates []string
+	for ip, lockedOwner := range s.ipLocks {
+		if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+			candidates = append(candidates, ip)
+		}
+	}
+	if len(candidates) == 0 {
+		s.ipMu.Unlock()
+		return
+	}
+	epoch := s.ipProtectEpoch
+	var check []string
+	for _, ip := range candidates {
+		if !s.isIPProtectedLocked(ip) {
+			check = append(check, ip)
+		}
+	}
+	s.ipMu.Unlock()
+	if len(check) == 0 {
+		return
+	}
+	for {
+		var toDelete []string
+		for _, ip := range check {
+			if isProtected == nil || !isProtected(ip) {
+				toDelete = append(toDelete, ip)
+			}
+		}
+		if len(toDelete) == 0 {
+			return
+		}
+		s.ipMu.Lock()
+		if s.ipProtectEpoch == epoch {
+			for _, ip := range toDelete {
+				if s.isIPProtectedLocked(ip) {
+					continue
+				}
+				if lockedOwner, ok := s.ipLocks[ip]; ok {
+					if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+						delete(s.ipLocks, ip)
+					}
+				}
+			}
+			s.ipMu.Unlock()
+			return
+		}
+		epoch = s.ipProtectEpoch
+		var retry []string
+		for _, ip := range toDelete {
+			if lockedOwner, ok := s.ipLocks[ip]; ok {
+				if (ownerID != "" && lockedOwner == ownerID) || (name != "" && lockedOwner == name) {
+					if !s.isIPProtectedLocked(ip) {
+						retry = append(retry, ip)
+					}
+				}
+			}
+		}
+		s.ipMu.Unlock()
+		if len(retry) == 0 {
+			return
+		}
+		check = retry
 	}
 }
 
@@ -117,8 +316,17 @@ func (s *Store) ReleaseIPsByOwner(owner string) {
 	s.ipMu.Lock()
 	defer s.ipMu.Unlock()
 	for ip, lockedOwner := range s.ipLocks {
+		if s.isIPProtectedLocked(ip) {
+			if lockedOwner == owner {
+				s.deferIPReleaseLocked(ip, owner)
+			}
+			continue
+		}
 		if lockedOwner == owner {
 			delete(s.ipLocks, ip)
+			if s.ipDeferredReleases != nil {
+				delete(s.ipDeferredReleases, ip)
+			}
 		}
 	}
 }
@@ -174,14 +382,23 @@ func (s *Store) GetWorkload(tenant, id string) (*arkv1.Workload, bool) {
 
 func (s *Store) UpsertWorkload(w *arkv1.Workload) {
 	clone := proto.Clone(w).(*arkv1.Workload)
+	var prevVpcID string
 	s.mu.Lock()
+	if prev, ok := s.workloads[clone.Id]; ok && prev != nil && prev.Relations != nil {
+		prevVpcID = prev.Relations.VpcId
+	}
 	s.workloads[clone.Id] = clone
 	s.recomputeSubnetCountsLocked()
 	s.recomputeNodeCountsLocked()
 	s.mu.Unlock()
 	s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, clone, "")
+	var curVpcID string
 	if clone.Relations != nil {
-		s.PublishTopology(clone.TenantId, clone.Relations.VpcId)
+		curVpcID = clone.Relations.VpcId
+		s.PublishTopology(clone.TenantId, curVpcID)
+	}
+	if prevVpcID != "" && prevVpcID != curVpcID {
+		s.PublishTopology(clone.TenantId, prevVpcID)
 	}
 }
 
@@ -195,8 +412,6 @@ func (s *Store) DeleteWorkload(id string) bool {
 	}
 	s.mu.Unlock()
 	if ok {
-		s.ReleaseIPsByOwner(w.Id)
-		s.ReleaseIPsByOwner(w.Name)
 		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, w.Id)
 		if w.Relations != nil {
 			s.PublishTopology(w.TenantId, w.Relations.VpcId)
@@ -531,9 +746,11 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				"vni": fmt.Sprintf("%d", v.Vni),
 				"mtu": fmt.Sprintf("%d", v.Mtu),
 			},
+			Relations: &arkv1.ResourceRelations{VpcId: v.Id},
 		})
 	}
 	includedSubnets := make(map[string]bool)
+	subnetByID := make(map[string]*arkv1.Subnet)
 	for _, sub := range s.subnets {
 		if tenant != "" && sub.TenantId != tenant {
 			continue
@@ -542,6 +759,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			continue
 		}
 		includedSubnets[sub.Id] = true
+		subnetByID[sub.Id] = sub
 		topo.Nodes = append(topo.Nodes, &arkv1.TopologyNode{
 			Id:            sub.Id,
 			Kind:          "subnet",
@@ -553,6 +771,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				"vlan": fmt.Sprintf("%d", sub.VlanId),
 				"nat":  fmt.Sprintf("%v", sub.NatOutgoing),
 			},
+			Relations: &arkv1.ResourceRelations{VpcId: sub.VpcId, SubnetId: sub.Id},
 		})
 		if includedVpcs[sub.VpcId] {
 			topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
@@ -560,6 +779,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 				SourceId: sub.VpcId,
 				TargetId: sub.Id,
 				Label:    fmt.Sprintf("VLAN %d", sub.VlanId),
+				VlanId:   sub.VlanId,
 			})
 		}
 	}
@@ -582,11 +802,19 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			}
 			if includedSubnets[nic.SubnetId] {
 				connected = true
+				vlan := nic.VlanId
+				if vlan == 0 {
+					if sub, ok := subnetByID[nic.SubnetId]; ok {
+						vlan = sub.VlanId
+					}
+				}
 				topo.Edges = append(topo.Edges, &arkv1.TopologyEdge{
 					Id:       fmt.Sprintf("edge-%s-%s-%s", nic.SubnetId, w.Id, nic.NicName),
 					SourceId: nic.SubnetId,
 					TargetId: w.Id,
 					Label:    nic.IpAddress,
+					NicName:  nic.NicName,
+					VlanId:   vlan,
 				})
 			}
 		}
@@ -604,6 +832,7 @@ func (s *Store) BuildTopology(tenant, vpcID string) *arkv1.NetworkTopology {
 			PrimaryAddr:   primaryIP,
 			SecondaryAddr: floatingIP,
 			Status:        w.Status.String(),
+			Relations:     w.Relations,
 		})
 	}
 	sort.Slice(topo.Nodes, func(i, j int) bool { return topo.Nodes[i].Id < topo.Nodes[j].Id })
@@ -648,12 +877,22 @@ func (s *Store) PublishWorkload(evType arkv1.WatchEventType, w *arkv1.Workload, 
 	}
 }
 
-func (s *Store) SubscribeTopology(ctx context.Context) <-chan *arkv1.WatchTopologyResponse {
+type topologyScope struct {
+	tenantID string
+	vpcID    string
+}
+
+func (s *Store) SubscribeTopology(ctx context.Context, tenantID, vpcID string) <-chan *arkv1.WatchTopologyResponse {
 	ch := make(chan *arkv1.WatchTopologyResponse, 64)
+	sub := topologySub{
+		tenantID: strings.TrimSpace(tenantID),
+		vpcID:    strings.TrimSpace(vpcID),
+		ch:       ch,
+	}
 	s.broker.mu.Lock()
 	s.broker.nextID++
 	id := s.broker.nextID
-	s.broker.topologySubs[id] = ch
+	s.broker.topologySubs[id] = sub
 	s.broker.mu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -666,13 +905,43 @@ func (s *Store) SubscribeTopology(ctx context.Context) <-chan *arkv1.WatchTopolo
 }
 
 func (s *Store) PublishTopology(tenantID, vpcID string) {
-	topo := s.BuildTopology(tenantID, vpcID)
-	msg := &arkv1.WatchTopologyResponse{Topology: topo}
+	changedTenant := strings.TrimSpace(tenantID)
+	changedVPC := strings.TrimSpace(vpcID)
+
+	s.broker.mu.Lock()
+	scopes := make(map[topologyScope]struct{})
+	for _, sub := range s.broker.topologySubs {
+		if sub.tenantID != "" && changedTenant != "" && sub.tenantID != changedTenant {
+			continue
+		}
+		if sub.vpcID != "" && changedVPC != "" && sub.vpcID != changedVPC {
+			continue
+		}
+		scopes[topologyScope{tenantID: sub.tenantID, vpcID: sub.vpcID}] = struct{}{}
+	}
+	s.broker.mu.Unlock()
+
+	if len(scopes) == 0 {
+		return
+	}
+
+	built := make(map[topologyScope]*arkv1.WatchTopologyResponse, len(scopes))
+	for sc := range scopes {
+		built[sc] = &arkv1.WatchTopologyResponse{
+			Topology: s.BuildTopology(sc.tenantID, sc.vpcID),
+		}
+	}
+
 	s.broker.mu.Lock()
 	defer s.broker.mu.Unlock()
-	for _, ch := range s.broker.topologySubs {
+	for _, sub := range s.broker.topologySubs {
+		sc := topologyScope{tenantID: sub.tenantID, vpcID: sub.vpcID}
+		msg, ok := built[sc]
+		if !ok {
+			continue
+		}
 		select {
-		case ch <- msg:
+		case sub.ch <- msg:
 		default:
 		}
 	}
@@ -1225,15 +1494,16 @@ func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
 		subnetID = w.Relations.SubnetId
 	}
 	return map[string]any{
-		"id":         w.Id,
-		"vcpu":       w.Spec.Vcpu,
-		"memory_mib": w.Spec.MemoryMib,
-		"image_ref":  w.Spec.ImageRef,
-		"node_name":  w.NodeName,
-		"vpc_id":     vpcID,
-		"subnet_id":  subnetID,
-		"nics":       nics,
-		"volumes":    vols,
+		"id":          w.Id,
+		"vcpu":        w.Spec.Vcpu,
+		"memory_mib":  w.Spec.MemoryMib,
+		"image_ref":   w.Spec.ImageRef,
+		"gpu_profile": w.Spec.GpuProfile,
+		"node_name":   w.NodeName,
+		"vpc_id":      vpcID,
+		"subnet_id":   subnetID,
+		"nics":        nics,
+		"volumes":     vols,
 	}
 }
 
@@ -1343,6 +1613,10 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	s.PublishTopology(DefaultTenant, "")
 }
 
+func WorkloadFromDocument(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+	return workloadFromDoc(doc, id, prev, rev)
+}
+
 func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
 	kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
 	if doc.Kind == "Pod" {
@@ -1396,11 +1670,12 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 		StatusDetail: "Healthy",
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:      uint32(asUint64(doc.Spec["vcpu"])),
-			MemoryMib: asUint64(doc.Spec["memory_mib"]),
-			ImageRef:  asString(doc.Spec["image_ref"]),
-			Nics:      nics,
-			Volumes:   vols,
+			Vcpu:       uint32(asUint64(doc.Spec["vcpu"])),
+			MemoryMib:  asUint64(doc.Spec["memory_mib"]),
+			ImageRef:   asString(doc.Spec["image_ref"]),
+			GpuProfile: asString(doc.Spec["gpu_profile"]),
+			Nics:       nics,
+			Volumes:    vols,
 		},
 		Telemetry: telemetry,
 		Revision:  rev,

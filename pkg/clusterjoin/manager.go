@@ -326,9 +326,9 @@ type talosDiskSelector struct {
 }
 
 type talosNetwork struct {
-	Hostname    string               `yaml:"hostname"`
-	Interfaces  []talosNetInterface  `yaml:"interfaces"`
-	Nameservers []string             `yaml:"nameservers,omitempty"`
+	Hostname    string              `yaml:"hostname"`
+	Interfaces  []talosNetInterface `yaml:"interfaces"`
+	Nameservers []string            `yaml:"nameservers,omitempty"`
 }
 
 type talosNetInterface struct {
@@ -387,12 +387,12 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 		v := true
 		allowScheduling = &v
 		labels = map[string]string{
-			"ark.cloud/role-controller":     "true",
-			"ark.cloud/role-network-gw":     "true",
-			"ark.cloud/role-compute":        "true",
-			"ark.cloud/role-storage":        "true",
+			"ark.cloud/role-controller":      "true",
+			"ark.cloud/role-network-gw":      "true",
+			"ark.cloud/role-compute":         "true",
+			"ark.cloud/role-storage":         "true",
 			"node-role.kubernetes.io/worker": "",
-			"kube-ovn/role":                 "master",
+			"kube-ovn/role":                  "master",
 		}
 	case arkv1.NodeJoinRole_NODE_JOIN_ROLE_MASTER_ONLY:
 		machineType = "controlplane"
@@ -406,8 +406,8 @@ func buildTalosMachineConfig(role arkv1.NodeJoinRole, req JoinExchangeRequest, c
 	default:
 		machineType = "worker"
 		labels = map[string]string{
-			"ark.cloud/role-compute":       "true",
-			"ark.cloud/role-storage":       "true",
+			"ark.cloud/role-compute":         "true",
+			"ark.cloud/role-storage":         "true",
 			"node-role.kubernetes.io/worker": "",
 		}
 	}
