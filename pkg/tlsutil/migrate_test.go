@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -824,6 +825,176 @@ func TestMigrateLegacyTLS(t *testing.T) {
 		}
 	})
 
+	t.Run("aborts when parent dir sync fails on create and retry until parent sync succeeds", func(t *testing.T) {
+		for _, precreateParent := range []bool{false, true} {
+			name := "nested-missing-parent"
+			if precreateParent {
+				name = "preexisting-parent"
+			}
+			t.Run(name, func(t *testing.T) {
+				tmp := t.TempDir()
+				legacyDir := filepath.Join(tmp, "legacy", "tls")
+				parentDir := filepath.Join(tmp, "ca-pvc")
+				caPVCDir := filepath.Join(parentDir, "tls")
+				_ = os.MkdirAll(legacyDir, 0o700)
+				if precreateParent {
+					_ = os.MkdirAll(parentDir, 0o700)
+				}
+
+				caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+				expected := map[string][]byte{
+					"ca.crt":  caPEM,
+					"ca.key":  caKeyPEM,
+					"tls.crt": chainPEM,
+					"tls.key": keyPEM,
+				}
+				for fname, raw := range expected {
+					mode := os.FileMode(0o644)
+					if strings.HasSuffix(fname, ".key") {
+						mode = 0o600
+					}
+					_ = os.WriteFile(filepath.Join(legacyDir, fname), raw, mode)
+				}
+
+				failParent := true
+				origSyncDir := syncDirFD
+				syncDirFD = func(fd int, dir string) error {
+					if failParent && filepath.Clean(dir) == filepath.Clean(parentDir) {
+						return syscall.EINVAL
+					}
+					return origSyncDir(fd, dir)
+				}
+				t.Cleanup(func() { syncDirFD = origSyncDir })
+
+				cfg := LegacyMigrateConfig{
+					LegacyDir: legacyDir,
+					PVCDir:    caPVCDir,
+					TargetUID: os.Geteuid(),
+					TargetGID: os.Getegid(),
+				}
+				if err := MigrateLegacyTLS(cfg); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("run 1 expected syscall.EINVAL, got %v", err)
+				}
+				if _, statErr := os.Stat(caPVCDir); !precreateParent {
+					if _, pErr := os.Stat(parentDir); pErr != nil {
+						t.Fatalf("expected parent dir %s to exist after Mkdirat before sync error: %v", parentDir, pErr)
+					}
+				} else if statErr != nil {
+					t.Fatalf("expected target dir %s to exist after Mkdirat before sync error: %v", caPVCDir, statErr)
+				}
+				for fname, want := range expected {
+					got, rErr := os.ReadFile(filepath.Join(legacyDir, fname))
+					if rErr != nil || !bytes.Equal(got, want) {
+						t.Fatalf("run 1 altered legacy %s: err=%v", fname, rErr)
+					}
+				}
+
+				if err := MigrateLegacyTLS(cfg); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("run 2 retry expected syscall.EINVAL, got %v", err)
+				}
+				for fname, want := range expected {
+					got, rErr := os.ReadFile(filepath.Join(legacyDir, fname))
+					if rErr != nil || !bytes.Equal(got, want) {
+						t.Fatalf("run 2 retry altered legacy %s: err=%v", fname, rErr)
+					}
+				}
+
+				failParent = false
+				if err := MigrateLegacyTLS(cfg); err != nil {
+					t.Fatalf("run 3 after parent sync recovered: %v", err)
+				}
+				for fname, want := range expected {
+					got, rErr := os.ReadFile(filepath.Join(caPVCDir, fname))
+					if rErr != nil || !bytes.Equal(got, want) {
+						t.Fatalf("target %s mismatch after recovery: err=%v", fname, rErr)
+					}
+					if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); !errors.Is(sErr, os.ErrNotExist) {
+						t.Fatalf("legacy %s must be removed after recovery, err=%v", fname, sErr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("aborts when grandparent dir sync fails on nested creation and retry until grandparent sync succeeds", func(t *testing.T) {
+		tmp := t.TempDir()
+		legacyDir := filepath.Join(tmp, "legacy", "tls")
+		parentDir := filepath.Join(tmp, "ca-pvc")
+		caPVCDir := filepath.Join(parentDir, "tls")
+		_ = os.MkdirAll(legacyDir, 0o700)
+
+		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		expected := map[string][]byte{
+			"ca.crt":  caPEM,
+			"ca.key":  caKeyPEM,
+			"tls.crt": chainPEM,
+			"tls.key": keyPEM,
+		}
+		for fname, raw := range expected {
+			mode := os.FileMode(0o644)
+			if strings.HasSuffix(fname, ".key") {
+				mode = 0o600
+			}
+			_ = os.WriteFile(filepath.Join(legacyDir, fname), raw, mode)
+		}
+
+		failGrandparent := true
+		origSyncDir := syncDirFD
+		syncDirFD = func(fd int, dir string) error {
+			if failGrandparent && filepath.Clean(dir) == filepath.Clean(tmp) {
+				return syscall.EINVAL
+			}
+			return origSyncDir(fd, dir)
+		}
+		t.Cleanup(func() { syncDirFD = origSyncDir })
+
+		cfg := LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+		}
+		if err := MigrateLegacyTLS(cfg); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("run 1 expected syscall.EINVAL on grandparent, got %v", err)
+		}
+		if _, sErr := os.Stat(parentDir); sErr != nil {
+			t.Fatalf("expected parentDir %s to exist after run 1: %v", parentDir, sErr)
+		}
+		for fname, want := range expected {
+			got, rErr := os.ReadFile(filepath.Join(legacyDir, fname))
+			if rErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("run 1 altered legacy %s: err=%v", fname, rErr)
+			}
+		}
+
+		if err := MigrateLegacyTLS(cfg); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("run 2 retry expected syscall.EINVAL on grandparent, got %v", err)
+		}
+		if _, sErr := os.Stat(caPVCDir); sErr != nil {
+			t.Fatalf("expected caPVCDir %s to exist after run 2: %v", caPVCDir, sErr)
+		}
+		for fname, want := range expected {
+			got, rErr := os.ReadFile(filepath.Join(legacyDir, fname))
+			if rErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("run 2 altered legacy %s: err=%v", fname, rErr)
+			}
+		}
+
+		failGrandparent = false
+		if err := MigrateLegacyTLS(cfg); err != nil {
+			t.Fatalf("run 3 after grandparent sync recovered: %v", err)
+		}
+		for fname, want := range expected {
+			got, rErr := os.ReadFile(filepath.Join(caPVCDir, fname))
+			if rErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("target %s mismatch after grandparent recovery: err=%v", fname, rErr)
+			}
+			if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); !errors.Is(sErr, os.ErrNotExist) {
+				t.Fatalf("legacy %s must be removed after grandparent recovery, err=%v", fname, sErr)
+			}
+		}
+	})
+
 	t.Run("rejects symlinked LegacyDir or PVCDir pointing to unrelated dirs in both directions", func(t *testing.T) {
 		writeBundle := func(t *testing.T, dir string) map[string]struct {
 			data []byte
@@ -1107,45 +1278,419 @@ func TestMigrateLegacyTLS(t *testing.T) {
 	})
 
 	t.Run("rejects mixed PEM in legacy material preserving both sides", func(t *testing.T) {
-		tmp := t.TempDir()
-		legacyDir := filepath.Join(tmp, "legacy")
-		caPVCDir := filepath.Join(tmp, "ca-pvc")
-		_ = os.MkdirAll(legacyDir, 0o700)
+		stripPEMEnd := func(raw []byte) []byte {
+			lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+			if len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], "-----END ") {
+				lines = lines[:len(lines)-1]
+			}
+			return []byte(strings.Join(lines, "\n") + "\n")
+		}
+		replacePEMEnd := func(raw []byte, newEnd string) []byte {
+			lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+			if len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], "-----END ") {
+				lines[len(lines)-1] = newEnd
+			}
+			return []byte(strings.Join(lines, "\n") + "\n")
+		}
+		assertFilesAndModes := func(t *testing.T, dir string, want map[string]struct {
+			data []byte
+			mode os.FileMode
+		}) {
+			t.Helper()
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("readdir %s: %v", dir, err)
+			}
+			if len(entries) != len(want) {
+				t.Fatalf("%s entry count = %d, want %d", dir, len(entries), len(want))
+			}
+			for name, spec := range want {
+				p := filepath.Join(dir, name)
+				info, sErr := os.Stat(p)
+				if sErr != nil {
+					t.Fatalf("stat %s/%s: %v", dir, name, sErr)
+				}
+				if info.Mode().Perm() != spec.mode {
+					t.Fatalf("%s/%s mode = %o, want %o", dir, name, info.Mode().Perm(), spec.mode)
+				}
+				got, rErr := os.ReadFile(p)
+				if rErr != nil || !bytes.Equal(got, spec.data) {
+					t.Fatalf("legacy %s altered on mixed PEM rejection: err=%v", name, rErr)
+				}
+			}
+		}
 
 		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
-		_, rogueKeyPEM, _, _ := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
-		mixedCA := append(append([]byte(nil), caPEM...), rogueKeyPEM...)
-		expected := map[string][]byte{
-			"ca.crt":  mixedCA,
-			"ca.key":  caKeyPEM,
-			"tls.crt": chainPEM,
-			"tls.key": keyPEM,
-		}
-		for name, raw := range expected {
-			mode := os.FileMode(0o644)
-			if strings.HasSuffix(name, ".key") {
-				mode = 0o600
+		_, rogueKeyPEM, _, rogueLeafKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		unclosedCAKey := stripPEMEnd(caKeyPEM)
+		unclosedRogueKey := stripPEMEnd(rogueKeyPEM)
+		unclosedLeafKey := stripPEMEnd(rogueLeafKeyPEM)
+		mismatchedKey := replacePEMEnd(rogueKeyPEM, "-----END CERTIFICATE-----")
+		trailingUnclosedKey := []byte("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n")
+
+		cases := []struct {
+			name  string
+			files map[string]struct {
+				data []byte
+				mode os.FileMode
 			}
-			_ = os.WriteFile(filepath.Join(legacyDir, name), raw, mode)
+		}{
+			{
+				name: "full closed rogue key appended to ca.crt",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: append(append([]byte(nil), caPEM...), rogueKeyPEM...), mode: 0o644},
+					"ca.key":  {data: caKeyPEM, mode: 0o600},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
+			{
+				name: "keyless ca.crt prefixed with unclosed CA private key block",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: append(append([]byte(nil), unclosedCAKey...), caPEM...), mode: 0o644},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
+			{
+				name: "full tls.key prefixed with unclosed private key block",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: caPEM, mode: 0o644},
+					"ca.key":  {data: caKeyPEM, mode: 0o600},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: append(append([]byte(nil), unclosedLeafKey...), keyPEM...), mode: 0o600},
+				},
+			},
+			{
+				name: "full tls.crt prefixed with unclosed private key block",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: caPEM, mode: 0o644},
+					"ca.key":  {data: caKeyPEM, mode: 0o600},
+					"tls.crt": {data: append(append([]byte(nil), unclosedRogueKey...), chainPEM...), mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
+			{
+				name: "full ca.key prefixed with unclosed private key block",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: caPEM, mode: 0o644},
+					"ca.key":  {data: append(append([]byte(nil), unclosedRogueKey...), caKeyPEM...), mode: 0o600},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
+			{
+				name: "trailing unclosed BEGIN PRIVATE KEY block after valid ca.crt",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: append(append([]byte(nil), caPEM...), trailingUnclosedKey...), mode: 0o644},
+					"ca.key":  {data: caKeyPEM, mode: 0o600},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
+			{
+				name: "trailing unclosed BEGIN PRIVATE KEY block after valid tls.key",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: caPEM, mode: 0o644},
+					"ca.key":  {data: caKeyPEM, mode: 0o600},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: append(append([]byte(nil), keyPEM...), trailingUnclosedKey...), mode: 0o600},
+				},
+			},
+			{
+				name: "mismatched END CERTIFICATE marker on private key preceding valid ca.crt",
+				files: map[string]struct {
+					data []byte
+					mode os.FileMode
+				}{
+					"ca.crt":  {data: append(append([]byte(nil), mismatchedKey...), caPEM...), mode: 0o644},
+					"tls.crt": {data: chainPEM, mode: 0o644},
+					"tls.key": {data: keyPEM, mode: 0o600},
+				},
+			},
 		}
 
-		err := MigrateLegacyTLS(LegacyMigrateConfig{
-			LegacyDir: legacyDir,
-			PVCDir:    caPVCDir,
-			TargetUID: os.Geteuid(),
-			TargetGID: os.Getegid(),
-		})
-		if !errors.Is(err, ErrTLSMigrationConflict) {
-			t.Fatalf("expected ErrTLSMigrationConflict on mixed PEM legacy bundle, got %v", err)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				legacyDir := filepath.Join(tmp, "legacy")
+				caPVCDir := filepath.Join(tmp, "ca-pvc")
+				_ = os.MkdirAll(legacyDir, 0o700)
+				for name, spec := range tc.files {
+					p := filepath.Join(legacyDir, name)
+					_ = os.WriteFile(p, spec.data, spec.mode)
+					_ = os.Chmod(p, spec.mode)
+				}
+				err := MigrateLegacyTLS(LegacyMigrateConfig{
+					LegacyDir: legacyDir,
+					PVCDir:    caPVCDir,
+					TargetUID: os.Geteuid(),
+					TargetGID: os.Getegid(),
+				})
+				if !errors.Is(err, ErrTLSMigrationConflict) {
+					t.Fatalf("expected ErrTLSMigrationConflict on %s, got %v", tc.name, err)
+				}
+				if _, sErr := os.Stat(caPVCDir); !errors.Is(sErr, os.ErrNotExist) {
+					t.Fatalf("caPVCDir must remain absent, got %v", sErr)
+				}
+				assertFilesAndModes(t, legacyDir, tc.files)
+			})
 		}
-		if _, sErr := os.Stat(caPVCDir); !errors.Is(sErr, os.ErrNotExist) {
-			t.Fatalf("caPVCDir must remain absent, got %v", sErr)
-		}
-		for name, want := range expected {
-			got, rErr := os.ReadFile(filepath.Join(legacyDir, name))
-			if rErr != nil || !bytes.Equal(got, want) {
-				t.Fatalf("legacy %s altered on mixed PEM rejection: err=%v", name, rErr)
+
+		t.Run("preserves existing target state when legacy ca.crt has unclosed leading private key block", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			caPVCDir := filepath.Join(tmp, "ca-pvc")
+			_ = os.MkdirAll(legacyDir, 0o700)
+			_ = os.MkdirAll(caPVCDir, 0o700)
+
+			legacyFiles := map[string]struct {
+				data []byte
+				mode os.FileMode
+			}{
+				"ca.crt":  {data: append(append([]byte(nil), unclosedCAKey...), caPEM...), mode: 0o644},
+				"tls.crt": {data: chainPEM, mode: 0o644},
+				"tls.key": {data: keyPEM, mode: 0o600},
 			}
+			for name, spec := range legacyFiles {
+				p := filepath.Join(legacyDir, name)
+				_ = os.WriteFile(p, spec.data, spec.mode)
+				_ = os.Chmod(p, spec.mode)
+			}
+
+			tCaPEM, tCaKeyPEM, tChainPEM, tKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+			targetFiles := map[string]struct {
+				data []byte
+				mode os.FileMode
+			}{
+				"ca.crt":  {data: tCaPEM, mode: 0o644},
+				"ca.key":  {data: tCaKeyPEM, mode: 0o600},
+				"tls.crt": {data: tChainPEM, mode: 0o644},
+				"tls.key": {data: tKeyPEM, mode: 0o600},
+			}
+			for name, spec := range targetFiles {
+				p := filepath.Join(caPVCDir, name)
+				_ = os.WriteFile(p, spec.data, spec.mode)
+				_ = os.Chmod(p, spec.mode)
+			}
+
+			err := MigrateLegacyTLS(LegacyMigrateConfig{
+				LegacyDir: legacyDir,
+				PVCDir:    caPVCDir,
+				TargetUID: os.Geteuid(),
+				TargetGID: os.Getegid(),
+			})
+			if !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict preserving target, got %v", err)
+			}
+			assertFilesAndModes(t, legacyDir, legacyFiles)
+			assertFilesAndModes(t, caPVCDir, targetFiles)
+		})
+	})
+
+	t.Run("aborts before cleanup when legacy file mutates mid-flight and rejects trace baseline mismatch", func(t *testing.T) {
+		seedFullLegacy := func(t *testing.T, legacyDir string) map[string][]byte {
+			t.Helper()
+			_ = os.MkdirAll(legacyDir, 0o700)
+			caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+			files := map[string][]byte{
+				"ca.crt":  caPEM,
+				"ca.key":  caKeyPEM,
+				"tls.crt": chainPEM,
+				"tls.key": keyPEM,
+			}
+			for fname, raw := range files {
+				mode := os.FileMode(0o644)
+				if strings.HasSuffix(fname, ".key") {
+					mode = 0o600
+				}
+				if err := os.WriteFile(filepath.Join(legacyDir, fname), raw, mode); err != nil {
+					t.Fatalf("write legacy %s: %v", fname, err)
+				}
+			}
+			return files
 		}
+
+		t.Run("atomic replace new inode and new bytes during copy", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			caPVCDir := filepath.Join(tmp, "ca-pvc")
+			seedFullLegacy(t, legacyDir)
+			_, _, _, altKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+
+			err := MigrateLegacyTLS(LegacyMigrateConfig{
+				LegacyDir: legacyDir,
+				PVCDir:    caPVCDir,
+				TargetUID: os.Geteuid(),
+				TargetGID: os.Getegid(),
+				afterCopyFile: func(name string) error {
+					if name == "tls.key" {
+						tmpFile := filepath.Join(legacyDir, ".replace-tls.key")
+						if wErr := os.WriteFile(tmpFile, altKeyPEM, 0o600); wErr != nil {
+							return wErr
+						}
+						return os.Rename(tmpFile, filepath.Join(legacyDir, "tls.key"))
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict on mid-copy atomic replace, got %v", err)
+			}
+			for _, fname := range []string{"ca.crt", "ca.key", "tls.crt", "tls.key"} {
+				if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); sErr != nil {
+					t.Fatalf("legacy %s should not be deleted after mid-copy replacement: %v", fname, sErr)
+				}
+			}
+		})
+
+		t.Run("in-place overwrite same inode new bytes during copy", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			caPVCDir := filepath.Join(tmp, "ca-pvc")
+			seedFullLegacy(t, legacyDir)
+			_, _, _, altKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+
+			err := MigrateLegacyTLS(LegacyMigrateConfig{
+				LegacyDir: legacyDir,
+				PVCDir:    caPVCDir,
+				TargetUID: os.Geteuid(),
+				TargetGID: os.Getegid(),
+				afterCopyFile: func(name string) error {
+					if name == "tls.key" {
+						return os.WriteFile(filepath.Join(legacyDir, "tls.key"), altKeyPEM, 0o600)
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict on in-place overwrite, got %v", err)
+			}
+			for _, fname := range []string{"ca.crt", "ca.key", "tls.crt", "tls.key"} {
+				if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); sErr != nil {
+					t.Fatalf("legacy %s should not be deleted after in-place overwrite: %v", fname, sErr)
+				}
+			}
+		})
+
+		t.Run("atomic replace identical bytes new inode during copy", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			caPVCDir := filepath.Join(tmp, "ca-pvc")
+			files := seedFullLegacy(t, legacyDir)
+
+			err := MigrateLegacyTLS(LegacyMigrateConfig{
+				LegacyDir: legacyDir,
+				PVCDir:    caPVCDir,
+				TargetUID: os.Geteuid(),
+				TargetGID: os.Getegid(),
+				afterCopyFile: func(name string) error {
+					if name == "tls.key" {
+						tmpFile := filepath.Join(legacyDir, ".same-bytes-tls.key")
+						if wErr := os.WriteFile(tmpFile, files["tls.key"], 0o600); wErr != nil {
+							return wErr
+						}
+						return os.Rename(tmpFile, filepath.Join(legacyDir, "tls.key"))
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict on identical-bytes new inode replace, got %v", err)
+			}
+			for _, fname := range []string{"ca.crt", "ca.key", "tls.crt", "tls.key"} {
+				if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); sErr != nil {
+					t.Fatalf("legacy %s should not be deleted after inode replace: %v", fname, sErr)
+				}
+			}
+		})
+
+		t.Run("replace tls.key right after removing ca.key stops before deleting replaced tls.key", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			caPVCDir := filepath.Join(tmp, "ca-pvc")
+			seedFullLegacy(t, legacyDir)
+			_, _, _, altKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+
+			err := MigrateLegacyTLS(LegacyMigrateConfig{
+				LegacyDir: legacyDir,
+				PVCDir:    caPVCDir,
+				TargetUID: os.Geteuid(),
+				TargetGID: os.Getegid(),
+				afterRemoveLegacyFile: func(name string) error {
+					if name == "ca.key" {
+						tmpFile := filepath.Join(legacyDir, ".swap-tls.key")
+						if wErr := os.WriteFile(tmpFile, altKeyPEM, 0o600); wErr != nil {
+							return wErr
+						}
+						return os.Rename(tmpFile, filepath.Join(legacyDir, "tls.key"))
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict before unlinking replaced tls.key, got %v", err)
+			}
+			got, rErr := os.ReadFile(filepath.Join(legacyDir, "tls.key"))
+			if rErr != nil || !bytes.Equal(got, altKeyPEM) {
+				t.Fatalf("replaced legacy tls.key must remain untouched, err=%v", rErr)
+			}
+			for _, fname := range []string{"tls.crt", "ca.crt"} {
+				if _, sErr := os.Stat(filepath.Join(legacyDir, fname)); sErr != nil {
+					t.Fatalf("remaining legacy %s must remain after pre-unlink abort: %v", fname, sErr)
+				}
+			}
+		})
+
+		t.Run("classifyMigrationDirHandle returns conflict on baseline hash mismatch or missing baseline key", func(t *testing.T) {
+			tmp := t.TempDir()
+			legacyDir := filepath.Join(tmp, "legacy")
+			files := seedFullLegacy(t, legacyDir)
+			h, ok, err := openDirNoFollow(legacyDir, false, 0)
+			if err != nil || !ok {
+				t.Fatalf("openDirNoFollow legacyDir: ok=%v err=%v", ok, err)
+			}
+			defer h.Close()
+
+			baseline := map[string][32]byte{
+				"ca.crt":  sha256.Sum256(files["ca.crt"]),
+				"ca.key":  sha256.Sum256(files["ca.key"]),
+				"tls.crt": sha256.Sum256(files["tls.crt"]),
+				"tls.key": sha256.Sum256([]byte("other-key")),
+			}
+			if _, err := classifyMigrationDirHandle(h, baseline, false); !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict on baseline mismatch, got %v", err)
+			}
+
+			incompleteBaseline := map[string][32]byte{
+				"ca.crt":  sha256.Sum256(files["ca.crt"]),
+				"ca.key":  sha256.Sum256(files["ca.key"]),
+				"tls.crt": sha256.Sum256(files["tls.crt"]),
+			}
+			if _, err := classifyMigrationDirHandle(h, incompleteBaseline, false); !errors.Is(err, ErrTLSMigrationConflict) {
+				t.Fatalf("expected ErrTLSMigrationConflict when baseline misses legacy file, got %v", err)
+			}
+		})
 	})
 }

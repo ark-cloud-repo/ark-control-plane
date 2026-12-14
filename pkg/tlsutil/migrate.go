@@ -83,13 +83,21 @@ var keylessTLSFiles = []managedTLSFile{
 	{name: "tls.key", tlaKey: "tls_key", mode: 0o600},
 }
 
+type dirAncestor struct {
+	fd   int
+	path string
+}
+
 type dirHandle struct {
-	fd       int
-	parentFD int
-	baseName string
-	path     string
-	dev      uint64
-	ino      uint64
+	fd            int
+	parentFD      int
+	parentPath    string
+	parentSameDev bool
+	baseName      string
+	path          string
+	dev           uint64
+	ino           uint64
+	ancestors     []dirAncestor
 }
 
 func (h *dirHandle) Close() {
@@ -104,6 +112,12 @@ func (h *dirHandle) Close() {
 		_ = unix.Close(h.parentFD)
 		h.parentFD = -1
 	}
+	for _, a := range h.ancestors {
+		if a.fd >= 0 {
+			_ = unix.Close(a.fd)
+		}
+	}
+	h.ancestors = nil
 }
 
 func (h *dirHandle) sameDir(other *dirHandle) bool {
@@ -192,8 +206,27 @@ func openDirNoFollow(dirPath string, create bool, createMode os.FileMode) (*dirH
 	if err != nil {
 		return nil, false, &os.PathError{Op: "open", Path: "/", Err: err}
 	}
+	var curSt unix.Stat_t
+	if fErr := unix.Fstat(curFD, &curSt); fErr != nil {
+		_ = unix.Close(curFD)
+		return nil, false, &os.PathError{Op: "fstat", Path: "/", Err: fErr}
+	}
+	curDev := uint64(curSt.Dev)
+	curPath := "/"
 	parentFD := -1
+	parentPath := ""
+	parentSameDev := false
 	baseName := ""
+	var ancestors []dirAncestor
+	var finalSt unix.Stat_t
+	closeAncestors := func() {
+		for _, a := range ancestors {
+			if a.fd >= 0 {
+				_ = unix.Close(a.fd)
+			}
+		}
+		ancestors = nil
+	}
 	closeCur := func() {
 		if curFD >= 0 {
 			_ = unix.Close(curFD)
@@ -203,6 +236,7 @@ func openDirNoFollow(dirPath string, create bool, createMode os.FileMode) (*dirH
 			_ = unix.Close(parentFD)
 			parentFD = -1
 		}
+		closeAncestors()
 	}
 
 	for i, part := range parts {
@@ -256,34 +290,58 @@ func openDirNoFollow(dirPath string, create bool, createMode os.FileMode) (*dirH
 						return nil, false, &os.PathError{Op: "chmod", Path: prefix, Err: chErr}
 					}
 				}
+				if sErr := syncDirFD(curFD, curPath); sErr != nil {
+					_ = unix.Close(nextFD)
+					closeCur()
+					return nil, false, fmt.Errorf("sync parent dir %s: %w", curPath, sErr)
+				}
 			} else {
 				closeCur()
 				return nil, false, &os.PathError{Op: "open", Path: prefix, Err: openErr}
 			}
 		}
 
+		var nextSt unix.Stat_t
+		if fErr := unix.Fstat(nextFD, &nextSt); fErr != nil {
+			_ = unix.Close(nextFD)
+			closeCur()
+			return nil, false, &os.PathError{Op: "fstat", Path: prefix, Err: fErr}
+		}
+		nextDev := uint64(nextSt.Dev)
+
 		if i == len(parts)-1 {
 			parentFD = curFD
+			parentPath = curPath
+			parentSameDev = (curDev == nextDev)
+			if !parentSameDev {
+				closeAncestors()
+			}
 			baseName = part
 			curFD = nextFD
+			finalSt = nextSt
 		} else {
-			_ = unix.Close(curFD)
+			if curDev == nextDev {
+				ancestors = append(ancestors, dirAncestor{fd: curFD, path: curPath})
+			} else {
+				_ = unix.Close(curFD)
+				closeAncestors()
+			}
 			curFD = nextFD
+			curPath = prefix
+			curDev = nextDev
 		}
 	}
 
-	var st unix.Stat_t
-	if err := unix.Fstat(curFD, &st); err != nil {
-		closeCur()
-		return nil, false, &os.PathError{Op: "fstat", Path: cleanPath, Err: err}
-	}
 	return &dirHandle{
-		fd:       curFD,
-		parentFD: parentFD,
-		baseName: baseName,
-		path:     cleanPath,
-		dev:      uint64(st.Dev),
-		ino:      uint64(st.Ino),
+		fd:            curFD,
+		parentFD:      parentFD,
+		parentPath:    parentPath,
+		parentSameDev: parentSameDev,
+		baseName:      baseName,
+		path:          cleanPath,
+		dev:           uint64(finalSt.Dev),
+		ino:           uint64(finalSt.Ino),
+		ancestors:     ancestors,
 	}, true, nil
 }
 
@@ -292,6 +350,33 @@ func syncDirHandle(h *dirHandle) error {
 		return errors.New("sync dir handle is nil")
 	}
 	return syncDirFD(h.fd, h.path)
+}
+
+func syncDirParents(h *dirHandle) error {
+	if h == nil {
+		return nil
+	}
+	if h.parentSameDev && h.parentFD >= 0 {
+		if err := syncDirFD(h.parentFD, h.parentPath); err != nil {
+			return fmt.Errorf("sync parent dir %s: %w", h.parentPath, err)
+		}
+	}
+	for i := len(h.ancestors) - 1; i >= 0; i-- {
+		a := h.ancestors[i]
+		if a.fd >= 0 {
+			if err := syncDirFD(a.fd, a.path); err != nil {
+				return fmt.Errorf("sync parent dir %s: %w", a.path, err)
+			}
+		}
+	}
+	return nil
+}
+
+func syncDirAndParents(h *dirHandle) error {
+	if err := syncDirHandle(h); err != nil {
+		return err
+	}
+	return syncDirParents(h)
 }
 
 func defaultSyncDirFD(fd int, dir string) error {
@@ -352,7 +437,7 @@ func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
 			if err := normalizeTargetOwnerAndModes(targetHandle, cfg.TargetUID, cfg.TargetGID); err != nil {
 				return err
 			}
-			if err := syncDirHandle(targetHandle); err != nil {
+			if err := syncDirAndParents(targetHandle); err != nil {
 				return fmt.Errorf("sync target pvc tls dir: %w", err)
 			}
 		}
@@ -390,8 +475,13 @@ func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
 		if err != nil {
 			return fmt.Errorf("create target pvc tls dir: %w", err)
 		}
-	} else if err := ensureDirHandleMode(targetHandle, 0o700); err != nil {
-		return fmt.Errorf("prepare target pvc tls dir: %w", err)
+	} else {
+		if err := ensureDirHandleMode(targetHandle, 0o700); err != nil {
+			return fmt.Errorf("prepare target pvc tls dir: %w", err)
+		}
+		if err := syncDirParents(targetHandle); err != nil {
+			return fmt.Errorf("sync target pvc parent dirs: %w", err)
+		}
 	}
 	if legacyHandle.sameDir(targetHandle) {
 		return fmt.Errorf("%w: %s and %s resolve to the same directory", ErrTLSMigrationConflict, cfg.LegacyDir, cfg.PVCDir)
@@ -424,10 +514,10 @@ func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
 	if err := normalizeTargetOwnerAndModes(targetHandle, cfg.TargetUID, cfg.TargetGID); err != nil {
 		return err
 	}
-	if err := syncDirHandle(targetHandle); err != nil {
+	if err := syncDirAndParents(targetHandle); err != nil {
 		return fmt.Errorf("sync target pvc tls dir: %w", err)
 	}
-	if err := verifyMigratedTargetOnDisk(legacyHandle, targetHandle, legacyData, bundleKind, cfg.TargetUID, cfg.TargetGID); err != nil {
+	if err := verifyMigratedTargetOnDisk(legacyHandle, targetHandle, legacyData, legacyStats, bundleKind, cfg.TargetUID, cfg.TargetGID); err != nil {
 		return err
 	}
 	if err := cfg.recordTrace("SyncAndVerifyTarget", nil, "TargetVerified", true, true, legacyHandle, targetHandle); err != nil {
@@ -441,7 +531,7 @@ func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
 		if _, hasLegacy := legacyData[f.name]; !hasLegacy {
 			continue
 		}
-		if err := unlinkManagedFileStrict(legacyHandle, f.name); err != nil {
+		if err := unlinkLegacyManagedFileStrict(legacyHandle, f.name, legacyStats[f.name], legacyData[f.name]); err != nil {
 			return fmt.Errorf("remove legacy %s: %w", f.name, err)
 		}
 		if err := syncDirHandle(legacyHandle); err != nil {
@@ -626,6 +716,82 @@ func unlinkManagedFileStrict(h *dirHandle, name string) error {
 	return nil
 }
 
+func unlinkLegacyManagedFileStrict(h *dirHandle, name string, wantStat unix.Stat_t, wantBytes []byte) error {
+	if h == nil || h.fd < 0 {
+		return nil
+	}
+	fullPath := filepath.Join(h.path, name)
+	fd, err := unix.Openat(h.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		var lst unix.Stat_t
+		if fErr := unix.Fstatat(h.fd, name, &lst, unix.AT_SYMLINK_NOFOLLOW); fErr == nil && (lst.Mode&unix.S_IFMT) == unix.S_IFLNK {
+			return fmt.Errorf("%w: managed file %s is a symlink", ErrTLSMigrationConflict, fullPath)
+		}
+		if errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: legacy %s disappeared before cleanup", ErrTLSMigrationConflict, fullPath)
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return fmt.Errorf("%w: managed file %s is a symlink", ErrTLSMigrationConflict, fullPath)
+		}
+		return &os.PathError{Op: "open", Path: fullPath, Err: err}
+	}
+	var st unix.Stat_t
+	if fErr := unix.Fstat(fd, &st); fErr != nil {
+		_ = unix.Close(fd)
+		return &os.PathError{Op: "fstat", Path: fullPath, Err: fErr}
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%w: managed file %s is not a regular file", ErrTLSMigrationConflict, fullPath)
+	}
+	if st.Nlink != 1 {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%w: managed file %s has %d hardlinks", ErrTLSMigrationConflict, fullPath, st.Nlink)
+	}
+	if uint64(st.Dev) != uint64(wantStat.Dev) || uint64(st.Ino) != uint64(wantStat.Ino) || st.Size != wantStat.Size {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%w: legacy %s changed before unlink", ErrTLSMigrationConflict, fullPath)
+	}
+	file := os.NewFile(uintptr(fd), fullPath)
+	raw, rErr := io.ReadAll(file)
+	closeErr := file.Close()
+	if rErr != nil {
+		return rErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if !bytes.Equal(raw, wantBytes) {
+		return fmt.Errorf("%w: legacy %s content changed before unlink", ErrTLSMigrationConflict, fullPath)
+	}
+	var lst unix.Stat_t
+	if lErr := unix.Fstatat(h.fd, name, &lst, unix.AT_SYMLINK_NOFOLLOW); lErr != nil {
+		if errors.Is(lErr, unix.ENOENT) {
+			return fmt.Errorf("%w: legacy %s disappeared before unlink", ErrTLSMigrationConflict, fullPath)
+		}
+		return &os.PathError{Op: "lstat", Path: fullPath, Err: lErr}
+	}
+	if (lst.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		return fmt.Errorf("%w: managed file %s is a symlink", ErrTLSMigrationConflict, fullPath)
+	}
+	if (lst.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return fmt.Errorf("%w: managed file %s is not a regular file", ErrTLSMigrationConflict, fullPath)
+	}
+	if lst.Nlink != 1 {
+		return fmt.Errorf("%w: managed file %s has %d hardlinks", ErrTLSMigrationConflict, fullPath, lst.Nlink)
+	}
+	if uint64(lst.Dev) != uint64(wantStat.Dev) || uint64(lst.Ino) != uint64(wantStat.Ino) || lst.Size != wantStat.Size {
+		return fmt.Errorf("%w: legacy %s changed before unlink", ErrTLSMigrationConflict, fullPath)
+	}
+	if err := unix.Unlinkat(h.fd, name, 0); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: legacy %s disappeared during unlink", ErrTLSMigrationConflict, fullPath)
+		}
+		return &os.PathError{Op: "unlink", Path: fullPath, Err: err}
+	}
+	return nil
+}
+
 func checkMigrationPreflight(legacyData, targetData map[string][]byte) (string, error) {
 	for _, f := range managedTLSFiles {
 		legBytes, hasLeg := legacyData[f.name]
@@ -733,7 +899,7 @@ func normalizeTargetOwnerAndModes(h *dirHandle, uid, gid int) error {
 	return nil
 }
 
-func verifyMigratedTargetOnDisk(legacyHandle, targetHandle *dirHandle, legacyData map[string][]byte, bundleKind string, uid, gid int) error {
+func verifyMigratedTargetOnDisk(legacyHandle, targetHandle *dirHandle, legacyData map[string][]byte, legacyStats map[string]unix.Stat_t, bundleKind string, uid, gid int) error {
 	if legacyHandle.sameDir(targetHandle) {
 		return fmt.Errorf("%w: legacy and target resolve to the same directory", ErrTLSMigrationConflict)
 	}
@@ -741,11 +907,26 @@ func verifyMigratedTargetOnDisk(legacyHandle, targetHandle *dirHandle, legacyDat
 	if err != nil {
 		return fmt.Errorf("re-read migrated target: %w", err)
 	}
-	_, legStats, err := readManagedTLSFilesFromHandle(legacyHandle)
+	legNow, legNowStats, err := readManagedTLSFilesFromHandle(legacyHandle)
 	if err != nil {
 		return fmt.Errorf("re-read legacy during verify: %w", err)
 	}
-	if err := ensureNoSharedInodes(legStats, tgtStats); err != nil {
+	if len(legNow) != len(legacyData) || len(legNowStats) != len(legacyStats) {
+		return fmt.Errorf("%w: legacy managed file set changed before cleanup", ErrTLSMigrationConflict)
+	}
+	for name, wantBytes := range legacyData {
+		gotBytes, ok := legNow[name]
+		if !ok || !bytes.Equal(gotBytes, wantBytes) {
+			return fmt.Errorf("%w: legacy %s content changed before cleanup", ErrTLSMigrationConflict, name)
+		}
+	}
+	for name, wantSt := range legacyStats {
+		gotSt, ok := legNowStats[name]
+		if !ok || gotSt.Dev != wantSt.Dev || gotSt.Ino != wantSt.Ino || gotSt.Size != wantSt.Size {
+			return fmt.Errorf("%w: legacy %s inode changed before cleanup", ErrTLSMigrationConflict, name)
+		}
+	}
+	if err := ensureNoSharedInodes(legNowStats, tgtStats); err != nil {
 		return err
 	}
 	for name, expected := range legacyData {
@@ -1043,7 +1224,7 @@ func classifyMigrationDirHandle(h *dirHandle, baseline map[string][32]byte, isTa
 		} else if isTarget {
 			state[f.tlaKey] = "B"
 		} else {
-			state[f.tlaKey] = "A"
+			return nil, fmt.Errorf("%w: legacy %s does not match trace baseline", ErrTLSMigrationConflict, f.name)
 		}
 	}
 	return state, nil
@@ -1119,36 +1300,83 @@ func normalizeFDHandleOwnerAndMode(fd int, path string, st *unix.Stat_t, mode os
 	return nil
 }
 
+func decodeStrictPEMBlocks(raw []byte) ([]*pem.Block, error) {
+	lines := bytes.Split(raw, []byte("\n"))
+	var blocks []*pem.Block
+	inBlock := false
+	blockType := ""
+	var wantEnd []byte
+	var blockLines [][]byte
+
+	for _, rawLine := range lines {
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		if !inBlock {
+			if len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			lineNoTrail := bytes.TrimRight(line, " \t")
+			if !bytes.HasPrefix(lineNoTrail, []byte("-----BEGIN ")) || !bytes.HasSuffix(lineNoTrail, []byte("-----")) {
+				return nil, errors.New("unexpected non-PEM content")
+			}
+			bt := string(lineNoTrail[len("-----BEGIN ") : len(lineNoTrail)-len("-----")])
+			if bt == "" || strings.TrimSpace(bt) != bt || strings.Contains(bt, "-----") || strings.ContainsAny(bt, "\r\n") {
+				return nil, errors.New("invalid PEM BEGIN boundary")
+			}
+			inBlock = true
+			blockType = bt
+			wantEnd = []byte("-----END " + bt + "-----")
+			blockLines = [][]byte{lineNoTrail}
+			continue
+		}
+
+		lineNoTrail := bytes.TrimRight(line, " \t")
+		if bytes.Contains(line, []byte("-----BEGIN ")) {
+			return nil, errors.New("nested or unclosed PEM block before matching END")
+		}
+		if bytes.Equal(lineNoTrail, wantEnd) {
+			blockLines = append(blockLines, lineNoTrail)
+			blockBytes := append(bytes.Join(blockLines, []byte("\n")), '\n')
+			blk, rest := pem.Decode(blockBytes)
+			if blk == nil || blk.Type != blockType || len(bytes.TrimSpace(rest)) != 0 || len(blk.Headers) != 0 {
+				return nil, fmt.Errorf("invalid PEM block %q", blockType)
+			}
+			blocks = append(blocks, blk)
+			inBlock = false
+			blockType = ""
+			wantEnd = nil
+			blockLines = nil
+			continue
+		}
+		if bytes.Contains(line, []byte("-----END ")) {
+			return nil, errors.New("unexpected or mismatched PEM END boundary")
+		}
+		blockLines = append(blockLines, line)
+	}
+
+	if inBlock {
+		return nil, fmt.Errorf("unclosed PEM block %q missing END boundary", blockType)
+	}
+	return blocks, nil
+}
+
 func parseStrictCertChainPEMBytes(raw []byte) ([]*x509.Certificate, []byte, error) {
-	var certs []*x509.Certificate
-	rest := raw
-	for len(rest) > 0 {
-		trimmed := bytes.TrimSpace(rest)
-		if len(trimmed) == 0 {
-			break
-		}
-		if !bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) {
-			return nil, nil, errors.New("unexpected non-PEM content in certificate file")
-		}
-		var blk *pem.Block
-		blk, rest = pem.Decode(trimmed)
-		if blk == nil {
-			return nil, nil, errors.New("invalid PEM block in certificate file")
-		}
+	blocks, err := decodeStrictPEMBlocks(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("certificate file: %w", err)
+	}
+	if len(blocks) == 0 {
+		return nil, nil, errors.New("no certificates found in pem")
+	}
+	certs := make([]*x509.Certificate, 0, len(blocks))
+	for _, blk := range blocks {
 		if blk.Type != "CERTIFICATE" {
 			return nil, nil, fmt.Errorf("unexpected PEM block type %q in certificate file", blk.Type)
-		}
-		if len(blk.Headers) != 0 {
-			return nil, nil, errors.New("unexpected PEM headers in certificate file")
 		}
 		cert, err := x509.ParseCertificate(blk.Bytes)
 		if err != nil {
 			return nil, nil, err
 		}
 		certs = append(certs, cert)
-	}
-	if len(certs) == 0 {
-		return nil, nil, errors.New("no certificates found in pem")
 	}
 	var buf bytes.Buffer
 	for _, c := range certs {
@@ -1160,20 +1388,17 @@ func parseStrictCertChainPEMBytes(raw []byte) ([]*x509.Certificate, []byte, erro
 }
 
 func parseStrictPrivateKeySignerBytes(raw []byte) (crypto.Signer, []byte, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || !bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) {
+	blocks, err := decodeStrictPEMBlocks(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid private key pem: %w", err)
+	}
+	if len(blocks) == 0 {
 		return nil, nil, errors.New("invalid private key pem")
 	}
-	blk, rest := pem.Decode(trimmed)
-	if blk == nil {
-		return nil, nil, errors.New("invalid private key pem")
+	if len(blocks) != 1 {
+		return nil, nil, errors.New("unexpected extra PEM block in private key")
 	}
-	if len(bytes.TrimSpace(rest)) != 0 {
-		return nil, nil, errors.New("unexpected trailing data or extra PEM block in private key")
-	}
-	if len(blk.Headers) != 0 {
-		return nil, nil, errors.New("unexpected PEM headers in private key")
-	}
+	blk := blocks[0]
 	var signer crypto.Signer
 	var der []byte
 	switch blk.Type {
