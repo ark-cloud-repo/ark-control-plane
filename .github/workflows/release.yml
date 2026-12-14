@@ -30,14 +30,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ark-cloud-repo/ark-proto
-          ref: ${{ github.event_name == 'pull_request' && '69a7acc21dea083c337ce3a23752dcce96a53b20' || 'main' }}
+          ref: main
           path: ark-proto
 
       - name: Checkout ark-planning
         uses: actions/checkout@v4
         with:
           repository: ark-cloud-repo/ark-planning
-          ref: ${{ github.event_name == 'pull_request' && 'abda0187fa06bff6c7abfd8b3a92310f12886979' || 'main' }}
+          ref: main
           path: ark-planning
 
       - name: Setup Go
@@ -56,6 +56,10 @@ jobs:
       - name: Run exhaustive InformerRuntimeOwnership TLA+ model check
         working-directory: ark-planning/specs/tla
         run: everystate -workers auto -config InformerRuntimeOwnership.cfg InformerRuntimeOwnership.tla
+
+      - name: Run exhaustive UploadPackBudget TLA+ model check
+        working-directory: ark-planning/specs/tla
+        run: everystate -workers auto -config UploadPackBudget.cfg UploadPackBudget.tla
 
       - name: Run unit, K8s fake, plugin & everystate conform tests
         working-directory: ark-control-plane
