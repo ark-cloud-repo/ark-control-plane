@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -21,13 +22,21 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
-var dirOwnedByCurrentUser = defaultDirOwnedByCurrentUser
+var (
+	dirOwnedByCurrentUser = defaultDirOwnedByCurrentUser
+	currentEUID           = os.Geteuid
+	chownPath             = os.Chown
+	statOwnerUIDGID       = defaultStatOwnerUIDGID
+)
+
+var ErrTLSMigrationConflict = errors.New("tls migration target conflicts with legacy material")
 
 type SyncConfig struct {
 	SecretDir      string
@@ -43,10 +52,40 @@ type SyncConfig struct {
 }
 
 type LegacyMigrateConfig struct {
-	LegacyDir string
-	PVCDir    string
-	TargetUID int
-	TargetGID int
+	LegacyDir             string
+	PVCDir                string
+	TargetUID             int
+	TargetGID             int
+	Trace                 *MigrationTraceSession
+	afterCopyFile         func(name string) error
+	afterRemoveLegacyFile func(name string) error
+}
+
+type MigrationTraceSession struct {
+	Recorder *trace.Recorder
+	Baseline map[string][32]byte
+	started  bool
+	phase    string
+}
+
+type managedTLSFile struct {
+	name   string
+	tlaKey string
+	mode   os.FileMode
+}
+
+var managedTLSFiles = []managedTLSFile{
+	{name: "ca.crt", tlaKey: "ca_crt", mode: 0o644},
+	{name: "ca.key", tlaKey: "ca_key", mode: 0o600},
+	{name: "tls.crt", tlaKey: "tls_crt", mode: 0o644},
+	{name: "tls.key", tlaKey: "tls_key", mode: 0o600},
+}
+
+var cleanupOrderTLSFiles = []managedTLSFile{
+	{name: "ca.key", tlaKey: "ca_key", mode: 0o600},
+	{name: "tls.key", tlaKey: "tls_key", mode: 0o600},
+	{name: "tls.crt", tlaKey: "tls_crt", mode: 0o644},
+	{name: "ca.crt", tlaKey: "ca_crt", mode: 0o644},
 }
 
 func (c SyncConfig) withDefaults() SyncConfig {
@@ -86,103 +125,444 @@ func (c LegacyMigrateConfig) withDefaults() LegacyMigrateConfig {
 
 func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
 	cfg = cfg.withDefaults()
-	files := []struct {
-		name string
-		mode os.FileMode
-	}{
-		{name: "ca.crt", mode: 0o644},
-		{name: "ca.key", mode: 0o600},
-		{name: "tls.crt", mode: 0o644},
-		{name: "tls.key", mode: 0o600},
-	}
+	legacyDir := strings.TrimSpace(cfg.LegacyDir)
 
 	pvcInfo, pvcErr := os.Stat(cfg.PVCDir)
 	if pvcErr != nil && !errors.Is(pvcErr, os.ErrNotExist) {
 		return fmt.Errorf("stat target pvc tls dir: %w", pvcErr)
 	}
-	if pvcErr == nil {
-		if !pvcInfo.IsDir() {
-			return fmt.Errorf("%s is not a directory", cfg.PVCDir)
+	if pvcErr == nil && !pvcInfo.IsDir() {
+		return fmt.Errorf("%s is not a directory", cfg.PVCDir)
+	}
+
+	targetData, err := readManagedTLSFiles(cfg.PVCDir)
+	if err != nil {
+		return fmt.Errorf("read target tls dir: %w", err)
+	}
+
+	legacyData := make(map[string][]byte)
+	legacyDirExists := false
+	if legacyDir != "" {
+		legacyInfo, legErr := os.Stat(legacyDir)
+		if legErr != nil && !errors.Is(legErr, os.ErrNotExist) {
+			return fmt.Errorf("stat legacy tls dir: %w", legErr)
 		}
-		if err := normalizeDirOwnerAndMode(cfg.PVCDir, 0o700, cfg.TargetUID, cfg.TargetGID); err != nil {
-			return err
-		}
-		for _, f := range files {
-			dst := filepath.Join(cfg.PVCDir, f.name)
-			ok, err := statNonEmpty(dst)
-			if err != nil {
-				return err
+		if legErr == nil {
+			if !legacyInfo.IsDir() {
+				return fmt.Errorf("legacy tls path %s is not a directory", legacyDir)
 			}
-			if ok {
-				if err := normalizeFileOwnerAndMode(dst, f.mode, cfg.TargetUID, cfg.TargetGID); err != nil {
-					return err
-				}
+			legacyDirExists = true
+			legacyData, err = readManagedTLSFiles(legacyDir)
+			if err != nil {
+				return fmt.Errorf("read legacy tls dir: %w", err)
 			}
 		}
 	}
 
-	legacyDir := strings.TrimSpace(cfg.LegacyDir)
-	if legacyDir == "" {
+	if err := cfg.recordRestartOrInit(legacyDir, cfg.PVCDir, legacyData, targetData); err != nil {
+		return err
+	}
+
+	if len(legacyData) == 0 {
+		if pvcErr == nil {
+			if err := normalizeTargetOwnerAndModes(cfg.PVCDir, cfg.TargetUID, cfg.TargetGID); err != nil {
+				return err
+			}
+			if err := syncDir(cfg.PVCDir); err != nil {
+				return fmt.Errorf("sync target pvc tls dir: %w", err)
+			}
+		}
+		if legacyDirExists {
+			_ = os.Remove(legacyDir)
+		}
+		if cfg.Trace != nil && len(targetData) == len(managedTLSFiles) {
+			if err := cfg.recordTrace("NoopAlreadyMigrated", nil, "Done", false, false, legacyDir, cfg.PVCDir); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	legacyInfo, legErr := os.Stat(legacyDir)
-	if errors.Is(legErr, os.ErrNotExist) {
-		return nil
+
+	if err := checkMigrationPreflight(legacyData, targetData); err != nil {
+		if errors.Is(err, ErrTLSMigrationConflict) {
+			if tErr := cfg.recordTrace("DetectConflict", nil, "ConflictFailed", false, false, legacyDir, cfg.PVCDir); tErr != nil {
+				return tErr
+			}
+		}
+		return err
 	}
-	if legErr != nil {
-		return fmt.Errorf("stat legacy tls dir: %w", legErr)
-	}
-	if !legacyInfo.IsDir() {
-		return fmt.Errorf("legacy tls path %s is not a directory", legacyDir)
+
+	if err := cfg.recordTrace("PreflightPass", nil, "Copying", false, false, legacyDir, cfg.PVCDir); err != nil {
+		return err
 	}
 
 	if err := ensureDirOwnedMode(cfg.PVCDir, 0o700); err != nil {
 		return fmt.Errorf("create target pvc tls dir: %w", err)
 	}
-	if err := normalizeDirOwnerAndMode(cfg.PVCDir, 0o700, cfg.TargetUID, cfg.TargetGID); err != nil {
+
+	for _, f := range managedTLSFiles {
+		srcBytes, hasLegacy := legacyData[f.name]
+		if !hasLegacy {
+			continue
+		}
+		if bytes.Equal(targetData[f.name], srcBytes) {
+			continue
+		}
+		dst := filepath.Join(cfg.PVCDir, f.name)
+		if err := writeFileAtomicMode(dst, srcBytes, f.mode); err != nil {
+			return fmt.Errorf("write migrated %s: %w", f.name, err)
+		}
+		if err := syncDir(cfg.PVCDir); err != nil {
+			return fmt.Errorf("sync target pvc tls dir after %s: %w", f.name, err)
+		}
+		if err := cfg.recordTrace("CopyFile", []any{f.tlaKey}, "Copying", false, false, legacyDir, cfg.PVCDir); err != nil {
+			return err
+		}
+		if cfg.afterCopyFile != nil {
+			if err := cfg.afterCopyFile(f.name); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := normalizeTargetOwnerAndModes(cfg.PVCDir, cfg.TargetUID, cfg.TargetGID); err != nil {
+		return err
+	}
+	if err := syncDir(cfg.PVCDir); err != nil {
+		return fmt.Errorf("sync target pvc tls dir: %w", err)
+	}
+	if err := verifyMigratedTargetOnDisk(cfg.PVCDir, legacyData, cfg.TargetUID, cfg.TargetGID); err != nil {
+		return err
+	}
+	if err := cfg.recordTrace("SyncAndVerifyTarget", nil, "TargetVerified", true, true, legacyDir, cfg.PVCDir); err != nil {
+		return err
+	}
+	if err := cfg.recordTrace("StartCleanup", nil, "CleaningLegacy", true, true, legacyDir, cfg.PVCDir); err != nil {
 		return err
 	}
 
-	for _, f := range files {
-		src := filepath.Join(legacyDir, f.name)
-		dst := filepath.Join(cfg.PVCDir, f.name)
-		srcOK, err := statNonEmpty(src)
-		if err != nil {
-			return err
-		}
-		if !srcOK {
+	for _, f := range cleanupOrderTLSFiles {
+		if _, hasLegacy := legacyData[f.name]; !hasLegacy {
 			continue
 		}
-		dstOK, err := statNonEmpty(dst)
-		if err != nil {
+		src := filepath.Join(legacyDir, f.name)
+		if err := os.Remove(src); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove legacy %s: %w", f.name, err)
+		}
+		if err := syncDir(legacyDir); err != nil {
+			return fmt.Errorf("sync legacy tls dir after %s: %w", f.name, err)
+		}
+		if err := cfg.recordTrace("RemoveLegacyFile", []any{f.tlaKey}, "CleaningLegacy", true, true, legacyDir, cfg.PVCDir); err != nil {
 			return err
 		}
-		if !dstOK {
-			raw, err := os.ReadFile(src)
-			if err != nil {
-				return fmt.Errorf("read legacy %s: %w", f.name, err)
+		if cfg.afterRemoveLegacyFile != nil {
+			if err := cfg.afterRemoveLegacyFile(f.name); err != nil {
+				return err
 			}
-			if err := writeFileAtomicMode(dst, raw, f.mode); err != nil {
-				return fmt.Errorf("write migrated %s: %w", f.name, err)
-			}
-			written, err := os.ReadFile(dst)
-			if err != nil || !bytes.Equal(raw, written) {
-				return fmt.Errorf("verify migrated %s failed: %w", f.name, err)
-			}
-		}
-		if err := normalizeFileOwnerAndMode(dst, f.mode, cfg.TargetUID, cfg.TargetGID); err != nil {
-			return err
 		}
 	}
 
-	for _, name := range []string{"ca.key", "tls.key", "tls.crt", "ca.crt"} {
-		src := filepath.Join(legacyDir, name)
-		if err := os.Remove(src); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove legacy %s: %w", name, err)
+	_ = os.Remove(legacyDir)
+	return cfg.recordTrace("FinishCleanup", nil, "Done", true, true, legacyDir, cfg.PVCDir)
+}
+
+func readManagedTLSFiles(dir string) (map[string][]byte, error) {
+	out := make(map[string][]byte)
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	for _, f := range managedTLSFiles {
+		p := filepath.Join(dir, f.name)
+		ok, err := statNonEmpty(p)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		out[f.name] = raw
+	}
+	return out, nil
+}
+
+func checkMigrationPreflight(legacyData, targetData map[string][]byte) error {
+	for _, f := range managedTLSFiles {
+		legBytes, hasLeg := legacyData[f.name]
+		tgtBytes, hasTgt := targetData[f.name]
+		if hasLeg && hasTgt && !bytes.Equal(legBytes, tgtBytes) {
+			return fmt.Errorf("%w: %s differs between legacy and target", ErrTLSMigrationConflict, f.name)
 		}
 	}
-	_ = os.Remove(legacyDir)
+
+	hasTargetOnly := false
+	for _, f := range managedTLSFiles {
+		if _, hasTgt := targetData[f.name]; hasTgt {
+			if _, hasLeg := legacyData[f.name]; !hasLeg {
+				hasTargetOnly = true
+				break
+			}
+		}
+	}
+	if hasTargetOnly {
+		if len(targetData["ca.crt"]) == 0 || len(targetData["ca.key"]) == 0 {
+			return fmt.Errorf("%w: target contains partial material missing from legacy", ErrTLSMigrationConflict)
+		}
+		if err := verifyBundleBytes(targetData, true); err != nil {
+			return fmt.Errorf("%w: target bundle verification failed: %v", ErrTLSMigrationConflict, err)
+		}
+	}
+
+	merged := make(map[string][]byte, len(managedTLSFiles))
+	for _, f := range managedTLSFiles {
+		if raw, ok := legacyData[f.name]; ok {
+			merged[f.name] = raw
+		} else if raw, ok := targetData[f.name]; ok {
+			merged[f.name] = raw
+		}
+	}
+	if err := verifyBundleBytes(merged, len(merged["ca.key"]) > 0); err != nil {
+		return fmt.Errorf("verify legacy tls bundle before migration: %w", err)
+	}
 	return nil
+}
+
+func normalizeTargetOwnerAndModes(pvcDir string, uid, gid int) error {
+	if err := normalizeOwnerAndMode(pvcDir, 0o700, uid, gid); err != nil {
+		return err
+	}
+	for _, f := range managedTLSFiles {
+		dst := filepath.Join(pvcDir, f.name)
+		ok, err := statNonEmpty(dst)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if err := normalizeOwnerAndMode(dst, f.mode, uid, gid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func verifyMigratedTargetOnDisk(pvcDir string, legacyData map[string][]byte, uid, gid int) error {
+	onDisk, err := readManagedTLSFiles(pvcDir)
+	if err != nil {
+		return fmt.Errorf("re-read migrated target: %w", err)
+	}
+	for name, expected := range legacyData {
+		actual, ok := onDisk[name]
+		if !ok || !bytes.Equal(actual, expected) {
+			return fmt.Errorf("verify migrated %s mismatch on disk", name)
+		}
+	}
+	euid := currentEUID()
+	for _, f := range managedTLSFiles {
+		if _, ok := onDisk[f.name]; !ok {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(pvcDir, f.name))
+		if err != nil {
+			return fmt.Errorf("stat migrated %s: %w", f.name, err)
+		}
+		if (euid == 0 || dirOwnedByCurrentUser(info)) && info.Mode().Perm() != f.mode {
+			return fmt.Errorf("migrated %s mode = %o, want %o", f.name, info.Mode().Perm(), f.mode)
+		}
+		if euid == 0 && uid >= 0 && gid >= 0 {
+			gotUID, gotGID, hasStat := statOwnerUIDGID(info)
+			if hasStat && (gotUID != uid || gotGID != gid) {
+				return fmt.Errorf("migrated %s owner = %d:%d, want %d:%d", f.name, gotUID, gotGID, uid, gid)
+			}
+		}
+	}
+	return verifyBundleBytes(onDisk, len(onDisk["ca.key"]) > 0)
+}
+
+func syncDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) {
+		return syncErr
+	}
+	return closeErr
+}
+
+func verifyBundleBytes(files map[string][]byte, requireCAKey bool) error {
+	caRaw := files["ca.crt"]
+	if len(caRaw) == 0 {
+		return errors.New("missing ca.crt")
+	}
+	caCerts, err := parseCertChainPEMBytes(caRaw)
+	if err != nil {
+		return fmt.Errorf("parse ca.crt: %w", err)
+	}
+	caCert := caCerts[0]
+	if !caCert.IsCA {
+		return errors.New("ca.crt is not a CA certificate")
+	}
+	caKeyRaw := files["ca.key"]
+	if len(caKeyRaw) > 0 || requireCAKey {
+		if len(caKeyRaw) == 0 {
+			return errors.New("missing ca.key")
+		}
+		caSigner, err := parsePrivateKeySignerBytes(caKeyRaw)
+		if err != nil {
+			return fmt.Errorf("parse ca.key: %w", err)
+		}
+		if !certMatchesSigner(caCert, caSigner) {
+			return errors.New("ca.key does not match ca.crt")
+		}
+	}
+	leafRaw := files["tls.crt"]
+	leafKeyRaw := files["tls.key"]
+	if len(leafRaw) == 0 && len(leafKeyRaw) == 0 {
+		return nil
+	}
+	if len(leafRaw) == 0 || len(leafKeyRaw) == 0 {
+		return errors.New("incomplete leaf certificate and key pair")
+	}
+	leafCerts, err := parseCertChainPEMBytes(leafRaw)
+	if err != nil {
+		return fmt.Errorf("parse tls.crt: %w", err)
+	}
+	leaf := leafCerts[0]
+	leafSigner, err := parsePrivateKeySignerBytes(leafKeyRaw)
+	if err != nil {
+		return fmt.Errorf("parse tls.key: %w", err)
+	}
+	if !certMatchesSigner(leaf, leafSigner) {
+		return errors.New("tls.key does not match tls.crt")
+	}
+	roots := x509.NewCertPool()
+	for _, c := range caCerts {
+		roots.AddCert(c)
+	}
+	inters := x509.NewCertPool()
+	for _, c := range leafCerts[1:] {
+		inters.AddCert(c)
+	}
+	verifyAt := leaf.NotBefore.Add(time.Second)
+	if caCert.NotBefore.After(verifyAt) {
+		verifyAt = caCert.NotBefore.Add(time.Second)
+	}
+	if verifyAt.After(leaf.NotAfter) {
+		verifyAt = leaf.NotBefore
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: inters,
+		CurrentTime:   verifyAt,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		return fmt.Errorf("verify tls.crt chain against ca.crt: %w", err)
+	}
+	return nil
+}
+
+func (cfg LegacyMigrateConfig) ensureBaseline(legacyData, targetData map[string][]byte) {
+	if cfg.Trace == nil {
+		return
+	}
+	if len(cfg.Trace.Baseline) == 0 {
+		cfg.Trace.Baseline = make(map[string][32]byte, len(managedTLSFiles))
+		for _, f := range managedTLSFiles {
+			if raw, ok := legacyData[f.name]; ok {
+				cfg.Trace.Baseline[f.name] = sha256.Sum256(raw)
+			} else if raw, ok := targetData[f.name]; ok {
+				cfg.Trace.Baseline[f.name] = sha256.Sum256(raw)
+			}
+		}
+	}
+}
+
+func (cfg LegacyMigrateConfig) recordRestartOrInit(legacyDir, pvcDir string, legacyData, targetData map[string][]byte) error {
+	if cfg.Trace == nil || cfg.Trace.Recorder == nil {
+		return nil
+	}
+	cfg.ensureBaseline(legacyData, targetData)
+	if !cfg.Trace.started {
+		cfg.Trace.started = true
+		return cfg.recordTrace("", nil, "Idle", false, false, legacyDir, pvcDir)
+	}
+	switch cfg.Trace.phase {
+	case "Done":
+		return cfg.recordTrace("IdempotentRestart", nil, "Idle", false, false, legacyDir, pvcDir)
+	case "Copying", "TargetVerified", "CleaningLegacy", "ConflictFailed":
+		return cfg.recordTrace("CrashAndRestart", nil, "Idle", false, false, legacyDir, pvcDir)
+	default:
+		return nil
+	}
+}
+
+func (cfg LegacyMigrateConfig) recordTrace(action string, params any, phase string, dirSynced, verified bool, legacyDir, pvcDir string) error {
+	if cfg.Trace == nil || cfg.Trace.Recorder == nil {
+		return nil
+	}
+	legState, err := classifyMigrationDir(legacyDir, cfg.Trace.Baseline, false)
+	if err != nil {
+		return err
+	}
+	tgtState, err := classifyMigrationDir(pvcDir, cfg.Trace.Baseline, true)
+	if err != nil {
+		return err
+	}
+	cfg.Trace.phase = phase
+	return cfg.Trace.Recorder.Record(trace.Observation{
+		Action: action,
+		Params: params,
+		State: map[string]any{
+			"phase":           phase,
+			"legacy":          legState,
+			"target":          tgtState,
+			"targetDirSynced": dirSynced,
+			"targetVerified":  verified,
+		},
+	})
+}
+
+func classifyMigrationDir(dir string, baseline map[string][32]byte, isTarget bool) (map[string]string, error) {
+	files, err := readManagedTLSFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	state := make(map[string]string, len(managedTLSFiles))
+	for _, f := range managedTLSFiles {
+		raw, ok := files[f.name]
+		if !ok {
+			state[f.tlaKey] = "Absent"
+			continue
+		}
+		want, hasWant := baseline[f.name]
+		if hasWant && sha256.Sum256(raw) == want {
+			state[f.tlaKey] = "A"
+		} else if isTarget {
+			state[f.tlaKey] = "B"
+		} else {
+			state[f.tlaKey] = "A"
+		}
+	}
+	return state, nil
 }
 
 func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
@@ -353,15 +733,26 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	return nil
 }
 
+func defaultStatOwnerUIDGID(info os.FileInfo) (int, int, bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false
+	}
+	return int(st.Uid), int(st.Gid), true
+}
+
 func defaultDirOwnedByCurrentUser(info os.FileInfo) bool {
 	if info == nil {
 		return false
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
+	uid, _, ok := defaultStatOwnerUIDGID(info)
+	if !ok {
 		return true
 	}
-	return int(st.Uid) == os.Geteuid()
+	return uid == currentEUID()
 }
 
 func ensureDirOwnedMode(path string, mode os.FileMode) error {
@@ -389,37 +780,30 @@ func ensureDirOwnedMode(path string, mode os.FileMode) error {
 	return nil
 }
 
-func normalizeDirOwnerAndMode(path string, mode os.FileMode, uid, gid int) error {
-	if os.Geteuid() == 0 && uid >= 0 && gid >= 0 {
-		if err := os.Chown(path, uid, gid); err != nil {
-			return fmt.Errorf("chown %s: %w", path, err)
-		}
-	}
+func normalizeOwnerAndMode(path string, mode os.FileMode, uid, gid int) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", path, err)
 	}
-	if dirOwnedByCurrentUser(info) && info.Mode().Perm() != mode {
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
+	euid := currentEUID()
+	ownedOrRoot := euid == 0 || dirOwnedByCurrentUser(info)
+	if euid == 0 && uid >= 0 && gid >= 0 {
+		curUID, curGID, ok := statOwnerUIDGID(info)
+		if !ok || curUID != uid || curGID != gid {
+			if err := chownPath(path, uid, gid); err != nil {
+				return fmt.Errorf("chown %s: %w", path, err)
+			}
 		}
 	}
-	return nil
-}
-
-func normalizeFileOwnerAndMode(path string, mode os.FileMode, uid, gid int) error {
-	if os.Geteuid() == 0 && uid >= 0 && gid >= 0 {
-		if err := os.Chown(path, uid, gid); err != nil {
-			return fmt.Errorf("chown %s: %w", path, err)
+	if ownedOrRoot {
+		afterInfo, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", path, err)
 		}
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", path, err)
-	}
-	if dirOwnedByCurrentUser(info) && info.Mode().Perm() != mode {
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
+		if afterInfo.Mode().Perm() != mode {
+			if err := os.Chmod(path, mode); err != nil {
+				return fmt.Errorf("chmod %s: %w", path, err)
+			}
 		}
 	}
 	return nil
@@ -487,6 +871,14 @@ func readCertChainPEM(path string) ([]*x509.Certificate, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	certs, err := parseCertChainPEMBytes(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return certs, raw, nil
+}
+
+func parseCertChainPEMBytes(raw []byte) ([]*x509.Certificate, error) {
 	var certs []*x509.Certificate
 	rest := raw
 	for len(rest) > 0 {
@@ -500,14 +892,14 @@ func readCertChainPEM(path string) ([]*x509.Certificate, []byte, error) {
 		}
 		cert, err := x509.ParseCertificate(blk.Bytes)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		certs = append(certs, cert)
 	}
 	if len(certs) == 0 {
-		return nil, nil, errors.New("no certificates found in pem")
+		return nil, errors.New("no certificates found in pem")
 	}
-	return certs, raw, nil
+	return certs, nil
 }
 
 func readPrivateKeySigner(path string) (crypto.Signer, []byte, error) {
@@ -515,23 +907,31 @@ func readPrivateKeySigner(path string) (crypto.Signer, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	signer, err := parsePrivateKeySignerBytes(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return signer, raw, nil
+}
+
+func parsePrivateKeySignerBytes(raw []byte) (crypto.Signer, error) {
 	blk, _ := pem.Decode(raw)
 	if blk == nil {
-		return nil, nil, errors.New("invalid private key pem")
+		return nil, errors.New("invalid private key pem")
 	}
 	if k, err := x509.ParseECPrivateKey(blk.Bytes); err == nil {
-		return k, raw, nil
+		return k, nil
 	}
 	if k, err := x509.ParsePKCS8PrivateKey(blk.Bytes); err == nil {
 		if signer, ok := k.(crypto.Signer); ok {
-			return signer, raw, nil
+			return signer, nil
 		}
-		return nil, nil, errors.New("pkcs8 private key does not implement crypto.Signer")
+		return nil, errors.New("pkcs8 private key does not implement crypto.Signer")
 	}
 	if k, err := x509.ParsePKCS1PrivateKey(blk.Bytes); err == nil {
-		return k, raw, nil
+		return k, nil
 	}
-	return nil, nil, errors.New("unsupported private key format")
+	return nil, errors.New("unsupported private key format")
 }
 
 func certMatchesSigner(cert *x509.Certificate, signer crypto.Signer) bool {

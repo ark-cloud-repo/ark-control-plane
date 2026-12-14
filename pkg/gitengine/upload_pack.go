@@ -25,16 +25,19 @@ import (
 )
 
 const (
-	maxUploadPackBodyBytes     = 16 * 1024 * 1024
-	maxUploadPackObjects       = 50000
-	maxUploadPackUnpackedBytes = 16 * 1024 * 1024
-	maxUploadPackPktLineLen    = 65520
+	maxConcurrentUploadPack         = 2
+	maxUploadPackBodyBytes          = 4 * 1024 * 1024
+	maxUploadPackObjects            = 50000
+	maxUploadPackUnpackedBytes      = 8 * 1024 * 1024
+	maxUploadPackTotalSnapshotBytes = 12 * 1024 * 1024
+	maxUploadPackPktLineLen         = 65520
 )
 
 var (
-	errUploadPackTooLarge = errors.New("upload-pack body exceeds limit")
-	errUploadPackBusy     = errors.New("upload-pack concurrency limit reached")
-	errUploadPackCanceled = errors.New("upload-pack request canceled")
+	errUploadPackTooLarge  = errors.New("upload-pack body exceeds limit")
+	errUploadPackBusy      = errors.New("upload-pack concurrency limit reached")
+	errUploadPackCanceled  = errors.New("upload-pack request canceled")
+	errUploadPackMemBudget = errors.New("upload-pack memory budget exceeded")
 )
 
 type uploadPackParsedReq struct {
@@ -51,7 +54,11 @@ func (e *Engine) acquireUploadPackSlot(ctx context.Context) (func(), error) {
 	if e.uploadPackSem == nil {
 		return func() {}, nil
 	}
-	timer := time.NewTimer(5 * time.Second)
+	wait := e.uploadPackWaitTimeout
+	if wait <= 0 {
+		wait = 5 * time.Second
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case e.uploadPackSem <- struct{}{}:
@@ -61,6 +68,39 @@ func (e *Engine) acquireUploadPackSlot(ctx context.Context) (func(), error) {
 	case <-timer.C:
 		return nil, errUploadPackBusy
 	}
+}
+
+func (e *Engine) uploadPackSnapshotLimit() int64 {
+	if e != nil && e.uploadPackMemBudget > 0 {
+		return e.uploadPackMemBudget
+	}
+	return maxUploadPackTotalSnapshotBytes
+}
+
+func (e *Engine) reserveUploadPackSnapshotBytes(delta int64) error {
+	if e == nil || delta <= 0 {
+		return nil
+	}
+	limit := e.uploadPackSnapshotLimit()
+	e.uploadPackMemMu.Lock()
+	defer e.uploadPackMemMu.Unlock()
+	if e.uploadPackSnapshotUsed+delta > limit {
+		return fmt.Errorf("%w: %d/%d bytes", errUploadPackMemBudget, e.uploadPackSnapshotUsed+delta, limit)
+	}
+	e.uploadPackSnapshotUsed += delta
+	return nil
+}
+
+func (e *Engine) releaseUploadPackSnapshotBytes(delta int64) {
+	if e == nil || delta <= 0 {
+		return
+	}
+	e.uploadPackMemMu.Lock()
+	e.uploadPackSnapshotUsed -= delta
+	if e.uploadPackSnapshotUsed < 0 {
+		e.uploadPackSnapshotUsed = 0
+	}
+	e.uploadPackMemMu.Unlock()
 }
 
 func (e *Engine) handleUploadPackInfoRefs(w http.ResponseWriter) {
@@ -137,6 +177,17 @@ func buildAdvRefsLocked(sto storer.EncodedObjectStorer) (*packp.AdvRefs, error) 
 
 func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	release, err := e.acquireUploadPackSlot(ctx)
+	if err != nil {
+		if errors.Is(err, errUploadPackCanceled) {
+			return
+		}
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
+
 	body, err := readUploadPackBody(r)
 	if err != nil {
 		if errors.Is(err, errUploadPackTooLarge) {
@@ -151,17 +202,6 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	release, err := e.acquireUploadPackSlot(ctx)
-	if err != nil {
-		if errors.Is(err, errUploadPackCanceled) {
-			return
-		}
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	defer release()
 
 	e.mu.RLock()
 	locked := true
@@ -226,6 +266,7 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	sendPack := req.HasDone || (len(common) > 0 && req.Caps["multi_ack_detailed"] && req.Caps["no-done"])
 	var objs []plumbing.Hash
 	var snap *memory.Storage
+	var releaseSnap func()
 	if sendPack {
 		haveCommits, haveObjs, haveErr := collectClientHaveObjectsLocked(ctx, e.repo.Storer, common, req.ClientShallows)
 		if haveErr != nil {
@@ -251,15 +292,21 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var snapErr error
-		snap, snapErr = snapshotObjectsLocked(ctx, e.repo.Storer, objs)
+		snap, releaseSnap, snapErr = e.snapshotObjectsLocked(ctx, e.repo.Storer, objs)
 		if snapErr != nil {
 			unlock()
 			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
 				return
 			}
+			if errors.Is(snapErr, errUploadPackMemBudget) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, snapErr.Error(), http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, snapErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		defer releaseSnap()
 	}
 	unlock()
 
@@ -825,50 +872,75 @@ func collectTreeObjectsLocked(
 	return nil
 }
 
-func snapshotObjectsLocked(ctx context.Context, src storer.EncodedObjectStorer, objs []plumbing.Hash) (*memory.Storage, error) {
+func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedObjectStorer, objs []plumbing.Hash) (*memory.Storage, func(), error) {
 	snap := memory.NewStorage()
 	var totalBytes int64
+	var reserved int64
+	release := func() {
+		if reserved > 0 {
+			e.releaseUploadPackSnapshotBytes(reserved)
+			reserved = 0
+		}
+	}
 	for _, h := range objs {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			release()
+			return nil, nil, ctxErr
 		}
 		obj, err := src.EncodedObject(plumbing.AnyObject, h)
 		if err != nil {
-			return nil, err
+			release()
+			return nil, nil, err
 		}
-		totalBytes += obj.Size()
+		sz := obj.Size()
+		if sz < 0 {
+			sz = 0
+		}
+		totalBytes += sz
 		if totalBytes > maxUploadPackUnpackedBytes {
-			return nil, fmt.Errorf("upload-pack unpacked object size exceeds %d bytes", maxUploadPackUnpackedBytes)
+			release()
+			return nil, nil, fmt.Errorf("upload-pack unpacked object size exceeds %d bytes", maxUploadPackUnpackedBytes)
 		}
+		if err := e.reserveUploadPackSnapshotBytes(sz); err != nil {
+			release()
+			return nil, nil, err
+		}
+		reserved += sz
 		dstObj := snap.NewEncodedObject()
 		dstObj.SetType(obj.Type())
 		dstObj.SetSize(obj.Size())
 		rc, err := obj.Reader()
 		if err != nil {
-			return nil, err
+			release()
+			return nil, nil, err
 		}
 		wc, err := dstObj.Writer()
 		if err != nil {
 			_ = rc.Close()
-			return nil, err
+			release()
+			return nil, nil, err
 		}
 		_, cpErr := io.Copy(wc, rc)
 		closeW := wc.Close()
 		closeR := rc.Close()
 		if cpErr != nil {
-			return nil, cpErr
+			release()
+			return nil, nil, cpErr
 		}
 		if closeW != nil {
-			return nil, closeW
+			release()
+			return nil, nil, closeW
 		}
 		if closeR != nil {
-			return nil, closeR
+			release()
+			return nil, nil, closeR
 		}
 		if _, err := snap.SetEncodedObject(dstObj); err != nil {
-			return nil, err
+			release()
+			return nil, nil, err
 		}
 	}
-	return snap, nil
+	return snap, release, nil
 }
 
 func encodeShallowUpdate(pe *pktline.Encoder, shallows, unshallows []plumbing.Hash) error {

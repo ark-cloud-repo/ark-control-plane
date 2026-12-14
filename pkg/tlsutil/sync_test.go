@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -449,6 +450,250 @@ func TestSyncTLSAndFluxCA(t *testing.T) {
 		roots.AddCert(ca1Certs[0])
 		if _, err := outLeafCerts[0].Verify(x509.VerifyOptions{Roots: roots, DNSName: "ark-control-plane.ark-system.svc.cluster.local"}); err != nil {
 			t.Fatalf("renewed leaf not signed by PVC CA1: %v", err)
+		}
+	})
+
+	t.Run("MigrateLegacyTLS aborts on target CA conflict without deleting legacy CA A or modifying target CA B", func(t *testing.T) {
+		tmp := t.TempDir()
+		legacyDir := filepath.Join(tmp, "state", "tls")
+		caPVCDir := filepath.Join(tmp, "ca-pvc", "tls")
+		outDir := filepath.Join(tmp, "out-vol", "serving")
+		_ = os.MkdirAll(legacyDir, 0o700)
+		_ = os.MkdirAll(caPVCDir, 0o700)
+
+		caAPEM, caAKeyPEM, chainAPEM, keyAPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.crt"), caAPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.key"), caAKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.crt"), chainAPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.key"), keyAPEM, 0o600)
+
+		_, caBKeyPEM, _, _ := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(caPVCDir, "ca.key"), caBKeyPEM, 0o600)
+
+		err := MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+		})
+		if !errors.Is(err, ErrTLSMigrationConflict) {
+			t.Fatalf("expected ErrTLSMigrationConflict, got %v", err)
+		}
+
+		for name, want := range map[string][]byte{
+			"ca.crt":  caAPEM,
+			"ca.key":  caAKeyPEM,
+			"tls.crt": chainAPEM,
+			"tls.key": keyAPEM,
+		} {
+			got, readErr := os.ReadFile(filepath.Join(legacyDir, name))
+			if readErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("legacy %s altered or deleted on conflict: err=%v eq=%v", name, readErr, bytes.Equal(got, want))
+			}
+		}
+		gotBKey, err := os.ReadFile(filepath.Join(caPVCDir, "ca.key"))
+		if err != nil || !bytes.Equal(gotBKey, caBKeyPEM) {
+			t.Fatalf("target ca.key altered on conflict: err=%v eq=%v", err, bytes.Equal(gotBKey, caBKeyPEM))
+		}
+		if _, err := os.Stat(filepath.Join(caPVCDir, "ca.crt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected target ca.crt created during conflict: %v", err)
+		}
+
+		caCertsA, _, _ := readCertChainPEM(filepath.Join(legacyDir, "ca.crt"))
+		wantFP := CertFingerprintSHA256(caCertsA[0])
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir: filepath.Join(tmp, "missing-sec"),
+			PVCDir:    legacyDir,
+			OutDir:    outDir,
+			Now:       func() time.Time { return time.Now().UTC().Add(70 * 24 * time.Hour) },
+		}); err != nil {
+			t.Fatalf("SyncTLSAndFluxCA after conflict: %v", err)
+		}
+		outCACerts, _, _ := readCertChainPEM(filepath.Join(outDir, "ca.crt"))
+		if gotFP := CertFingerprintSHA256(outCACerts[0]); gotFP != wantFP {
+			t.Fatalf("CA A lost during post-conflict renewal: got %s, want %s", gotFP, wantFP)
+		}
+	})
+
+	t.Run("MigrateLegacyTLS resumes interrupted copy and interrupted cleanup preserving CA", func(t *testing.T) {
+		tmp := t.TempDir()
+		legacyDir := filepath.Join(tmp, "state", "tls")
+		caPVCDir := filepath.Join(tmp, "ca-pvc", "tls")
+		_ = os.MkdirAll(legacyDir, 0o700)
+
+		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.crt"), chainPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.key"), keyPEM, 0o600)
+		caCerts, _, _ := readCertChainPEM(filepath.Join(legacyDir, "ca.crt"))
+		wantFP := CertFingerprintSHA256(caCerts[0])
+
+		copyCrashErr := errors.New("simulated copy crash")
+		err := MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+			afterCopyFile: func(name string) error {
+				if name == "ca.key" {
+					return copyCrashErr
+				}
+				return nil
+			},
+		})
+		if !errors.Is(err, copyCrashErr) {
+			t.Fatalf("expected copyCrashErr, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(legacyDir, "ca.key")); err != nil {
+			t.Fatalf("legacy ca.key must remain after copy crash: %v", err)
+		}
+
+		cleanCrashErr := errors.New("simulated cleanup crash")
+		err = MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+			afterRemoveLegacyFile: func(name string) error {
+				if name == "ca.key" {
+					return cleanCrashErr
+				}
+				return nil
+			},
+		})
+		if !errors.Is(err, cleanCrashErr) {
+			t.Fatalf("expected cleanCrashErr, got %v", err)
+		}
+
+		if err := MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+		}); err != nil {
+			t.Fatalf("resume MigrateLegacyTLS: %v", err)
+		}
+		gotCA, _, _ := readCertChainPEM(filepath.Join(caPVCDir, "ca.crt"))
+		if gotFP := CertFingerprintSHA256(gotCA[0]); gotFP != wantFP {
+			t.Fatalf("CA fingerprint changed after crash recovery: got %s, want %s", gotFP, wantFP)
+		}
+		if _, err := os.Stat(legacyDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected legacy dir removed after completed recovery, err=%v", err)
+		}
+	})
+
+	t.Run("MigrateLegacyTLS root transition normalizes wide target permissions and chowns to target UID/GID", func(t *testing.T) {
+		tmp := t.TempDir()
+		legacyDir := filepath.Join(tmp, "legacy", "tls")
+		caPVCDir := filepath.Join(tmp, "ca-pvc", "tls")
+		_ = os.MkdirAll(caPVCDir, 0o755)
+		_ = os.Chmod(caPVCDir, 0o755)
+
+		caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(caPVCDir, "ca.crt"), caPEM, 0o666)
+		_ = os.WriteFile(filepath.Join(caPVCDir, "ca.key"), caKeyPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(caPVCDir, "tls.crt"), chainPEM, 0o666)
+		_ = os.WriteFile(filepath.Join(caPVCDir, "tls.key"), keyPEM, 0o644)
+		_ = os.Chmod(filepath.Join(caPVCDir, "ca.key"), 0o644)
+		_ = os.Chmod(filepath.Join(caPVCDir, "tls.key"), 0o644)
+
+		owners := make(map[string][2]int)
+		origEUID := currentEUID
+		origChown := chownPath
+		origStatOwner := statOwnerUIDGID
+		currentEUID = func() int { return 0 }
+		chownPath = func(path string, uid, gid int) error {
+			owners[filepath.Clean(path)] = [2]int{uid, gid}
+			return nil
+		}
+		statOwnerUIDGID = func(info os.FileInfo) (int, int, bool) {
+			for k, v := range owners {
+				if strings.HasSuffix(k, "/"+info.Name()) || filepath.Base(k) == info.Name() {
+					return v[0], v[1], true
+				}
+			}
+			return 0, 0, true
+		}
+		t.Cleanup(func() {
+			currentEUID = origEUID
+			chownPath = origChown
+			statOwnerUIDGID = origStatOwner
+		})
+
+		if err := MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: 65532,
+			TargetGID: 65532,
+		}); err != nil {
+			t.Fatalf("MigrateLegacyTLS root perm normalization: %v", err)
+		}
+
+		dirInfo, _ := os.Stat(caPVCDir)
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("caPVCDir mode = %o, want 0700", dirInfo.Mode().Perm())
+		}
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+		}{
+			{"ca.crt", 0o644},
+			{"ca.key", 0o600},
+			{"tls.crt", 0o644},
+			{"tls.key", 0o600},
+		} {
+			p := filepath.Join(caPVCDir, tc.name)
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat %s: %v", tc.name, err)
+			}
+			if info.Mode().Perm() != tc.mode {
+				t.Fatalf("%s mode = %o, want %o", tc.name, info.Mode().Perm(), tc.mode)
+			}
+			if got, ok := owners[filepath.Clean(p)]; !ok || got != [2]int{65532, 65532} {
+				t.Fatalf("%s owner = %v (ok=%v), want 65532:65532", tc.name, got, ok)
+			}
+		}
+		if got, ok := owners[filepath.Clean(caPVCDir)]; !ok || got != [2]int{65532, 65532} {
+			t.Fatalf("caPVCDir owner = %v (ok=%v), want 65532:65532", got, ok)
+		}
+	})
+
+	t.Run("MigrateLegacyTLS preserves expired leaf upgrade and allows SyncTLSAndFluxCA renewal under migrated CA", func(t *testing.T) {
+		tmp := t.TempDir()
+		legacyDir := filepath.Join(tmp, "state", "tls")
+		caPVCDir := filepath.Join(tmp, "ca-pvc", "tls")
+		outDir := filepath.Join(tmp, "out", "serving")
+		_ = os.MkdirAll(legacyDir, 0o700)
+
+		caPEM, caKeyPEM, expChain, expKey := makeTestChain(t, 365*24*time.Hour, 5*24*time.Hour)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.crt"), caPEM, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "ca.key"), caKeyPEM, 0o600)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.crt"), expChain, 0o644)
+		_ = os.WriteFile(filepath.Join(legacyDir, "tls.key"), expKey, 0o600)
+		caCerts, _, _ := readCertChainPEM(filepath.Join(legacyDir, "ca.crt"))
+		wantFP := CertFingerprintSHA256(caCerts[0])
+
+		if err := MigrateLegacyTLS(LegacyMigrateConfig{
+			LegacyDir: legacyDir,
+			PVCDir:    caPVCDir,
+			TargetUID: os.Geteuid(),
+			TargetGID: os.Getegid(),
+		}); err != nil {
+			t.Fatalf("MigrateLegacyTLS expired leaf: %v", err)
+		}
+		if err := SyncTLSAndFluxCA(ctx, SyncConfig{
+			SecretDir: filepath.Join(tmp, "missing-sec"),
+			PVCDir:    caPVCDir,
+			OutDir:    outDir,
+			Now:       func() time.Time { return time.Now().UTC().Add(10 * 24 * time.Hour) },
+		}); err != nil {
+			t.Fatalf("SyncTLSAndFluxCA post-migration renewal: %v", err)
+		}
+		outCA, _, _ := readCertChainPEM(filepath.Join(outDir, "ca.crt"))
+		if gotFP := CertFingerprintSHA256(outCA[0]); gotFP != wantFP {
+			t.Fatalf("CA fingerprint changed on post-migration expired-leaf renewal: got %s, want %s", gotFP, wantFP)
 		}
 	})
 }

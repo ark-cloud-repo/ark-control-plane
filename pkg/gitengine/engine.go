@@ -116,12 +116,16 @@ type trailerPayload struct {
 }
 
 type Engine struct {
-	mu            sync.RWMutex
-	repo          *git.Repository
-	lease         Lease
-	mirror        MirrorFunc
-	nextCommitErr error
-	uploadPackSem chan struct{}
+	mu                     sync.RWMutex
+	repo                   *git.Repository
+	lease                  Lease
+	mirror                 MirrorFunc
+	nextCommitErr          error
+	uploadPackSem          chan struct{}
+	uploadPackMemMu        sync.Mutex
+	uploadPackSnapshotUsed int64
+	uploadPackMemBudget    int64
+	uploadPackWaitTimeout  time.Duration
 }
 
 func OpenBare(dir string, lease Lease) (*Engine, error) {
@@ -138,7 +142,12 @@ func OpenBare(dir string, lease Lease) (*Engine, error) {
 	if err := ensureMainHead(repo); err != nil {
 		return nil, err
 	}
-	return &Engine{repo: repo, lease: lease, uploadPackSem: make(chan struct{}, 4)}, nil
+	return &Engine{
+		repo:                repo,
+		lease:               lease,
+		uploadPackSem:       make(chan struct{}, maxConcurrentUploadPack),
+		uploadPackMemBudget: maxUploadPackTotalSnapshotBytes,
+	}, nil
 }
 
 func NewMemory(lease Lease) (*Engine, error) {
@@ -152,7 +161,12 @@ func NewMemory(lease Lease) (*Engine, error) {
 	if err := ensureMainHead(repo); err != nil {
 		return nil, err
 	}
-	return &Engine{repo: repo, lease: lease, uploadPackSem: make(chan struct{}, 4)}, nil
+	return &Engine{
+		repo:                repo,
+		lease:               lease,
+		uploadPackSem:       make(chan struct{}, maxConcurrentUploadPack),
+		uploadPackMemBudget: maxUploadPackTotalSnapshotBytes,
+	}, nil
 }
 
 func ensureMainHead(repo *git.Repository) error {

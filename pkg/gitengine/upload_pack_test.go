@@ -574,4 +574,127 @@ func TestUploadPackProtocolValidation(t *testing.T) {
 			t.Fatalf("status = %d, want 500, body=%s", resp.StatusCode, fmt.Sprintf("%q", string(respBytes)))
 		}
 	})
+
+	t.Run("concurrency gate rejects before reading request body", func(t *testing.T) {
+		limEng, err := NewMemory(NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		limEng.uploadPackWaitTimeout = 20 * time.Millisecond
+		for i := 0; i < cap(limEng.uploadPackSem); i++ {
+			limEng.uploadPackSem <- struct{}{}
+		}
+		t.Cleanup(func() {
+			for i := 0; i < cap(limEng.uploadPackSem); i++ {
+				select {
+				case <-limEng.uploadPackSem:
+				default:
+				}
+			}
+		})
+
+		limTS := httptest.NewServer(limEng.HTTPHandler())
+		defer limTS.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, limTS.URL+"/git-upload-pack", bytes.NewReader(makePkt("want "+rev2+"\n", "FLUSH", "done\n")))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Retry-After"); got != "1" {
+			t.Fatalf("Retry-After = %q, want 1", got)
+		}
+
+		countingBody := &trackingReadCloser{data: makePkt("want "+rev2+"\n", "FLUSH", "done\n")}
+		recResp := httptestRecorderResponse(limEng, countingBody)
+		if recResp != http.StatusServiceUnavailable {
+			t.Fatalf("direct handler status = %d, want 503", recResp)
+		}
+		if countingBody.reads != 0 {
+			t.Fatalf("expected 0 body reads when concurrency slot full, got %d", countingBody.reads)
+		}
+	})
+
+	t.Run("global snapshot memory budget rejects 503 and releases on completion", func(t *testing.T) {
+		memEng, err := NewMemory(NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		_, _, err = memEng.CommitBundle(
+			context.Background(), "system@ark", "127.0.0.1", "ark-system",
+			"seed", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			[]BundleOp{{Path: "tenants/big.txt", Content: bytes.Repeat([]byte("x"), 4096)}},
+		)
+		if err != nil {
+			t.Fatalf("CommitBundle: %v", err)
+		}
+		head, _ := memEng.HeadRevision()
+		memEng.uploadPackMemBudget = 1024
+
+		memTS := httptest.NewServer(memEng.HTTPHandler())
+		defer memTS.Close()
+
+		resp, err := http.Post(memTS.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+head+"\n", "FLUSH", "done\n")))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503 when snapshot exceeds budget", resp.StatusCode)
+		}
+		if memEng.uploadPackSnapshotUsed != 0 {
+			t.Fatalf("leaked snapshot memory usage: %d", memEng.uploadPackSnapshotUsed)
+		}
+
+		memEng.uploadPackMemBudget = maxUploadPackTotalSnapshotBytes
+		respOK, err := http.Post(memTS.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+head+"\n", "FLUSH", "done\n")))
+		if err != nil {
+			t.Fatalf("POST retry: %v", err)
+		}
+		_ = respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("retry status = %d, want 200", respOK.StatusCode)
+		}
+		if memEng.uploadPackSnapshotUsed != 0 {
+			t.Fatalf("leaked snapshot memory after 200: %d", memEng.uploadPackSnapshotUsed)
+		}
+	})
 }
+
+type trackingReadCloser struct {
+	data  []byte
+	off   int
+	reads int
+}
+
+func (r *trackingReadCloser) Read(p []byte) (int, error) {
+	r.reads++
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	return n, nil
+}
+
+func (r *trackingReadCloser) Close() error { return nil }
+
+func httptestRecorderResponse(eng *Engine, body io.ReadCloser) int {
+	req, _ := http.NewRequest(http.MethodPost, "/internal/git/state.git/git-upload-pack", body)
+	rec := &statusRecorder{header: make(http.Header)}
+	eng.handleUploadPack(rec, req)
+	return rec.status
+}
+
+type statusRecorder struct {
+	header http.Header
+	status int
+}
+
+func (s *statusRecorder) Header() http.Header         { return s.header }
+func (s *statusRecorder) Write(p []byte) (int, error) { return len(p), nil }
+func (s *statusRecorder) WriteHeader(code int)        { s.status = code }
