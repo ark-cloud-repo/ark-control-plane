@@ -11,6 +11,7 @@ import (
 
 type informerTraceAdapter struct {
 	drainMu         sync.Mutex
+	firstErr        error
 	queue           []trace.Observation
 	rec             *trace.Recorder
 	tenant          string
@@ -59,19 +60,19 @@ func (s *ClusterSyncer) flushInformerTrace(a *informerTraceAdapter) error {
 	}
 	a.drainMu.Lock()
 	defer a.drainMu.Unlock()
-	var firstErr error
 	for {
 		s.mu.Lock()
 		if len(a.queue) == 0 {
+			err := a.firstErr
 			s.mu.Unlock()
-			return firstErr
+			return err
 		}
 		batch := a.queue
 		a.queue = nil
 		s.mu.Unlock()
 		for _, obs := range batch {
-			if err := a.rec.Record(obs); err != nil && firstErr == nil {
-				firstErr = err
+			if err := a.rec.Record(obs); err != nil && a.firstErr == nil {
+				a.firstErr = err
 			}
 		}
 	}
@@ -89,6 +90,14 @@ func (s *ClusterSyncer) SetInformerTraceRecorder(rec *trace.Recorder, tenant, vm
 	s.traceAdapter = newInformerTraceAdapter(rec, tenant, vmName, baseTime)
 	s.mu.Unlock()
 	_ = s.flushInformerTrace(prev)
+}
+
+func (s *ClusterSyncer) DetachInformerTraceRecorder() error {
+	s.mu.Lock()
+	prev := s.traceAdapter
+	s.traceAdapter = nil
+	s.mu.Unlock()
+	return s.flushInformerTrace(prev)
 }
 
 func (s *ClusterSyncer) RecordInitialInformerState() error {
