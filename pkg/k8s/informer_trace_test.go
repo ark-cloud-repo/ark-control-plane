@@ -3,6 +3,7 @@ package k8s
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -157,10 +158,46 @@ func TestInformerTraceAdapterVMConform(t *testing.T) {
 	syncer.HandleVMUpsert(vmFatal)
 	syncer.HandleVMDelete(vmFatal)
 	syncer.HandleVMUpsert(vmConformMakeVM("vm-trace-01", "uid-u2", 2, "10.20.9.81", "Running"))
-	syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
-	_ = rec.Close()
+	if err := syncer.DetachInformerTraceRecorder(); err != nil {
+		t.Fatalf("DetachInformerTraceRecorder: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("rec.Close: %v", err)
+	}
+
+	entries := readTraceObservationsFile(t, tracePath)
+	if len(entries) != 7 {
+		t.Fatalf("expected 7 observations, got %d", len(entries))
+	}
+	if gotLast := entries[len(entries)-1].Action; gotLast != "VMUpsert" {
+		t.Fatalf("expected last action VMUpsert, got %q", gotLast)
+	}
 
 	vmConformRunEverystate(t, tracePath)
+}
+
+var errTraceWriteBoom = errors.New("trace write boom")
+
+type failingTraceWriter struct{}
+
+func (failingTraceWriter) Write([]byte) (int, error) {
+	return 0, errTraceWriteBoom
+}
+
+func TestInformerTraceAdapterPropagatesWriteError(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	rec := trace.NewRecorder(failingTraceWriter{})
+
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "prod-core")
+	syncer.SetBatchObserver(&vmConformObserver{})
+	syncer.SetInformerTraceRecorder(rec, "prod-core", "vm-trace-err", t0)
+	syncer.HandleVMUpsert(vmConformMakeVM("vm-trace-err", "uid-u1", 1, "10.20.9.81", "Running"))
+
+	err := syncer.DetachInformerTraceRecorder()
+	if !errors.Is(err, errTraceWriteBoom) {
+		t.Fatalf("expected error %v on DetachInformerTraceRecorder, got %v", errTraceWriteBoom, err)
+	}
 }
 
 func TestInformerTraceAdapterConcurrentVMOrdering(t *testing.T) {
@@ -202,8 +239,12 @@ func TestInformerTraceAdapterConcurrentVMOrdering(t *testing.T) {
 		}()
 		close(start)
 		wg.Wait()
-		syncer.SetInformerTraceRecorder(nil, "", "", time.Time{})
-		_ = rec.Close()
+		if err := syncer.DetachInformerTraceRecorder(); err != nil {
+			t.Fatalf("iter %d DetachInformerTraceRecorder: %v", i, err)
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatalf("iter %d rec.Close: %v", i, err)
+		}
 
 		entries := readTraceObservationsFile(t, tracePath)
 		if len(entries) != 3 {
