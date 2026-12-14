@@ -295,12 +295,17 @@ func TestServerHealthAndCORS(t *testing.T) {
 type capturingDialer struct {
 	mu     sync.Mutex
 	claims *consoleproxy.TicketClaims
+	called chan struct{}
+	once   sync.Once
 }
 
 func (d *capturingDialer) Dial(_ context.Context, claims *consoleproxy.TicketClaims) (io.ReadWriteCloser, error) {
 	d.mu.Lock()
 	d.claims = claims
 	d.mu.Unlock()
+	if d.called != nil {
+		d.once.Do(func() { close(d.called) })
+	}
 	return nil, errors.New("dial stopped")
 }
 
@@ -316,7 +321,7 @@ func TestServerOptionsAuthGitHookAndConsoleIdentity(t *testing.T) {
 	}
 	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
 	upg := upgrade.NewManager(store, eng, nil)
-	dialer := &capturingDialer{}
+	dialer := &capturingDialer{called: make(chan struct{})}
 	proxy := consoleproxy.NewProxyWithOrigins([]byte("test-secret-key-for-ark-console"), store, dialer, []string{"https://console.ark.local"})
 
 	var hookMu sync.Mutex
@@ -412,6 +417,12 @@ func TestServerOptionsAuthGitHookAndConsoleIdentity(t *testing.T) {
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeader)
 	if err != nil {
 		t.Fatalf("WebSocket dial with custom origin: %v", err)
+	}
+	select {
+	case <-dialer.called:
+	case <-time.After(5 * time.Second):
+		_ = conn.Close()
+		t.Fatalf("timed out waiting for console dialer to record ticket claims")
 	}
 	_ = conn.Close()
 
