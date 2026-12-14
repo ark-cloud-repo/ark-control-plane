@@ -3,12 +3,15 @@ package gitengine
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
@@ -17,11 +20,22 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
-	"github.com/go-git/go-git/v5/plumbing/revlist"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/go-git/go-git/v5/storage/memory"
 )
 
-const maxUploadPackBodyBytes = 16 * 1024 * 1024
+const (
+	maxUploadPackBodyBytes     = 16 * 1024 * 1024
+	maxUploadPackObjects       = 50000
+	maxUploadPackUnpackedBytes = 16 * 1024 * 1024
+	maxUploadPackPktLineLen    = 65520
+)
+
+var (
+	errUploadPackTooLarge = errors.New("upload-pack body exceeds limit")
+	errUploadPackBusy     = errors.New("upload-pack concurrency limit reached")
+	errUploadPackCanceled = errors.New("upload-pack request canceled")
+)
 
 type uploadPackParsedReq struct {
 	Wants          []plumbing.Hash
@@ -31,6 +45,22 @@ type uploadPackParsedReq struct {
 	Depth          int
 	HasDepth       bool
 	HasDone        bool
+}
+
+func (e *Engine) acquireUploadPackSlot(ctx context.Context) (func(), error) {
+	if e.uploadPackSem == nil {
+		return func() {}, nil
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case e.uploadPackSem <- struct{}{}:
+		return func() { <-e.uploadPackSem }, nil
+	case <-ctx.Done():
+		return nil, errUploadPackCanceled
+	case <-timer.C:
+		return nil, errUploadPackBusy
+	}
 }
 
 func (e *Engine) handleUploadPackInfoRefs(w http.ResponseWriter) {
@@ -106,8 +136,13 @@ func buildAdvRefsLocked(sto storer.EncodedObjectStorer) (*packp.AdvRefs, error) 
 }
 
 func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	body, err := readUploadPackBody(r)
 	if err != nil {
+		if errors.Is(err, errUploadPackTooLarge) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -117,12 +152,47 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release, err := e.acquireUploadPackSlot(ctx)
+	if err != nil {
+		if errors.Is(err, errUploadPackCanceled) {
+			return
+		}
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
+
 	e.mu.RLock()
-	for _, wantHash := range req.Wants {
-		if _, objErr := e.repo.Storer.EncodedObject(plumbing.AnyObject, wantHash); objErr != nil {
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
 			e.mu.RUnlock()
+		}
+	}
+	defer unlock()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return
+	}
+
+	wantCommits := make([]plumbing.Hash, 0, len(req.Wants))
+	wantTags := make([]plumbing.Hash, 0)
+	seenWantCommit := make(map[plumbing.Hash]bool, len(req.Wants))
+	for _, wantHash := range req.Wants {
+		commitHash, tagHash, wErr := resolveWantTargetLocked(e.repo.Storer, wantHash)
+		if wErr != nil {
+			unlock()
 			http.Error(w, fmt.Sprintf("unknown want object %s", wantHash.String()), http.StatusBadRequest)
 			return
+		}
+		if !seenWantCommit[commitHash] {
+			seenWantCommit[commitHash] = true
+			wantCommits = append(wantCommits, commitHash)
+		}
+		if tagHash != nil {
+			wantTags = append(wantTags, *tagHash)
 		}
 	}
 
@@ -133,7 +203,7 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seenHave[h] = true
-		if err := e.repo.Storer.HasEncodedObject(h); err == nil {
+		if _, err := object.GetCommit(e.repo.Storer, h); err == nil {
 			common = append(common, h)
 		}
 	}
@@ -142,40 +212,63 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	var included map[plumbing.Hash]bool
 	if req.HasDepth {
 		var depthErr error
-		included, shallows, unshallows, depthErr = computeShallowBoundaryLocked(e.repo.Storer, req.Wants, req.ClientShallows, req.Depth)
+		included, shallows, unshallows, depthErr = computeShallowBoundaryLocked(ctx, e.repo.Storer, wantCommits, req.ClientShallows, req.Depth)
 		if depthErr != nil {
-			e.mu.RUnlock()
+			unlock()
+			if errors.Is(depthErr, context.Canceled) || errors.Is(depthErr, context.DeadlineExceeded) {
+				return
+			}
 			http.Error(w, depthErr.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
 
 	sendPack := req.HasDone || (len(common) > 0 && req.Caps["multi_ack_detailed"] && req.Caps["no-done"])
-	var packBuf bytes.Buffer
+	var objs []plumbing.Hash
+	var snap *memory.Storage
 	if sendPack {
-		var objs []plumbing.Hash
+		haveCommits, haveObjs, haveErr := collectClientHaveObjectsLocked(ctx, e.repo.Storer, common, req.ClientShallows)
+		if haveErr != nil {
+			unlock()
+			if errors.Is(haveErr, context.Canceled) || errors.Is(haveErr, context.DeadlineExceeded) {
+				return
+			}
+			http.Error(w, haveErr.Error(), http.StatusInternalServerError)
+			return
+		}
 		var objErr error
 		if req.HasDepth {
-			objs, objErr = collectShallowObjectsLocked(e.repo.Storer, included, req.Wants, common)
+			objs, objErr = collectShallowObjectsLocked(ctx, e.repo.Storer, included, wantTags, haveCommits, haveObjs)
 		} else {
-			objs, objErr = collectFullObjectsLocked(e.repo.Storer, req.Wants, common)
+			objs, objErr = collectFullObjectsLocked(ctx, e.repo.Storer, wantCommits, wantTags, haveCommits, haveObjs)
 		}
 		if objErr != nil {
-			e.mu.RUnlock()
+			unlock()
+			if errors.Is(objErr, context.Canceled) || errors.Is(objErr, context.DeadlineExceeded) {
+				return
+			}
 			http.Error(w, objErr.Error(), http.StatusInternalServerError)
 			return
 		}
-		enc := packfile.NewEncoder(&packBuf, e.repo.Storer, false)
-		if _, encErr := enc.Encode(objs, 10); encErr != nil {
-			e.mu.RUnlock()
-			http.Error(w, encErr.Error(), http.StatusInternalServerError)
+		var snapErr error
+		snap, snapErr = snapshotObjectsLocked(ctx, e.repo.Storer, objs)
+		if snapErr != nil {
+			unlock()
+			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
+				return
+			}
+			http.Error(w, snapErr.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
-	e.mu.RUnlock()
+	unlock()
 
-	var respBuf bytes.Buffer
-	pe := pktline.NewEncoder(&respBuf)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return
+	}
+
+	var hdrBuf bytes.Buffer
+	pe := pktline.NewEncoder(&hdrBuf)
 	if req.HasDepth {
 		if err := encodeShallowUpdate(pe, shallows, unshallows); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -203,7 +296,7 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(respBuf.Bytes())
+		_, _ = w.Write(hdrBuf.Bytes())
 		return
 	}
 
@@ -221,99 +314,189 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		_ = pe.EncodeString("NAK\n")
 	}
 
-	if err := writePackPayload(&respBuf, pe, packBuf.Bytes(), req.Caps); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+	w.Header().Set("Cache-Control", "no-cache")
+	if _, err := w.Write(hdrBuf.Bytes()); err != nil {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
-	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(respBuf.Bytes())
+	sw := newSidebandStreamWriter(ctx, w, req.Caps)
+	enc := packfile.NewEncoder(sw, snap, false)
+	if _, err := enc.Encode(objs, 10); err != nil {
+		return
+	}
+	_ = sw.Close()
 }
 
 func readUploadPackBody(r *http.Request) ([]byte, error) {
-	var reader io.Reader = io.LimitReader(r.Body, maxUploadPackBodyBytes+1)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(io.LimitReader(r.Body, maxUploadPackBodyBytes))
+	ce := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	if ce != "" && ce != "gzip" {
+		return nil, fmt.Errorf("unsupported Content-Encoding %q", ce)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxUploadPackBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upload-pack body: %w", err)
+	}
+	if len(raw) > maxUploadPackBodyBytes {
+		return nil, errUploadPackTooLarge
+	}
+	if ce == "gzip" {
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return nil, fmt.Errorf("invalid gzip upload-pack body: %w", err)
 		}
-		defer gz.Close()
-		reader = io.LimitReader(gz, maxUploadPackBodyBytes+1)
+		defer func() { _ = gz.Close() }()
+		dec, err := io.ReadAll(io.LimitReader(gz, maxUploadPackBodyBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("corrupt gzip upload-pack body: %w", err)
+		}
+		if len(dec) > maxUploadPackBodyBytes {
+			return nil, errUploadPackTooLarge
+		}
+		return dec, nil
 	}
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, err
+	return raw, nil
+}
+
+func parsePktHex4(b []byte) (int, bool) {
+	if len(b) < 4 {
+		return 0, false
 	}
-	if len(body) > maxUploadPackBodyBytes {
-		return nil, fmt.Errorf("upload-pack body exceeds %d bytes", maxUploadPackBodyBytes)
+	v := 0
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return 0, false
+		}
 	}
-	return body, nil
+	return v, true
 }
 
 func parseUploadPackRequest(body []byte) (*uploadPackParsedReq, error) {
 	req := &uploadPackParsedReq{
 		Caps: make(map[string]bool),
 	}
-	scanner := pktline.NewScanner(bytes.NewReader(body))
 	wantSeen := make(map[plumbing.Hash]bool)
-	for scanner.Scan() {
-		line := strings.TrimRight(string(scanner.Bytes()), "\r\n")
-		if line == "" {
+	shallowSeen := make(map[plumbing.Hash]bool)
+	phase := 0
+	sawPhase1Flush := false
+	offset := 0
+
+	for offset < len(body) {
+		if offset+4 > len(body) {
+			return nil, fmt.Errorf("truncated pkt-line header")
+		}
+		pktLen, ok := parsePktHex4(body[offset : offset+4])
+		if !ok {
+			return nil, fmt.Errorf("invalid pkt-line header")
+		}
+		offset += 4
+		if pktLen == 0 {
+			if phase == 0 {
+				if len(req.Wants) == 0 {
+					return nil, fmt.Errorf("want cannot be empty")
+				}
+				phase = 1
+			} else {
+				sawPhase1Flush = true
+			}
 			continue
 		}
-		switch {
-		case strings.HasPrefix(line, "want "):
-			fields := strings.Fields(strings.TrimPrefix(line, "want "))
-			if len(fields) == 0 {
-				return nil, fmt.Errorf("missing want hash")
-			}
-			h, err := parseStrictHexHash(fields[0])
-			if err != nil {
-				return nil, fmt.Errorf("invalid want hash %q: %w", fields[0], err)
-			}
-			if !wantSeen[h] {
-				wantSeen[h] = true
-				req.Wants = append(req.Wants, h)
-			}
-			for _, c := range fields[1:] {
-				key, _, _ := strings.Cut(c, "=")
-				req.Caps[key] = true
-				req.Caps[c] = true
-			}
-		case strings.HasPrefix(line, "shallow "):
-			raw := strings.TrimSpace(strings.TrimPrefix(line, "shallow "))
-			h, err := parseStrictHexHash(raw)
-			if err != nil {
-				return nil, fmt.Errorf("invalid shallow hash %q: %w", raw, err)
-			}
-			req.ClientShallows = append(req.ClientShallows, h)
-		case strings.HasPrefix(line, "deepen "):
-			nStr := strings.TrimSpace(strings.TrimPrefix(line, "deepen "))
-			n, err := strconv.Atoi(nStr)
-			if err != nil || n < 0 {
-				return nil, fmt.Errorf("invalid deepen value %q", nStr)
-			}
-			if n > 0 {
+		if pktLen < 4 || pktLen > maxUploadPackPktLineLen {
+			return nil, fmt.Errorf("invalid pkt-line length %d", pktLen)
+		}
+		payloadLen := pktLen - 4
+		if offset+payloadLen > len(body) {
+			return nil, fmt.Errorf("truncated pkt-line payload")
+		}
+		rawLine := string(body[offset : offset+payloadLen])
+		offset += payloadLen
+		line := strings.TrimRight(rawLine, "\r\n")
+		if line == "" {
+			return nil, fmt.Errorf("empty pkt-line command")
+		}
+		if req.HasDone {
+			return nil, fmt.Errorf("unexpected command after done")
+		}
+
+		switch phase {
+		case 0:
+			switch {
+			case strings.HasPrefix(line, "want "):
+				fields := strings.Fields(strings.TrimPrefix(line, "want "))
+				if len(fields) == 0 {
+					return nil, fmt.Errorf("missing want hash")
+				}
+				h, err := parseStrictHexHash(fields[0])
+				if err != nil {
+					return nil, fmt.Errorf("invalid want hash %q: %w", fields[0], err)
+				}
+				if !wantSeen[h] {
+					wantSeen[h] = true
+					req.Wants = append(req.Wants, h)
+				}
+				for _, c := range fields[1:] {
+					key, _, _ := strings.Cut(c, "=")
+					req.Caps[key] = true
+					req.Caps[c] = true
+				}
+			case strings.HasPrefix(line, "shallow "):
+				raw := strings.TrimSpace(strings.TrimPrefix(line, "shallow "))
+				h, err := parseStrictHexHash(raw)
+				if err != nil {
+					return nil, fmt.Errorf("invalid shallow hash %q: %w", raw, err)
+				}
+				if !shallowSeen[h] {
+					shallowSeen[h] = true
+					req.ClientShallows = append(req.ClientShallows, h)
+				}
+			case strings.HasPrefix(line, "deepen "):
+				if req.HasDepth {
+					return nil, fmt.Errorf("duplicate deepen command")
+				}
+				nStr := strings.TrimSpace(strings.TrimPrefix(line, "deepen "))
+				n, err := strconv.Atoi(nStr)
+				if err != nil || n <= 0 {
+					return nil, fmt.Errorf("invalid deepen value %q", nStr)
+				}
 				req.Depth = n
 				req.HasDepth = true
+			default:
+				return nil, fmt.Errorf("unexpected command %q in want section", line)
 			}
-		case strings.HasPrefix(line, "have "):
-			raw := strings.TrimSpace(strings.TrimPrefix(line, "have "))
-			h, err := parseStrictHexHash(raw)
-			if err != nil {
-				return nil, fmt.Errorf("invalid have hash %q: %w", raw, err)
+		case 1:
+			switch {
+			case strings.HasPrefix(line, "have "):
+				raw := strings.TrimSpace(strings.TrimPrefix(line, "have "))
+				h, err := parseStrictHexHash(raw)
+				if err != nil {
+					return nil, fmt.Errorf("invalid have hash %q: %w", raw, err)
+				}
+				req.Haves = append(req.Haves, h)
+			case line == "done":
+				req.HasDone = true
+			default:
+				return nil, fmt.Errorf("unexpected command %q in negotiation section", line)
 			}
-			req.Haves = append(req.Haves, h)
-		case line == "done":
-			req.HasDone = true
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
+
 	if len(req.Wants) == 0 {
 		return nil, fmt.Errorf("want cannot be empty")
+	}
+	if phase == 0 {
+		return nil, fmt.Errorf("missing flush packet after want section")
+	}
+	if len(req.Haves) > 0 && !req.HasDone && !sawPhase1Flush {
+		return nil, fmt.Errorf("missing flush or done after have section")
 	}
 	return req, nil
 }
@@ -332,7 +515,36 @@ func parseStrictHexHash(raw string) (plumbing.Hash, error) {
 	return plumbing.NewHash(strings.ToLower(raw)), nil
 }
 
+func resolveWantTargetLocked(sto storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, *plumbing.Hash, error) {
+	cur := h
+	var firstTag *plumbing.Hash
+	for hop := 0; hop < 8; hop++ {
+		obj, err := sto.EncodedObject(plumbing.AnyObject, cur)
+		if err != nil {
+			return plumbing.ZeroHash, nil, err
+		}
+		switch obj.Type() {
+		case plumbing.CommitObject:
+			return cur, firstTag, nil
+		case plumbing.TagObject:
+			tag, err := object.GetTag(sto, cur)
+			if err != nil {
+				return plumbing.ZeroHash, nil, err
+			}
+			if firstTag == nil {
+				cp := cur
+				firstTag = &cp
+			}
+			cur = tag.Target
+		default:
+			return plumbing.ZeroHash, nil, fmt.Errorf("want %s is %s, not commit or tag", cur.String(), obj.Type().String())
+		}
+	}
+	return plumbing.ZeroHash, nil, fmt.Errorf("tag peel depth exceeded for %s", h.String())
+}
+
 func computeShallowBoundaryLocked(
+	ctx context.Context,
 	sto storer.EncodedObjectStorer,
 	wants, clientShallows []plumbing.Hash,
 	depth int,
@@ -347,11 +559,16 @@ func computeShallowBoundaryLocked(
 	bestLevel := make(map[plumbing.Hash]int)
 	var queue []queueItem
 	for _, w := range wants {
-		bestLevel[w] = 1
-		queue = append(queue, queueItem{hash: w, level: 1})
+		if _, seen := bestLevel[w]; !seen {
+			bestLevel[w] = 1
+			queue = append(queue, queueItem{hash: w, level: 1})
+		}
 	}
 
 	for len(queue) > 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, nil, ctxErr
+		}
 		cur := queue[0]
 		queue = queue[1:]
 		if cur.level > depth {
@@ -362,12 +579,12 @@ func computeShallowBoundaryLocked(
 		}
 		commit, cErr := object.GetCommit(sto, cur.hash)
 		if cErr != nil {
-			if cErr == plumbing.ErrObjectNotFound {
-				continue
-			}
-			return nil, nil, nil, cErr
+			return nil, nil, nil, fmt.Errorf("read commit %s: %w", cur.hash.String(), cErr)
 		}
 		included[cur.hash] = true
+		if len(included) > maxUploadPackObjects {
+			return nil, nil, nil, fmt.Errorf("shallow commit graph exceeds %d objects", maxUploadPackObjects)
+		}
 		if cur.level == depth {
 			shallowSet[cur.hash] = true
 			continue
@@ -398,81 +615,260 @@ func computeShallowBoundaryLocked(
 	return included, shallows, unshallows, nil
 }
 
-func collectFullObjectsLocked(sto storer.EncodedObjectStorer, wants, common []plumbing.Hash) ([]plumbing.Hash, error) {
-	var haveObjs []plumbing.Hash
-	if len(common) > 0 {
-		var err error
-		haveObjs, err = revlist.Objects(sto, common, nil)
+func collectClientHaveObjectsLocked(
+	ctx context.Context,
+	sto storer.EncodedObjectStorer,
+	common, clientShallows []plumbing.Hash,
+) (map[plumbing.Hash]bool, map[plumbing.Hash]bool, error) {
+	haveCommits := make(map[plumbing.Hash]bool)
+	haveObjs := make(map[plumbing.Hash]bool)
+	if len(common) == 0 {
+		return haveCommits, haveObjs, nil
+	}
+
+	shallowSet := make(map[plumbing.Hash]bool, len(clientShallows))
+	for _, h := range clientShallows {
+		shallowSet[h] = true
+	}
+
+	queue := append([]plumbing.Hash(nil), common...)
+	var unusedOut []plumbing.Hash
+	for len(queue) > 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		ch := queue[0]
+		queue = queue[1:]
+		if haveCommits[ch] {
+			continue
+		}
+		commit, err := object.GetCommit(sto, ch)
 		if err != nil {
+			return nil, nil, fmt.Errorf("read have commit %s: %w", ch.String(), err)
+		}
+		haveCommits[ch] = true
+		haveObjs[ch] = true
+		if len(haveObjs) > maxUploadPackObjects {
+			return nil, nil, fmt.Errorf("have object graph exceeds %d objects", maxUploadPackObjects)
+		}
+		if err := collectTreeObjectsLocked(ctx, sto, commit.TreeHash, nil, haveObjs, &unusedOut); err != nil {
+			return nil, nil, err
+		}
+		if shallowSet[ch] {
+			continue
+		}
+		for _, p := range commit.ParentHashes {
+			if !haveCommits[p] {
+				queue = append(queue, p)
+			}
+		}
+	}
+	return haveCommits, haveObjs, nil
+}
+
+func collectFullObjectsLocked(
+	ctx context.Context,
+	sto storer.EncodedObjectStorer,
+	wantCommits, wantTags []plumbing.Hash,
+	haveCommits, haveObjs map[plumbing.Hash]bool,
+) ([]plumbing.Hash, error) {
+	seen := make(map[plumbing.Hash]bool)
+	visitedCommits := make(map[plumbing.Hash]bool)
+	var out []plumbing.Hash
+	addObj := func(h plumbing.Hash) error {
+		if (haveObjs != nil && haveObjs[h]) || seen[h] {
+			return nil
+		}
+		if len(out)+1 > maxUploadPackObjects {
+			return fmt.Errorf("upload-pack object count exceeds %d", maxUploadPackObjects)
+		}
+		seen[h] = true
+		out = append(out, h)
+		return nil
+	}
+
+	for _, th := range wantTags {
+		if err := addObj(th); err != nil {
 			return nil, err
 		}
 	}
-	return revlist.Objects(sto, wants, haveObjs)
+
+	queue := append([]plumbing.Hash(nil), wantCommits...)
+	for len(queue) > 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		ch := queue[0]
+		queue = queue[1:]
+		if visitedCommits[ch] || haveCommits[ch] {
+			continue
+		}
+		visitedCommits[ch] = true
+		commit, err := object.GetCommit(sto, ch)
+		if err != nil {
+			return nil, fmt.Errorf("read want commit %s: %w", ch.String(), err)
+		}
+		if err := addObj(commit.Hash); err != nil {
+			return nil, err
+		}
+		if err := collectTreeObjectsLocked(ctx, sto, commit.TreeHash, haveObjs, seen, &out); err != nil {
+			return nil, err
+		}
+		for _, p := range commit.ParentHashes {
+			if !visitedCommits[p] && !haveCommits[p] {
+				queue = append(queue, p)
+			}
+		}
+	}
+	return out, nil
 }
 
 func collectShallowObjectsLocked(
+	ctx context.Context,
 	sto storer.EncodedObjectStorer,
 	included map[plumbing.Hash]bool,
-	wants, common []plumbing.Hash,
+	wantTags []plumbing.Hash,
+	haveCommits, haveObjs map[plumbing.Hash]bool,
 ) ([]plumbing.Hash, error) {
-	commonSet := make(map[plumbing.Hash]bool, len(common))
-	for _, h := range common {
-		commonSet[h] = true
-	}
-	allWantsKnown := len(wants) > 0
-	for _, w := range wants {
-		if !commonSet[w] {
-			allWantsKnown = false
-			break
-		}
-	}
-	if allWantsKnown {
-		return nil, nil
-	}
-
 	seen := make(map[plumbing.Hash]bool)
 	var out []plumbing.Hash
-	addObj := func(h plumbing.Hash) {
-		if !seen[h] {
-			seen[h] = true
-			out = append(out, h)
+	addObj := func(h plumbing.Hash) error {
+		if (haveObjs != nil && haveObjs[h]) || seen[h] {
+			return nil
+		}
+		if len(out)+1 > maxUploadPackObjects {
+			return fmt.Errorf("upload-pack object count exceeds %d", maxUploadPackObjects)
+		}
+		seen[h] = true
+		out = append(out, h)
+		return nil
+	}
+
+	for _, th := range wantTags {
+		if err := addObj(th); err != nil {
+			return nil, err
 		}
 	}
 
+	commitList := make([]plumbing.Hash, 0, len(included))
 	for commitHash := range included {
-		if commonSet[commitHash] {
+		commitList = append(commitList, commitHash)
+	}
+	sortHashes(commitList)
+
+	for _, commitHash := range commitList {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if haveCommits[commitHash] {
 			continue
 		}
 		commit, err := object.GetCommit(sto, commitHash)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("read shallow commit %s: %w", commitHash.String(), err)
 		}
-		addObj(commit.Hash)
-		if err := collectTreeObjectsLocked(sto, commit.TreeHash, addObj); err != nil {
+		if err := addObj(commit.Hash); err != nil {
+			return nil, err
+		}
+		if err := collectTreeObjectsLocked(ctx, sto, commit.TreeHash, haveObjs, seen, &out); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-func collectTreeObjectsLocked(sto storer.EncodedObjectStorer, treeHash plumbing.Hash, addObj func(plumbing.Hash)) error {
+func collectTreeObjectsLocked(
+	ctx context.Context,
+	sto storer.EncodedObjectStorer,
+	treeHash plumbing.Hash,
+	skipSet, seen map[plumbing.Hash]bool,
+	out *[]plumbing.Hash,
+) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if (skipSet != nil && skipSet[treeHash]) || seen[treeHash] {
+		return nil
+	}
 	tree, err := object.GetTree(sto, treeHash)
 	if err != nil {
-		return err
+		return fmt.Errorf("read tree %s: %w", treeHash.String(), err)
 	}
-	addObj(tree.Hash)
+	if len(seen)+1 > maxUploadPackObjects {
+		return fmt.Errorf("upload-pack object count exceeds %d", maxUploadPackObjects)
+	}
+	seen[tree.Hash] = true
+	if out != nil {
+		*out = append(*out, tree.Hash)
+	}
 	for _, entry := range tree.Entries {
-		if entry.Mode.IsFile() {
-			addObj(entry.Hash)
-			continue
-		}
 		if entry.Mode == filemode.Dir {
-			if err := collectTreeObjectsLocked(sto, entry.Hash, addObj); err != nil {
+			if err := collectTreeObjectsLocked(ctx, sto, entry.Hash, skipSet, seen, out); err != nil {
 				return err
 			}
+			continue
+		}
+		if entry.Mode == filemode.Submodule {
+			continue
+		}
+		if (skipSet != nil && skipSet[entry.Hash]) || seen[entry.Hash] {
+			continue
+		}
+		if len(seen)+1 > maxUploadPackObjects {
+			return fmt.Errorf("upload-pack object count exceeds %d", maxUploadPackObjects)
+		}
+		seen[entry.Hash] = true
+		if out != nil {
+			*out = append(*out, entry.Hash)
 		}
 	}
 	return nil
+}
+
+func snapshotObjectsLocked(ctx context.Context, src storer.EncodedObjectStorer, objs []plumbing.Hash) (*memory.Storage, error) {
+	snap := memory.NewStorage()
+	var totalBytes int64
+	for _, h := range objs {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		obj, err := src.EncodedObject(plumbing.AnyObject, h)
+		if err != nil {
+			return nil, err
+		}
+		totalBytes += obj.Size()
+		if totalBytes > maxUploadPackUnpackedBytes {
+			return nil, fmt.Errorf("upload-pack unpacked object size exceeds %d bytes", maxUploadPackUnpackedBytes)
+		}
+		dstObj := snap.NewEncodedObject()
+		dstObj.SetType(obj.Type())
+		dstObj.SetSize(obj.Size())
+		rc, err := obj.Reader()
+		if err != nil {
+			return nil, err
+		}
+		wc, err := dstObj.Writer()
+		if err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+		_, cpErr := io.Copy(wc, rc)
+		closeW := wc.Close()
+		closeR := rc.Close()
+		if cpErr != nil {
+			return nil, cpErr
+		}
+		if closeW != nil {
+			return nil, closeW
+		}
+		if closeR != nil {
+			return nil, closeR
+		}
+		if _, err := snap.SetEncodedObject(dstObj); err != nil {
+			return nil, err
+		}
+	}
+	return snap, nil
 }
 
 func encodeShallowUpdate(pe *pktline.Encoder, shallows, unshallows []plumbing.Hash) error {
@@ -489,7 +885,16 @@ func encodeShallowUpdate(pe *pktline.Encoder, shallows, unshallows []plumbing.Ha
 	return pe.Flush()
 }
 
-func writePackPayload(rawBuf *bytes.Buffer, pe *pktline.Encoder, packData []byte, caps map[string]bool) error {
+type sidebandStreamWriter struct {
+	ctx context.Context
+	w   io.Writer
+	pe  *pktline.Encoder
+	buf []byte
+	n   int
+	raw bool
+}
+
+func newSidebandStreamWriter(ctx context.Context, w io.Writer, caps map[string]bool) *sidebandStreamWriter {
 	chunkMax := 0
 	switch {
 	case caps["side-band-64k"]:
@@ -497,26 +902,59 @@ func writePackPayload(rawBuf *bytes.Buffer, pe *pktline.Encoder, packData []byte
 	case caps["side-band"]:
 		chunkMax = 995
 	default:
-		_, err := rawBuf.Write(packData)
+		return &sidebandStreamWriter{ctx: ctx, w: w, raw: true}
+	}
+	buf := make([]byte, 1+chunkMax)
+	buf[0] = 1
+	return &sidebandStreamWriter{
+		ctx: ctx,
+		w:   w,
+		pe:  pktline.NewEncoder(w),
+		buf: buf,
+		n:   1,
+	}
+}
+
+func (s *sidebandStreamWriter) Write(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.raw {
+		return s.w.Write(p)
+	}
+	written := 0
+	for len(p) > 0 {
+		if err := s.ctx.Err(); err != nil {
+			return written, err
+		}
+		k := copy(s.buf[s.n:], p)
+		s.n += k
+		written += k
+		p = p[k:]
+		if s.n == len(s.buf) {
+			if err := s.pe.Encode(s.buf[:s.n]); err != nil {
+				return written, err
+			}
+			s.n = 1
+		}
+	}
+	return written, nil
+}
+
+func (s *sidebandStreamWriter) Close() error {
+	if s.raw {
+		return nil
+	}
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-
-	if len(packData) == 0 {
-		return pe.Flush()
-	}
-	for offset := 0; offset < len(packData); offset += chunkMax {
-		end := offset + chunkMax
-		if end > len(packData) {
-			end = len(packData)
-		}
-		pkt := make([]byte, 1+end-offset)
-		pkt[0] = 1
-		copy(pkt[1:], packData[offset:end])
-		if err := pe.Encode(pkt); err != nil {
+	if s.n > 1 {
+		if err := s.pe.Encode(s.buf[:s.n]); err != nil {
 			return err
 		}
+		s.n = 1
 	}
-	return pe.Flush()
+	return s.pe.Flush()
 }
 
 func sortHashes(hashes []plumbing.Hash) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,12 +13,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/pktline"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/go-git/go-billy/v5/memfs"
 )
@@ -297,4 +301,277 @@ func TestUploadPackFluxCapabilitiesRawWire(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUploadPackRealGitCLISameHeadDeepenAndUnshallow(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	eng, rev1, _ := seedUploadPackEngine(t)
+	rev2, _ := commitNamedVPC(t, eng, "vpc-a")
+	rev3, _ := commitNamedVPC(t, eng, "vpc-b")
+	ts := httptest.NewServer(eng.HTTPHandler())
+	defer ts.Close()
+
+	deep2Dir := filepath.Join(t.TempDir(), "deep2")
+	if out, err := exec.Command(gitBin, "clone", "--depth=1", "--branch", "main", ts.URL, deep2Dir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone --depth=1 failed: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command(gitBin, "-C", deep2Dir, "fetch", "--depth=2", "origin", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git fetch --depth=2 same HEAD failed: %v\n%s", err, string(out))
+	}
+	cnt2Out, err := exec.Command(gitBin, "-C", deep2Dir, "rev-list", "--count", "HEAD").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(cnt2Out)) != "2" {
+		t.Fatalf("rev-list --count after --depth=2 = %q (%v), want 2", strings.TrimSpace(string(cnt2Out)), err)
+	}
+	if out, err := exec.Command(gitBin, "-C", deep2Dir, "fsck", "--full", "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck after --depth=2 failed: %v\n%s", err, string(out))
+	}
+
+	unshDir := filepath.Join(t.TempDir(), "unshallow")
+	if out, err := exec.Command(gitBin, "clone", "--depth=1", "--branch", "main", ts.URL, unshDir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone --depth=1 failed: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command(gitBin, "-C", unshDir, "fetch", "--unshallow", "origin", "main").CombinedOutput(); err != nil {
+		t.Fatalf("git fetch --unshallow same HEAD failed: %v\n%s", err, string(out))
+	}
+	cnt3Out, err := exec.Command(gitBin, "-C", unshDir, "rev-list", "--count", "HEAD").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(cnt3Out)) != "3" {
+		t.Fatalf("rev-list --count after --unshallow = %q (%v), want 3", strings.TrimSpace(string(cnt3Out)), err)
+	}
+	if _, err := os.Stat(filepath.Join(unshDir, ".git", "shallow")); !os.IsNotExist(err) {
+		t.Fatalf("expected .git/shallow removed after --unshallow, stat err=%v", err)
+	}
+	if out, err := exec.Command(gitBin, "-C", unshDir, "fsck", "--full", "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck after --unshallow failed: %v\n%s", err, string(out))
+	}
+
+	plainShallowDir := filepath.Join(t.TempDir(), "plain-shallow")
+	if out, err := exec.Command(gitBin, "clone", "--depth=1", "--branch", "main", ts.URL, plainShallowDir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone --depth=1 failed: %v\n%s", err, string(out))
+	}
+	rev4, _ := commitNamedVPC(t, eng, "vpc-c")
+	if out, err := exec.Command(gitBin, "-C", plainShallowDir, "fetch", "origin", "main").CombinedOutput(); err != nil {
+		t.Fatalf("plain git fetch on shallow clone failed: %v\n%s", err, string(out))
+	}
+	gotFetchRev, _ := exec.Command(gitBin, "-C", plainShallowDir, "rev-parse", "FETCH_HEAD").CombinedOutput()
+	if strings.TrimSpace(string(gotFetchRev)) != rev4 {
+		t.Fatalf("plain shallow FETCH_HEAD = %s, want %s", strings.TrimSpace(string(gotFetchRev)), rev4)
+	}
+	cntPlainOut, err := exec.Command(gitBin, "-C", plainShallowDir, "rev-list", "--count", "FETCH_HEAD").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(cntPlainOut)) != "2" {
+		t.Fatalf("plain shallow FETCH_HEAD rev-list count = %q (%v), want 2", strings.TrimSpace(string(cntPlainOut)), err)
+	}
+	if out, err := exec.Command(gitBin, "-C", plainShallowDir, "fsck", "--full", "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck after plain shallow fetch failed: %v\n%s", err, string(out))
+	}
+
+	_ = rev2
+	_ = rev3
+
+	otherBlob := eng.repo.Storer.NewEncodedObject()
+	otherBlob.SetType(plumbing.BlobObject)
+	wc, _ := otherBlob.Writer()
+	_, _ = wc.Write([]byte("divergent-branch\n"))
+	_ = wc.Close()
+	blobHash, err := eng.repo.Storer.SetEncodedObject(otherBlob)
+	if err != nil {
+		t.Fatalf("set blob: %v", err)
+	}
+	tree := &object.Tree{Entries: []object.TreeEntry{{Name: "branch.txt", Mode: filemode.Regular, Hash: blobHash}}}
+	treeObj := eng.repo.Storer.NewEncodedObject()
+	_ = tree.Encode(treeObj)
+	treeHash, err := eng.repo.Storer.SetEncodedObject(treeObj)
+	if err != nil {
+		t.Fatalf("set tree: %v", err)
+	}
+	divCommit := &object.Commit{
+		Author:       object.Signature{Name: "test", Email: "t@t", When: time.Now().UTC()},
+		Committer:    object.Signature{Name: "test", Email: "t@t", When: time.Now().UTC()},
+		Message:      "divergent",
+		TreeHash:     treeHash,
+		ParentHashes: []plumbing.Hash{plumbing.NewHash(rev1)},
+	}
+	divObj := eng.repo.Storer.NewEncodedObject()
+	_ = divCommit.Encode(divObj)
+	divHash, err := eng.repo.Storer.SetEncodedObject(divObj)
+	if err != nil {
+		t.Fatalf("set divergent commit: %v", err)
+	}
+	if err := eng.repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("other"), divHash)); err != nil {
+		t.Fatalf("set other branch: %v", err)
+	}
+	if out, err := exec.Command(gitBin, "-C", plainShallowDir, "fetch", "origin", "other").CombinedOutput(); err != nil {
+		t.Fatalf("plain fetch divergent branch from shallow clone failed: %v\n%s", err, string(out))
+	}
+	divCntOut, err := exec.Command(gitBin, "-C", plainShallowDir, "rev-list", "--count", "FETCH_HEAD").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(divCntOut)) != "2" {
+		t.Fatalf("divergent branch FETCH_HEAD count = %q (%v), want 2", strings.TrimSpace(string(divCntOut)), err)
+	}
+	if out, err := exec.Command(gitBin, "-C", plainShallowDir, "fsck", "--full", "--strict").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck after divergent shallow fetch failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestUploadPackProtocolValidation(t *testing.T) {
+	eng, rev1, _ := seedUploadPackEngine(t)
+	rev2, _ := commitNamedVPC(t, eng, "vpc-a")
+	ts := httptest.NewServer(eng.HTTPHandler())
+	defer ts.Close()
+
+	makePkt := func(lines ...string) []byte {
+		var buf bytes.Buffer
+		pe := pktline.NewEncoder(&buf)
+		for _, l := range lines {
+			if l == "FLUSH" {
+				_ = pe.Flush()
+			} else {
+				_ = pe.EncodeString(l)
+			}
+		}
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name            string
+		body            []byte
+		contentEncoding string
+		wantStatus      int
+	}{
+		{
+			name:       "truncated pkt-line",
+			body:       []byte("0020want " + rev1),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "invalid pkt-line length 0002",
+			body:       []byte("0002"),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "unknown command in want phase",
+			body:       makePkt("want "+rev2+"\n", "bogus cmd\n", "FLUSH", "done\n"),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "unknown command in have phase",
+			body:       makePkt("want "+rev2+"\n", "FLUSH", "bogus cmd\n", "done\n"),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "deepen 0 rejected",
+			body:       makePkt("want "+rev2+"\n", "deepen 0\n", "FLUSH", "done\n"),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "missing flush after want rejected",
+			body:       makePkt("want "+rev2+"\n", "done\n"),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:            "corrupt gzip rejected",
+			body:            []byte("not-gzip"),
+			contentEncoding: "gzip",
+			wantStatus:      http.StatusBadRequest,
+		},
+		{
+			name:            "unsupported content-encoding rejected",
+			body:            makePkt("want "+rev2+"\n", "FLUSH", "done\n"),
+			contentEncoding: "br",
+			wantStatus:      http.StatusBadRequest,
+		},
+		{
+			name:       "oversized plain body rejected 413",
+			body:       bytes.Repeat([]byte("a"), maxUploadPackBodyBytes+1),
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			name: "oversized gzip decompressed body rejected 413",
+			body: func() []byte {
+				var gzBuf bytes.Buffer
+				gz := gzip.NewWriter(&gzBuf)
+				_, _ = gz.Write(bytes.Repeat([]byte("a"), maxUploadPackBodyBytes+64))
+				_ = gz.Close()
+				return gzBuf.Bytes()
+			}(),
+			contentEncoding: "gzip",
+			wantStatus:      http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/git-upload-pack", bytes.NewReader(tc.body))
+			if tc.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("POST: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	t.Run("negotiation without done returns ACK common/ready/NAK and no PACK", func(t *testing.T) {
+		body := makePkt(
+			"want "+rev2+" multi_ack_detailed side-band-64k\n",
+			"FLUSH",
+			"have "+rev1+"\n",
+			"FLUSH",
+		)
+		resp, err := http.Post(ts.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if !bytes.Contains(raw, []byte("ACK "+rev1+" common")) ||
+			!bytes.Contains(raw, []byte("ACK "+rev1+" ready")) ||
+			!bytes.Contains(raw, []byte("NAK")) {
+			t.Fatalf("unexpected negotiation response: %q", string(raw))
+		}
+		if bytes.Contains(raw, []byte("PACK")) {
+			t.Fatalf("expected no PACK when done is absent")
+		}
+	})
+
+	t.Run("missing parent commit returns 500 instead of incomplete pack", func(t *testing.T) {
+		memEng, err := NewMemory(NewMutexLease())
+		if err != nil {
+			t.Fatalf("NewMemory: %v", err)
+		}
+		_, r1, err := memEng.CommitBundle(
+			context.Background(), "system@ark", "127.0.0.1", "ark-system",
+			"c1", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			[]BundleOp{{Path: "tenants/.gitkeep", Content: []byte("")}},
+		)
+		if err != nil {
+			t.Fatalf("c1: %v", err)
+		}
+		r2, _ := commitNamedVPC(t, memEng, "vpc-m")
+		memSto := memEng.repo.Storer.(*memory.Storage)
+		delete(memSto.Objects, plumbing.NewHash(r1.GetId()))
+
+		memTS := httptest.NewServer(memEng.HTTPHandler())
+		defer memTS.Close()
+		body := makePkt("want "+r2+"\n", "deepen 2\n", "FLUSH", "done\n")
+		resp, err := http.Post(memTS.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		respBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500, body=%s", resp.StatusCode, fmt.Sprintf("%q", string(respBytes)))
+		}
+	})
 }

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -25,6 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
+
+var dirOwnedByCurrentUser = defaultDirOwnedByCurrentUser
 
 type SyncConfig struct {
 	SecretDir      string
@@ -39,6 +42,13 @@ type SyncConfig struct {
 	Now            func() time.Time
 }
 
+type LegacyMigrateConfig struct {
+	LegacyDir string
+	PVCDir    string
+	TargetUID int
+	TargetGID int
+}
+
 func (c SyncConfig) withDefaults() SyncConfig {
 	if strings.TrimSpace(c.SecretDir) == "" {
 		c.SecretDir = "/etc/ark/tls-secret"
@@ -47,7 +57,7 @@ func (c SyncConfig) withDefaults() SyncConfig {
 		c.PVCDir = "/var/lib/ark/tls"
 	}
 	if strings.TrimSpace(c.OutDir) == "" {
-		c.OutDir = "/etc/ark/tls"
+		c.OutDir = "/etc/ark/tls-vol/serving"
 	}
 	if c.RenewBefore <= 0 {
 		c.RenewBefore = 30 * 24 * time.Hour
@@ -67,21 +77,123 @@ func (c SyncConfig) withDefaults() SyncConfig {
 	return c
 }
 
+func (c LegacyMigrateConfig) withDefaults() LegacyMigrateConfig {
+	if strings.TrimSpace(c.PVCDir) == "" {
+		c.PVCDir = "/var/lib/ark-tls-ca/tls"
+	}
+	return c
+}
+
+func MigrateLegacyTLS(cfg LegacyMigrateConfig) error {
+	cfg = cfg.withDefaults()
+	files := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "ca.crt", mode: 0o644},
+		{name: "ca.key", mode: 0o600},
+		{name: "tls.crt", mode: 0o644},
+		{name: "tls.key", mode: 0o600},
+	}
+
+	pvcInfo, pvcErr := os.Stat(cfg.PVCDir)
+	if pvcErr != nil && !errors.Is(pvcErr, os.ErrNotExist) {
+		return fmt.Errorf("stat target pvc tls dir: %w", pvcErr)
+	}
+	if pvcErr == nil {
+		if !pvcInfo.IsDir() {
+			return fmt.Errorf("%s is not a directory", cfg.PVCDir)
+		}
+		if err := normalizeDirOwnerAndMode(cfg.PVCDir, 0o700, cfg.TargetUID, cfg.TargetGID); err != nil {
+			return err
+		}
+		for _, f := range files {
+			dst := filepath.Join(cfg.PVCDir, f.name)
+			ok, err := statNonEmpty(dst)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := normalizeFileOwnerAndMode(dst, f.mode, cfg.TargetUID, cfg.TargetGID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	legacyDir := strings.TrimSpace(cfg.LegacyDir)
+	if legacyDir == "" {
+		return nil
+	}
+	legacyInfo, legErr := os.Stat(legacyDir)
+	if errors.Is(legErr, os.ErrNotExist) {
+		return nil
+	}
+	if legErr != nil {
+		return fmt.Errorf("stat legacy tls dir: %w", legErr)
+	}
+	if !legacyInfo.IsDir() {
+		return fmt.Errorf("legacy tls path %s is not a directory", legacyDir)
+	}
+
+	if err := ensureDirOwnedMode(cfg.PVCDir, 0o700); err != nil {
+		return fmt.Errorf("create target pvc tls dir: %w", err)
+	}
+	if err := normalizeDirOwnerAndMode(cfg.PVCDir, 0o700, cfg.TargetUID, cfg.TargetGID); err != nil {
+		return err
+	}
+
+	for _, f := range files {
+		src := filepath.Join(legacyDir, f.name)
+		dst := filepath.Join(cfg.PVCDir, f.name)
+		srcOK, err := statNonEmpty(src)
+		if err != nil {
+			return err
+		}
+		if !srcOK {
+			continue
+		}
+		dstOK, err := statNonEmpty(dst)
+		if err != nil {
+			return err
+		}
+		if !dstOK {
+			raw, err := os.ReadFile(src)
+			if err != nil {
+				return fmt.Errorf("read legacy %s: %w", f.name, err)
+			}
+			if err := writeFileAtomicMode(dst, raw, f.mode); err != nil {
+				return fmt.Errorf("write migrated %s: %w", f.name, err)
+			}
+			written, err := os.ReadFile(dst)
+			if err != nil || !bytes.Equal(raw, written) {
+				return fmt.Errorf("verify migrated %s failed: %w", f.name, err)
+			}
+		}
+		if err := normalizeFileOwnerAndMode(dst, f.mode, cfg.TargetUID, cfg.TargetGID); err != nil {
+			return err
+		}
+	}
+
+	for _, name := range []string{"ca.key", "tls.key", "tls.crt", "ca.crt"} {
+		src := filepath.Join(legacyDir, name)
+		if err := os.Remove(src); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove legacy %s: %w", name, err)
+		}
+	}
+	_ = os.Remove(legacyDir)
+	return nil
+}
+
 func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	cfg = cfg.withDefaults()
 	now := cfg.Now().UTC()
 
-	if err := os.MkdirAll(cfg.PVCDir, 0o700); err != nil {
-		return fmt.Errorf("create pvc tls dir: %w", err)
+	if err := ensureDirOwnedMode(cfg.PVCDir, 0o700); err != nil {
+		return fmt.Errorf("prepare pvc tls dir: %w", err)
 	}
-	if err := os.Chmod(cfg.PVCDir, 0o700); err != nil {
-		return fmt.Errorf("chmod pvc tls dir: %w", err)
-	}
-	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
-		return fmt.Errorf("create out tls dir: %w", err)
-	}
-	if err := os.Chmod(cfg.OutDir, 0o755); err != nil {
-		return fmt.Errorf("chmod out tls dir: %w", err)
+	if err := ensureDirOwnedMode(cfg.OutDir, 0o755); err != nil {
+		return fmt.Errorf("prepare out tls dir: %w", err)
 	}
 
 	pvcTLS := filepath.Join(cfg.PVCDir, "tls.crt")
@@ -94,51 +206,94 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	secCA := filepath.Join(cfg.SecretDir, "ca.crt")
 	secCAKey := filepath.Join(cfg.SecretDir, "ca.key")
 
-	if !leafValidAt(pvcTLS, pvcKey, pvcCA, now, cfg.RenewBefore, cfg.VerifyHostname) &&
-		fileNonEmpty(secTLS) && fileNonEmpty(secKey) {
+	pvcValidLeaf, err := leafValidAt(pvcTLS, pvcKey, pvcCA, now, cfg.RenewBefore, cfg.VerifyHostname)
+	if err != nil {
+		return err
+	}
+	caCert, caSigner, caPEM, pvcHasValidCA, err := loadValidCAForRenew(pvcCA, pvcCAKey, now, cfg.RenewBefore)
+	if err != nil {
+		return err
+	}
+
+	hasSecTLS, err := statNonEmpty(secTLS)
+	if err != nil {
+		return err
+	}
+	hasSecKey, err := statNonEmpty(secKey)
+	if err != nil {
+		return err
+	}
+	hasSecCA, err := statNonEmpty(secCA)
+	if err != nil {
+		return err
+	}
+	hasSecCAKey, err := statNonEmpty(secCAKey)
+	if err != nil {
+		return err
+	}
+	hasPVCCA, err := statNonEmpty(pvcCA)
+	if err != nil {
+		return err
+	}
+	hasPVCCAKey, err := statNonEmpty(pvcCAKey)
+	if err != nil {
+		return err
+	}
+
+	if !pvcValidLeaf && !pvcHasValidCA && hasSecTLS && hasSecKey {
 		if err := copyFileMode(secTLS, pvcTLS, 0o644); err != nil {
 			return fmt.Errorf("copy secret tls.crt: %w", err)
 		}
 		if err := copyFileMode(secKey, pvcKey, 0o600); err != nil {
 			return fmt.Errorf("copy secret tls.key: %w", err)
 		}
-		if fileNonEmpty(secCA) {
+		if hasSecCA {
 			if err := copyFileMode(secCA, pvcCA, 0o644); err != nil {
 				return fmt.Errorf("copy secret ca.crt: %w", err)
 			}
-		} else if !fileNonEmpty(pvcCA) {
+			hasPVCCA = true
+		} else if !hasPVCCA {
 			if err := copyFileMode(secTLS, pvcCA, 0o644); err != nil {
 				return fmt.Errorf("seed ca.crt from secret tls.crt: %w", err)
 			}
+			hasPVCCA = true
 		}
 	}
 
-	if fileNonEmpty(secCAKey) && !fileNonEmpty(pvcCAKey) && fileNonEmpty(pvcCA) {
-		caCheckPath := pvcCA
-		if fileNonEmpty(secCA) {
-			caCheckPath = secCA
+	if !pvcHasValidCA && hasSecCAKey && !hasPVCCAKey && hasPVCCA {
+		caCerts, _, readErr := readCertChainPEM(pvcCA)
+		if readErr != nil && os.IsPermission(readErr) {
+			return fmt.Errorf("read pvc ca.crt: %w", readErr)
 		}
-		if caCerts, _, err := readCertChainPEM(caCheckPath); err == nil && len(caCerts) > 0 {
-			if caSigner, _, kErr := readPrivateKeySigner(secCAKey); kErr == nil {
-				if certMatchesSigner(caCerts[0], caSigner) {
-					if err := copyFileMode(secCAKey, pvcCAKey, 0o600); err != nil {
-						return fmt.Errorf("copy secret ca.key: %w", err)
-					}
+		if readErr == nil && len(caCerts) > 0 && caCerts[0].IsCA {
+			secSigner, _, kErr := readPrivateKeySigner(secCAKey)
+			if kErr != nil && os.IsPermission(kErr) {
+				return fmt.Errorf("read secret ca.key: %w", kErr)
+			}
+			if kErr == nil && certMatchesSigner(caCerts[0], secSigner) {
+				if err := copyFileMode(secCAKey, pvcCAKey, 0o600); err != nil {
+					return fmt.Errorf("copy secret ca.key: %w", err)
+				}
+				caCert, caSigner, caPEM, pvcHasValidCA, err = loadValidCAForRenew(pvcCA, pvcCAKey, now, cfg.RenewBefore)
+				if err != nil {
+					return err
 				}
 			}
 		}
 	}
 
-	if !leafValidAt(pvcTLS, pvcKey, pvcCA, now, cfg.RenewBefore, cfg.VerifyHostname) {
+	pvcValidLeaf, err = leafValidAt(pvcTLS, pvcKey, pvcCA, now, cfg.RenewBefore, cfg.VerifyHostname)
+	if err != nil {
+		return err
+	}
+	if !pvcValidLeaf {
 		var extraSANs []string
 		if ip := strings.TrimSpace(cfg.NodeIP); ip != "" {
 			extraSANs = append(extraSANs, ip)
 		}
 		dnsSANs, ipSANs := collectSANs(extraSANs)
 
-		caCert, caSigner, caPEM, ok := loadValidCAForRenew(pvcCA, pvcCAKey, now, cfg.RenewBefore)
-		if !ok {
-			var err error
+		if !pvcHasValidCA {
 			caCert, caSigner, caPEM, err = createSyncCA(pvcCA, pvcCAKey, now)
 			if err != nil {
 				return err
@@ -198,9 +353,125 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	return nil
 }
 
-func fileNonEmpty(path string) bool {
+func defaultDirOwnedByCurrentUser(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return true
+	}
+	return int(st.Uid) == os.Geteuid()
+}
+
+func ensureDirOwnedMode(path string, mode os.FileMode) error {
 	info, err := os.Stat(path)
-	return err == nil && !info.IsDir() && info.Size() > 0
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", path)
+		}
+		if dirOwnedByCurrentUser(info) && info.Mode().Perm() != mode {
+			if chErr := os.Chmod(path, mode); chErr != nil {
+				return fmt.Errorf("chmod %s: %w", path, chErr)
+			}
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if mkErr := os.MkdirAll(path, mode); mkErr != nil {
+		return fmt.Errorf("mkdir %s: %w", path, mkErr)
+	}
+	if chErr := os.Chmod(path, mode); chErr != nil {
+		return fmt.Errorf("chmod %s: %w", path, chErr)
+	}
+	return nil
+}
+
+func normalizeDirOwnerAndMode(path string, mode os.FileMode, uid, gid int) error {
+	if os.Geteuid() == 0 && uid >= 0 && gid >= 0 {
+		if err := os.Chown(path, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", path, err)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if dirOwnedByCurrentUser(info) && info.Mode().Perm() != mode {
+		if err := os.Chmod(path, mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func normalizeFileOwnerAndMode(path string, mode os.FileMode, uid, gid int) error {
+	if os.Geteuid() == 0 && uid >= 0 && gid >= 0 {
+		if err := os.Chown(path, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", path, err)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if dirOwnedByCurrentUser(info) && info.Mode().Perm() != mode {
+		if err := os.Chmod(path, mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func statNonEmpty(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return false, fmt.Errorf("%s is a directory", path)
+	}
+	return info.Size() > 0, nil
+}
+
+func writeFileAtomicMode(dst string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(dst)
+	f, err := os.CreateTemp(dir, ".tmp-tls-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func copyFileMode(src, dst string, mode os.FileMode) error {
@@ -208,10 +479,7 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(dst, raw, mode); err != nil {
-		return err
-	}
-	return os.Chmod(dst, mode)
+	return writeFileAtomicMode(dst, raw, mode)
 }
 
 func readCertChainPEM(path string) ([]*x509.Certificate, []byte, error) {
@@ -280,42 +548,98 @@ func certMatchesSigner(cert *x509.Certificate, signer crypto.Signer) bool {
 	return eq.Equal(signer.Public())
 }
 
-func loadValidCAForRenew(caPath, caKeyPath string, now time.Time, renewBefore time.Duration) (*x509.Certificate, crypto.Signer, []byte, bool) {
+func loadValidCAForRenew(caPath, caKeyPath string, now time.Time, renewBefore time.Duration) (*x509.Certificate, crypto.Signer, []byte, bool, error) {
+	hasCA, err := statNonEmpty(caPath)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	hasKey, err := statNonEmpty(caKeyPath)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	if !hasCA || !hasKey {
+		return nil, nil, nil, false, nil
+	}
 	certs, rawPEM, err := readCertChainPEM(caPath)
-	if err != nil || len(certs) == 0 {
-		return nil, nil, nil, false
+	if err != nil {
+		if os.IsPermission(err) {
+			return nil, nil, nil, false, fmt.Errorf("read pvc ca.crt: %w", err)
+		}
+		return nil, nil, nil, false, nil
+	}
+	if len(certs) == 0 {
+		return nil, nil, nil, false, nil
 	}
 	ca := certs[0]
 	if !ca.IsCA || !now.Add(renewBefore).Before(ca.NotAfter) || now.Before(ca.NotBefore) {
-		return nil, nil, nil, false
+		return nil, nil, nil, false, nil
 	}
 	signer, _, err := readPrivateKeySigner(caKeyPath)
-	if err != nil || !certMatchesSigner(ca, signer) {
-		return nil, nil, nil, false
+	if err != nil {
+		if os.IsPermission(err) {
+			return nil, nil, nil, false, fmt.Errorf("read pvc ca.key: %w", err)
+		}
+		return nil, nil, nil, false, nil
 	}
-	return ca, signer, rawPEM, true
+	if !certMatchesSigner(ca, signer) {
+		return nil, nil, nil, false, nil
+	}
+	return ca, signer, rawPEM, true, nil
 }
 
-func leafValidAt(tlsPath, keyPath, caPath string, now time.Time, renewBefore time.Duration, verifyHostname string) bool {
+func leafValidAt(tlsPath, keyPath, caPath string, now time.Time, renewBefore time.Duration, verifyHostname string) (bool, error) {
+	hasTLS, err := statNonEmpty(tlsPath)
+	if err != nil {
+		return false, err
+	}
+	hasKey, err := statNonEmpty(keyPath)
+	if err != nil {
+		return false, err
+	}
+	hasCA, err := statNonEmpty(caPath)
+	if err != nil {
+		return false, err
+	}
+	if !hasTLS || !hasKey || !hasCA {
+		return false, nil
+	}
 	caCerts, _, err := readCertChainPEM(caPath)
-	if err != nil || len(caCerts) == 0 {
-		return false
+	if err != nil {
+		if os.IsPermission(err) {
+			return false, fmt.Errorf("read pvc ca.crt: %w", err)
+		}
+		return false, nil
+	}
+	if len(caCerts) == 0 {
+		return false, nil
 	}
 	ca := caCerts[0]
 	if !now.Add(renewBefore).Before(ca.NotAfter) || now.Before(ca.NotBefore) {
-		return false
+		return false, nil
 	}
 	leafCerts, _, err := readCertChainPEM(tlsPath)
-	if err != nil || len(leafCerts) == 0 {
-		return false
+	if err != nil {
+		if os.IsPermission(err) {
+			return false, fmt.Errorf("read pvc tls.crt: %w", err)
+		}
+		return false, nil
+	}
+	if len(leafCerts) == 0 {
+		return false, nil
 	}
 	leaf := leafCerts[0]
 	if !now.Add(renewBefore).Before(leaf.NotAfter) || now.Before(leaf.NotBefore) {
-		return false
+		return false, nil
 	}
 	signer, _, err := readPrivateKeySigner(keyPath)
-	if err != nil || !certMatchesSigner(leaf, signer) {
-		return false
+	if err != nil {
+		if os.IsPermission(err) {
+			return false, fmt.Errorf("read pvc tls.key: %w", err)
+		}
+		return false, nil
+	}
+	if !certMatchesSigner(leaf, signer) {
+		return false, nil
 	}
 	roots := x509.NewCertPool()
 	for _, c := range caCerts {
@@ -333,7 +657,7 @@ func leafValidAt(tlsPath, keyPath, caPath string, now time.Time, renewBefore tim
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	_, err = leaf.Verify(opts)
-	return err == nil
+	return err == nil, nil
 }
 
 func createSyncCA(caPath, caKeyPath string, now time.Time) (*x509.Certificate, crypto.Signer, []byte, error) {
@@ -366,22 +690,16 @@ func createSyncCA(caPath, caKeyPath string, now time.Time) (*x509.Certificate, c
 		return nil, nil, nil, fmt.Errorf("parse ca cert: %w", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(caPath, caPEM, 0o644); err != nil {
+	if err := writeFileAtomicMode(caPath, caPEM, 0o644); err != nil {
 		return nil, nil, nil, fmt.Errorf("write ca.crt: %w", err)
-	}
-	if err := os.Chmod(caPath, 0o644); err != nil {
-		return nil, nil, nil, fmt.Errorf("chmod ca.crt: %w", err)
 	}
 	keyDER, err := x509.MarshalECPrivateKey(caKey)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("marshal ca key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(caKeyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomicMode(caKeyPath, keyPEM, 0o600); err != nil {
 		return nil, nil, nil, fmt.Errorf("write ca.key: %w", err)
-	}
-	if err := os.Chmod(caKeyPath, 0o600); err != nil {
-		return nil, nil, nil, fmt.Errorf("chmod ca.key: %w", err)
 	}
 	return caCert, caKey, caPEM, nil
 }
@@ -424,22 +742,16 @@ func createSignedLeafFiles(
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	chainPEM := append([]byte(nil), leafPEM...)
 	chainPEM = append(chainPEM, caPEM...)
-	if err := os.WriteFile(tlsPath, chainPEM, 0o644); err != nil {
+	if err := writeFileAtomicMode(tlsPath, chainPEM, 0o644); err != nil {
 		return fmt.Errorf("write tls.crt: %w", err)
-	}
-	if err := os.Chmod(tlsPath, 0o644); err != nil {
-		return fmt.Errorf("chmod tls.crt: %w", err)
 	}
 	keyDER, err := x509.MarshalECPrivateKey(leafKey)
 	if err != nil {
 		return fmt.Errorf("marshal leaf key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomicMode(keyPath, keyPEM, 0o600); err != nil {
 		return fmt.Errorf("write tls.key: %w", err)
-	}
-	if err := os.Chmod(keyPath, 0o600); err != nil {
-		return fmt.Errorf("chmod tls.key: %w", err)
 	}
 	return nil
 }
