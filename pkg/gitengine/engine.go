@@ -126,6 +126,11 @@ type Engine struct {
 	uploadPackSnapshotUsed int64
 	uploadPackMemBudget    int64
 	uploadPackWaitTimeout  time.Duration
+	uploadPackReadTimeout  time.Duration
+	uploadPackWriteTimeout time.Duration
+	uploadPackTracer       *uploadPackTraceSession
+	uploadPackAfterReserve func(reqID string, heldUnits int)
+	uploadPackBeforeStream func(reqID string)
 }
 
 func OpenBare(dir string, lease Lease) (*Engine, error) {
@@ -936,7 +941,20 @@ func (e *Engine) HTTPHandler() http.Handler {
 	return mux
 }
 
+func (e *Engine) applyGitRouteWriteDeadline(w http.ResponseWriter) (*http.ResponseController, func()) {
+	if w == nil {
+		return nil, func() {}
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(e.uploadPackWriteTimeoutOrDefault()))
+	return rc, func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+}
+
 func (e *Engine) handleHead(w http.ResponseWriter) {
+	_, clearWrite := e.applyGitRouteWriteDeadline(w)
+	defer clearWrite()
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	ref, err := e.repo.Storer.Reference(plumbing.HEAD)
@@ -959,6 +977,8 @@ func (e *Engine) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, clearWrite := e.applyGitRouteWriteDeadline(w)
+	defer clearWrite()
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	iter, err := e.repo.References()
@@ -978,6 +998,8 @@ func (e *Engine) handleInfoRefs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleObject(w http.ResponseWriter, objPath string) {
+	_, clearWrite := e.applyGitRouteWriteDeadline(w)
+	defer clearWrite()
 	parts := strings.Split(strings.TrimPrefix(objPath, "/"), "/")
 	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 38 {
 		http.NotFound(w, nil)

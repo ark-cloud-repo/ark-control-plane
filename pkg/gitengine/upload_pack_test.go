@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -415,24 +416,24 @@ func TestUploadPackRealGitCLISameHeadDeepenAndUnshallow(t *testing.T) {
 	}
 }
 
+func makePkt(lines ...string) []byte {
+	var buf bytes.Buffer
+	pe := pktline.NewEncoder(&buf)
+	for _, l := range lines {
+		if l == "FLUSH" {
+			_ = pe.Flush()
+		} else {
+			_ = pe.EncodeString(l)
+		}
+	}
+	return buf.Bytes()
+}
+
 func TestUploadPackProtocolValidation(t *testing.T) {
 	eng, rev1, _ := seedUploadPackEngine(t)
 	rev2, _ := commitNamedVPC(t, eng, "vpc-a")
 	ts := httptest.NewServer(eng.HTTPHandler())
 	defer ts.Close()
-
-	makePkt := func(lines ...string) []byte {
-		var buf bytes.Buffer
-		pe := pktline.NewEncoder(&buf)
-		for _, l := range lines {
-			if l == "FLUSH" {
-				_ = pe.Flush()
-			} else {
-				_ = pe.EncodeString(l)
-			}
-		}
-		return buf.Bytes()
-	}
 
 	cases := []struct {
 		name            string
@@ -698,3 +699,265 @@ type statusRecorder struct {
 func (s *statusRecorder) Header() http.Header         { return s.header }
 func (s *statusRecorder) Write(p []byte) (int, error) { return len(p), nil }
 func (s *statusRecorder) WriteHeader(code int)        { s.status = code }
+
+func TestUploadPackStalledBodyReadReleasesSlots(t *testing.T) {
+	eng, rev, _ := seedUploadPackEngine(t)
+	eng.uploadPackWaitTimeout = 40 * time.Millisecond
+	eng.uploadPackReadTimeout = 100 * time.Millisecond
+	eng.uploadPackWriteTimeout = 100 * time.Millisecond
+
+	ts := httptest.NewServer(eng.HTTPHandler())
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	stalled := make([]net.Conn, 2)
+	for i := range stalled {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		stalled[i] = c
+		defer func(conn net.Conn) { _ = conn.Close() }(c)
+		if _, err := fmt.Fprintf(c, "POST /git-upload-pack HTTP/1.1\r\nHost: localhost\r\nContent-Length: 128\r\n\r\n"); err != nil {
+			t.Fatalf("write headers %d: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(eng.uploadPackSem) < maxConcurrentUploadPack && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(eng.uploadPackSem) != maxConcurrentUploadPack {
+		t.Fatalf("slots in use = %d, want %d", len(eng.uploadPackSem), maxConcurrentUploadPack)
+	}
+
+	respBusy, err := http.Post(ts.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+rev+"\n", "FLUSH", "done\n")))
+	if err != nil {
+		t.Fatalf("busy POST: %v", err)
+	}
+	_ = respBusy.Body.Close()
+	if respBusy.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while 2 reads stalled, got %d", respBusy.StatusCode)
+	}
+
+	for i, c := range stalled {
+		buf := make([]byte, 512)
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _ := c.Read(buf)
+		if !strings.Contains(string(buf[:n]), "408") {
+			t.Fatalf("stalled conn %d expected 408 response, got %q", i, string(buf[:n]))
+		}
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for len(eng.uploadPackSem) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(eng.uploadPackSem) != 0 {
+		t.Fatalf("leaked upload-pack slots after read timeout: %d", len(eng.uploadPackSem))
+	}
+
+	respOK, err := http.Post(ts.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+rev+"\n", "FLUSH", "done\n")))
+	if err != nil {
+		t.Fatalf("recovery POST: %v", err)
+	}
+	okBody, _ := io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || !bytes.Contains(okBody, []byte("PACK")) {
+		t.Fatalf("recovery status=%d body=%q", respOK.StatusCode, string(okBody))
+	}
+}
+
+func TestUploadPackStalledWriteReleasesBudgetAndSlots(t *testing.T) {
+	eng, rev, _ := seedUploadPackEngine(t)
+	eng.uploadPackWaitTimeout = 40 * time.Millisecond
+	eng.uploadPackReadTimeout = 100 * time.Millisecond
+	eng.uploadPackWriteTimeout = 80 * time.Millisecond
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	writeBlocked := make(chan struct{})
+	unblock := make(chan struct{})
+	defer close(unblock)
+	ln := &deadlineControlListener{
+		Listener:       rawLn,
+		blockWriteNext: true,
+		onWriteBlocked: writeBlocked,
+		unblockWrites:  unblock,
+	}
+	srv := &http.Server{Handler: eng.HTTPHandler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	baseURL := "http://" + ln.Addr().String()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := http.Post(baseURL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+rev+"\n", "FLUSH", "done\n")))
+		if err == nil {
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	<-writeBlocked
+	<-done
+
+	if len(eng.uploadPackSem) != 0 {
+		t.Fatalf("leaked slot after write deadline: %d", len(eng.uploadPackSem))
+	}
+	eng.uploadPackMemMu.Lock()
+	used := eng.uploadPackSnapshotUsed
+	eng.uploadPackMemMu.Unlock()
+	if used != 0 {
+		t.Fatalf("leaked snapshot bytes after write deadline: %d", used)
+	}
+
+	respOK, err := http.Post(baseURL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+rev+"\n", "FLUSH", "done\n")))
+	if err != nil {
+		t.Fatalf("recovery POST: %v", err)
+	}
+	okBody, _ := io.ReadAll(respOK.Body)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || !bytes.Contains(okBody, []byte("PACK")) {
+		t.Fatalf("recovery status=%d", respOK.StatusCode)
+	}
+}
+
+func TestUploadPackNonGitLongLivedStreamUnaffected(t *testing.T) {
+	eng, _, _ := seedUploadPackEngine(t)
+	eng.uploadPackReadTimeout = 40 * time.Millisecond
+	eng.uploadPackWriteTimeout = 40 * time.Millisecond
+
+	mux := http.NewServeMux()
+	mux.Handle("/internal/git/state.git/", http.StripPrefix("/internal/git/state.git", eng.HTTPHandler()))
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("chunk1\n"))
+		fl.Flush()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte("chunk2\n"))
+		fl.Flush()
+	})
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/stream")
+	if err != nil {
+		t.Fatalf("GET /stream: %v", err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /stream: %v", err)
+	}
+	if string(raw) != "chunk1\nchunk2\n" {
+		t.Fatalf("stream body = %q, want chunk1\\nchunk2\\n", string(raw))
+	}
+}
+
+func TestUploadPackNoIncludeTagAndNestedAnnotatedTags(t *testing.T) {
+	eng, rev1, _ := seedUploadPackEngine(t)
+	commitHash := plumbing.NewHash(rev1)
+
+	eng.mu.Lock()
+	innerTagObj := &object.Tag{
+		Name:       "v0.3.1-inner",
+		Tagger:     object.Signature{Name: "ark", Email: "ark@cloudos.io", When: time.Unix(1700000000, 0)},
+		Message:    "inner tag",
+		TargetType: plumbing.CommitObject,
+		Target:     commitHash,
+	}
+	innerEnc := eng.repo.Storer.NewEncodedObject()
+	if err := innerTagObj.Encode(innerEnc); err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("encode inner tag: %v", err)
+	}
+	innerHash, err := eng.repo.Storer.SetEncodedObject(innerEnc)
+	if err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("store inner tag: %v", err)
+	}
+
+	outerTagObj := &object.Tag{
+		Name:       "v0.3.1-outer",
+		Tagger:     object.Signature{Name: "ark", Email: "ark@cloudos.io", When: time.Unix(1700000001, 0)},
+		Message:    "outer tag",
+		TargetType: plumbing.TagObject,
+		Target:     innerHash,
+	}
+	outerEnc := eng.repo.Storer.NewEncodedObject()
+	if err := outerTagObj.Encode(outerEnc); err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("encode outer tag: %v", err)
+	}
+	outerHash, err := eng.repo.Storer.SetEncodedObject(outerEnc)
+	if err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("store outer tag: %v", err)
+	}
+	if err := eng.repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName("v0.3.1-outer"), outerHash)); err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("set tag ref: %v", err)
+	}
+	eng.mu.Unlock()
+
+	ts := httptest.NewServer(eng.HTTPHandler())
+	defer ts.Close()
+
+	respRefs, err := http.Get(ts.URL + "/info/refs?service=git-upload-pack")
+	if err != nil {
+		t.Fatalf("GET info/refs: %v", err)
+	}
+	refsRaw, _ := io.ReadAll(respRefs.Body)
+	_ = respRefs.Body.Close()
+	if strings.Contains(string(refsRaw), "include-tag") {
+		t.Fatalf("info/refs unexpectedly advertised include-tag: %q", string(refsRaw))
+	}
+
+	eng.mu.RLock()
+	gotCommit, gotTags, err := resolveWantTargetLocked(eng.repo.Storer, outerHash)
+	if err != nil {
+		eng.mu.RUnlock()
+		t.Fatalf("resolveWantTargetLocked: %v", err)
+	}
+	if gotCommit != commitHash {
+		eng.mu.RUnlock()
+		t.Fatalf("peeled commit = %s, want %s", gotCommit, commitHash)
+	}
+	objs, err := collectFullObjectsLocked(context.Background(), eng.repo.Storer, []plumbing.Hash{gotCommit}, gotTags, nil, nil)
+	eng.mu.RUnlock()
+	if err != nil {
+		t.Fatalf("collectFullObjectsLocked: %v", err)
+	}
+	objSet := make(map[plumbing.Hash]bool, len(objs))
+	for _, h := range objs {
+		objSet[h] = true
+	}
+	for _, want := range []plumbing.Hash{outerHash, innerHash, commitHash} {
+		if !objSet[want] {
+			t.Fatalf("expected %s in pack object list %v", want, objs)
+		}
+	}
+
+	respPack, err := http.Post(ts.URL+"/git-upload-pack", "application/x-git-upload-pack-request", bytes.NewReader(makePkt("want "+outerHash.String()+" side-band-64k ofs-delta no-progress\n", "FLUSH", "done\n")))
+	if err != nil {
+		t.Fatalf("POST upload-pack nested tag: %v", err)
+	}
+	packBody, _ := io.ReadAll(respPack.Body)
+	_ = respPack.Body.Close()
+	if respPack.StatusCode != http.StatusOK || !bytes.Contains(packBody, []byte("PACK")) {
+		t.Fatalf("nested tag upload-pack status=%d body=%q", respPack.StatusCode, string(packBody))
+	}
+}

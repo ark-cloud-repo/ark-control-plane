@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
@@ -31,6 +34,9 @@ const (
 	maxUploadPackUnpackedBytes      = 8 * 1024 * 1024
 	maxUploadPackTotalSnapshotBytes = 12 * 1024 * 1024
 	maxUploadPackPktLineLen         = 65520
+	defaultUploadPackWaitTimeout    = 5 * time.Second
+	defaultUploadPackReadTimeout    = 15 * time.Second
+	defaultUploadPackWriteTimeout   = 30 * time.Second
 )
 
 var (
@@ -50,22 +56,287 @@ type uploadPackParsedReq struct {
 	HasDone        bool
 }
 
-func (e *Engine) acquireUploadPackSlot(ctx context.Context) (func(), error) {
+var traceRequestIDs = []string{"r1", "r2", "r3"}
+
+type uploadPackTraceSession struct {
+	mu             sync.Mutex
+	rec            *trace.Recorder
+	unitBytes      int64
+	started        bool
+	phase          map[string]string
+	outcome        map[string]string
+	hasSlot        map[string]bool
+	held           map[string]int
+	slotsUsed      int
+	budgetUsed     int
+	slotRelCount   map[string]int
+	budgetRelCount map[string]int
+}
+
+func newUploadPackTraceSession(rec *trace.Recorder, unitBytes int64) *uploadPackTraceSession {
+	phase := make(map[string]string, len(traceRequestIDs))
+	outcome := make(map[string]string, len(traceRequestIDs))
+	hasSlot := make(map[string]bool, len(traceRequestIDs))
+	held := make(map[string]int, len(traceRequestIDs))
+	slotRel := make(map[string]int, len(traceRequestIDs))
+	budgetRel := make(map[string]int, len(traceRequestIDs))
+	for _, id := range traceRequestIDs {
+		phase[id] = "Idle"
+		outcome[id] = "None"
+		hasSlot[id] = false
+		held[id] = 0
+		slotRel[id] = 0
+		budgetRel[id] = 0
+	}
+	return &uploadPackTraceSession{
+		rec:            rec,
+		unitBytes:      unitBytes,
+		phase:          phase,
+		outcome:        outcome,
+		hasSlot:        hasSlot,
+		held:           held,
+		slotRelCount:   slotRel,
+		budgetRelCount: budgetRel,
+	}
+}
+
+func cloneTraceStrMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneTraceBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneTraceIntMap(src map[string]int) map[string]int {
+	out := make(map[string]int, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func isValidTraceReqID(reqID string) bool {
+	return reqID == "r1" || reqID == "r2" || reqID == "r3"
+}
+
+func isTerminalTracePhase(p string) bool {
+	return p == "Done" || p == "RejectedBusy" || p == "RejectedBudget" || p == "Canceled" || p == "FailedWrite"
+}
+
+func (s *uploadPackTraceSession) emitLocked(action string, params any) {
+	if s.rec == nil {
+		return
+	}
+	_ = s.rec.Record(trace.Observation{
+		Action: action,
+		Params: params,
+		State: map[string]any{
+			"phase":          cloneTraceStrMap(s.phase),
+			"outcome":        cloneTraceStrMap(s.outcome),
+			"hasSlot":        cloneTraceBoolMap(s.hasSlot),
+			"held":           cloneTraceIntMap(s.held),
+			"slotsUsed":      s.slotsUsed,
+			"budgetUsed":     s.budgetUsed,
+			"slotRelCount":   cloneTraceIntMap(s.slotRelCount),
+			"budgetRelCount": cloneTraceIntMap(s.budgetRelCount),
+		},
+	})
+}
+
+func (s *uploadPackTraceSession) ensureStartedLocked() {
+	if !s.started {
+		s.started = true
+		s.emitLocked("", nil)
+	}
+}
+
+func (s *uploadPackTraceSession) withLocked(reqID string, fn func()) {
+	if s == nil || s.rec == nil || !isValidTraceReqID(reqID) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureStartedLocked()
+	fn()
+}
+
+func (s *uploadPackTraceSession) recordRetryIfTerminal(reqID string) {
+	s.withLocked(reqID, func() {
+		if isTerminalTracePhase(s.phase[reqID]) {
+			s.phase[reqID] = "Idle"
+			s.outcome[reqID] = "None"
+			s.slotRelCount[reqID] = 0
+			s.budgetRelCount[reqID] = 0
+			s.emitLocked("Retry", []any{reqID})
+		}
+	})
+}
+
+func (s *uploadPackTraceSession) recordAcquireSlot(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "HoldingSlot"
+		s.outcome[reqID] = "None"
+		s.hasSlot[reqID] = true
+		s.slotsUsed++
+		s.slotRelCount[reqID] = 0
+		s.budgetRelCount[reqID] = 0
+		s.emitLocked("AcquireSlot", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordRejectSlotBusy(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "RejectedBusy"
+		s.outcome[reqID] = "None"
+		s.slotRelCount[reqID] = 0
+		s.budgetRelCount[reqID] = 0
+		s.emitLocked("RejectSlotBusy", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordCancelWaiting(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Canceled"
+		s.outcome[reqID] = "Canceled"
+		s.emitLocked("CancelWaiting", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordReserveUnit(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Reserving"
+		s.held[reqID]++
+		s.budgetUsed++
+		s.emitLocked("ReserveUnit", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordBudgetRejected(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Closing"
+		s.outcome[reqID] = "RejectedBudget"
+		s.emitLocked("BudgetRejected", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordStartStreaming(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Streaming"
+		s.emitLocked("StartStreaming", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordBeginCloseDone(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Closing"
+		s.outcome[reqID] = "Done"
+		s.emitLocked("BeginCloseDone", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordBeginCloseCancel(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Closing"
+		s.outcome[reqID] = "Canceled"
+		s.emitLocked("BeginCloseCancel", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordBeginCloseWriteFail(reqID string) {
+	s.withLocked(reqID, func() {
+		s.phase[reqID] = "Closing"
+		s.outcome[reqID] = "FailedWrite"
+		s.emitLocked("BeginCloseWriteFail", []any{reqID})
+	})
+}
+
+func (s *uploadPackTraceSession) recordReleaseBudget(reqID string) {
+	s.withLocked(reqID, func() {
+		if s.held[reqID] > 0 && s.budgetRelCount[reqID] == 0 {
+			s.budgetUsed -= s.held[reqID]
+			s.held[reqID] = 0
+			s.budgetRelCount[reqID]++
+			s.emitLocked("ReleaseBudget", []any{reqID})
+		}
+	})
+}
+
+func (s *uploadPackTraceSession) recordReleaseSlot(reqID string) {
+	s.withLocked(reqID, func() {
+		if s.hasSlot[reqID] && s.slotRelCount[reqID] == 0 {
+			s.hasSlot[reqID] = false
+			s.slotsUsed--
+			s.slotRelCount[reqID]++
+			s.phase[reqID] = s.outcome[reqID]
+			s.emitLocked("ReleaseSlot", []any{reqID})
+		}
+	})
+}
+
+func (e *Engine) uploadPackWaitTimeoutOrDefault() time.Duration {
+	if e != nil && e.uploadPackWaitTimeout > 0 {
+		return e.uploadPackWaitTimeout
+	}
+	return defaultUploadPackWaitTimeout
+}
+
+func (e *Engine) uploadPackReadTimeoutOrDefault() time.Duration {
+	if e != nil && e.uploadPackReadTimeout > 0 {
+		return e.uploadPackReadTimeout
+	}
+	return defaultUploadPackReadTimeout
+}
+
+func (e *Engine) uploadPackWriteTimeoutOrDefault() time.Duration {
+	if e != nil && e.uploadPackWriteTimeout > 0 {
+		return e.uploadPackWriteTimeout
+	}
+	return defaultUploadPackWriteTimeout
+}
+
+func isRequestTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (e *Engine) acquireUploadPackSlot(ctx context.Context, reqID string) (func(), error) {
 	if e.uploadPackSem == nil {
 		return func() {}, nil
 	}
-	wait := e.uploadPackWaitTimeout
-	if wait <= 0 {
-		wait = 5 * time.Second
-	}
+	wait := e.uploadPackWaitTimeoutOrDefault()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			e.uploadPackTracer.recordReleaseSlot(reqID)
+			<-e.uploadPackSem
+		})
+	}
 	select {
 	case e.uploadPackSem <- struct{}{}:
-		return func() { <-e.uploadPackSem }, nil
+		e.uploadPackTracer.recordAcquireSlot(reqID)
+		return release, nil
 	case <-ctx.Done():
+		e.uploadPackTracer.recordCancelWaiting(reqID)
 		return nil, errUploadPackCanceled
 	case <-timer.C:
+		e.uploadPackTracer.recordRejectSlotBusy(reqID)
 		return nil, errUploadPackBusy
 	}
 }
@@ -77,7 +348,7 @@ func (e *Engine) uploadPackSnapshotLimit() int64 {
 	return maxUploadPackTotalSnapshotBytes
 }
 
-func (e *Engine) reserveUploadPackSnapshotBytes(delta int64) error {
+func (e *Engine) reserveUploadPackSnapshotBytesWithTrace(delta int64, reqID string, currentReserved int64, tracedUnits *int) error {
 	if e == nil || delta <= 0 {
 		return nil
 	}
@@ -85,25 +356,40 @@ func (e *Engine) reserveUploadPackSnapshotBytes(delta int64) error {
 	e.uploadPackMemMu.Lock()
 	defer e.uploadPackMemMu.Unlock()
 	if e.uploadPackSnapshotUsed+delta > limit {
+		e.uploadPackTracer.recordBudgetRejected(reqID)
 		return fmt.Errorf("%w: %d/%d bytes", errUploadPackMemBudget, e.uploadPackSnapshotUsed+delta, limit)
 	}
 	e.uploadPackSnapshotUsed += delta
+	if e.uploadPackTracer != nil && e.uploadPackTracer.unitBytes > 0 && tracedUnits != nil {
+		newUnits := int((currentReserved + delta) / e.uploadPackTracer.unitBytes)
+		for *tracedUnits < newUnits {
+			e.uploadPackTracer.recordReserveUnit(reqID)
+			*tracedUnits++
+		}
+	}
 	return nil
 }
 
-func (e *Engine) releaseUploadPackSnapshotBytes(delta int64) {
-	if e == nil || delta <= 0 {
+func (e *Engine) releaseUploadPackSnapshotBytesWithTrace(delta int64, reqID string, tracedUnits int) {
+	if e == nil || (delta <= 0 && tracedUnits <= 0) {
 		return
 	}
 	e.uploadPackMemMu.Lock()
-	e.uploadPackSnapshotUsed -= delta
-	if e.uploadPackSnapshotUsed < 0 {
-		e.uploadPackSnapshotUsed = 0
+	defer e.uploadPackMemMu.Unlock()
+	if delta > 0 {
+		e.uploadPackSnapshotUsed -= delta
+		if e.uploadPackSnapshotUsed < 0 {
+			e.uploadPackSnapshotUsed = 0
+		}
 	}
-	e.uploadPackMemMu.Unlock()
+	if tracedUnits > 0 {
+		e.uploadPackTracer.recordReleaseBudget(reqID)
+	}
 }
 
 func (e *Engine) handleUploadPackInfoRefs(w http.ResponseWriter) {
+	_, clearWrite := e.applyGitRouteWriteDeadline(w)
+	defer clearWrite()
 	e.mu.RLock()
 	adv, err := buildAdvRefsLocked(e.repo.Storer)
 	var out bytes.Buffer
@@ -133,7 +419,6 @@ func buildAdvRefsLocked(sto storer.EncodedObjectStorer) (*packp.AdvRefs, error) 
 		capability.NoProgress,
 		capability.Sideband64k,
 		capability.Sideband,
-		capability.IncludeTag,
 		capability.MultiACKDetailed,
 		capability.MultiACK,
 		capability.NoDone,
@@ -177,7 +462,12 @@ func buildAdvRefsLocked(sto storer.EncodedObjectStorer) (*packp.AdvRefs, error) 
 
 func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	release, err := e.acquireUploadPackSlot(ctx)
+	reqID := ""
+	if e.uploadPackTracer != nil {
+		reqID = strings.TrimSpace(r.Header.Get("X-Ark-Trace-Req"))
+		e.uploadPackTracer.recordRetryIfTerminal(reqID)
+	}
+	release, err := e.acquireUploadPackSlot(ctx, reqID)
 	if err != nil {
 		if errors.Is(err, errUploadPackCanceled) {
 			return
@@ -188,8 +478,35 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	var rc *http.ResponseController
+	if w != nil {
+		rc = http.NewResponseController(w)
+		defer func() {
+			_ = rc.SetReadDeadline(time.Time{})
+			_ = rc.SetWriteDeadline(time.Time{})
+		}()
+		if readTO := e.uploadPackReadTimeoutOrDefault(); readTO > 0 {
+			_ = rc.SetReadDeadline(time.Now().Add(readTO))
+		}
+	}
+
 	body, err := readUploadPackBody(r)
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	if err != nil {
+		e.uploadPackTracer.recordBeginCloseCancel(reqID)
+		if isRequestTimeoutErr(err) {
+			w.Header().Set("Connection", "close")
+			if rc != nil {
+				_ = rc.SetWriteDeadline(time.Now().Add(e.uploadPackWriteTimeoutOrDefault()))
+			}
+			http.Error(w, "upload-pack request body read timeout", http.StatusRequestTimeout)
+			if rc != nil {
+				_ = rc.Flush()
+			}
+			return
+		}
 		if errors.Is(err, errUploadPackTooLarge) {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
@@ -199,9 +516,13 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := parseUploadPackRequest(body)
 	if err != nil {
+		e.uploadPackTracer.recordBeginCloseCancel(reqID)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	opCtx, cancelOp := context.WithTimeout(ctx, e.uploadPackWriteTimeoutOrDefault())
+	defer cancelOp()
 
 	e.mu.RLock()
 	locked := true
@@ -213,17 +534,20 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if opCtx.Err() != nil {
+		e.uploadPackTracer.recordBeginCloseCancel(reqID)
 		return
 	}
 
 	wantCommits := make([]plumbing.Hash, 0, len(req.Wants))
 	wantTags := make([]plumbing.Hash, 0)
 	seenWantCommit := make(map[plumbing.Hash]bool, len(req.Wants))
+	seenWantTag := make(map[plumbing.Hash]bool)
 	for _, wantHash := range req.Wants {
-		commitHash, tagHash, wErr := resolveWantTargetLocked(e.repo.Storer, wantHash)
+		commitHash, tagHashes, wErr := resolveWantTargetLocked(e.repo.Storer, wantHash)
 		if wErr != nil {
 			unlock()
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			http.Error(w, fmt.Sprintf("unknown want object %s", wantHash.String()), http.StatusBadRequest)
 			return
 		}
@@ -231,8 +555,11 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 			seenWantCommit[commitHash] = true
 			wantCommits = append(wantCommits, commitHash)
 		}
-		if tagHash != nil {
-			wantTags = append(wantTags, *tagHash)
+		for _, th := range tagHashes {
+			if !seenWantTag[th] {
+				seenWantTag[th] = true
+				wantTags = append(wantTags, th)
+			}
 		}
 	}
 
@@ -252,9 +579,10 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	var included map[plumbing.Hash]bool
 	if req.HasDepth {
 		var depthErr error
-		included, shallows, unshallows, depthErr = computeShallowBoundaryLocked(ctx, e.repo.Storer, wantCommits, req.ClientShallows, req.Depth)
+		included, shallows, unshallows, depthErr = computeShallowBoundaryLocked(opCtx, e.repo.Storer, wantCommits, req.ClientShallows, req.Depth)
 		if depthErr != nil {
 			unlock()
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			if errors.Is(depthErr, context.Canceled) || errors.Is(depthErr, context.DeadlineExceeded) {
 				return
 			}
@@ -268,9 +596,10 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	var snap *memory.Storage
 	var releaseSnap func()
 	if sendPack {
-		haveCommits, haveObjs, haveErr := collectClientHaveObjectsLocked(ctx, e.repo.Storer, common, req.ClientShallows)
+		haveCommits, haveObjs, haveErr := collectClientHaveObjectsLocked(opCtx, e.repo.Storer, common, req.ClientShallows)
 		if haveErr != nil {
 			unlock()
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			if errors.Is(haveErr, context.Canceled) || errors.Is(haveErr, context.DeadlineExceeded) {
 				return
 			}
@@ -279,12 +608,13 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		}
 		var objErr error
 		if req.HasDepth {
-			objs, objErr = collectShallowObjectsLocked(ctx, e.repo.Storer, included, wantTags, haveCommits, haveObjs)
+			objs, objErr = collectShallowObjectsLocked(opCtx, e.repo.Storer, included, wantTags, haveCommits, haveObjs)
 		} else {
-			objs, objErr = collectFullObjectsLocked(ctx, e.repo.Storer, wantCommits, wantTags, haveCommits, haveObjs)
+			objs, objErr = collectFullObjectsLocked(opCtx, e.repo.Storer, wantCommits, wantTags, haveCommits, haveObjs)
 		}
 		if objErr != nil {
 			unlock()
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			if errors.Is(objErr, context.Canceled) || errors.Is(objErr, context.DeadlineExceeded) {
 				return
 			}
@@ -292,7 +622,7 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var snapErr error
-		snap, releaseSnap, snapErr = e.snapshotObjectsLocked(ctx, e.repo.Storer, objs)
+		snap, releaseSnap, snapErr = e.snapshotObjectsLocked(opCtx, e.repo.Storer, objs, reqID)
 		if snapErr != nil {
 			unlock()
 			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
@@ -310,14 +640,22 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock()
 
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if opCtx.Err() != nil {
+		e.uploadPackTracer.recordBeginCloseCancel(reqID)
 		return
+	}
+
+	if rc != nil {
+		if writeTO := e.uploadPackWriteTimeoutOrDefault(); writeTO > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(writeTO))
+		}
 	}
 
 	var hdrBuf bytes.Buffer
 	pe := pktline.NewEncoder(&hdrBuf)
 	if req.HasDepth {
 		if err := encodeShallowUpdate(pe, shallows, unshallows); err != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -343,7 +681,26 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(hdrBuf.Bytes())
+		if _, wErr := w.Write(hdrBuf.Bytes()); wErr != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
+			return
+		}
+		if rc != nil {
+			if fErr := rc.Flush(); fErr != nil && !errors.Is(fErr, errors.ErrUnsupported) {
+				e.uploadPackTracer.recordBeginCloseCancel(reqID)
+				return
+			}
+		}
+		e.uploadPackTracer.recordBeginCloseDone(reqID)
+		return
+	}
+
+	e.uploadPackTracer.recordStartStreaming(reqID)
+	if e.uploadPackBeforeStream != nil {
+		e.uploadPackBeforeStream(reqID)
+	}
+	if opCtx.Err() != nil {
+		e.uploadPackTracer.recordBeginCloseCancel(reqID)
 		return
 	}
 
@@ -364,15 +721,27 @@ func (e *Engine) handleUploadPack(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	w.Header().Set("Cache-Control", "no-cache")
 	if _, err := w.Write(hdrBuf.Bytes()); err != nil {
+		e.uploadPackTracer.recordBeginCloseWriteFail(reqID)
 		return
 	}
 
-	sw := newSidebandStreamWriter(ctx, w, req.Caps)
+	sw := newSidebandStreamWriter(opCtx, w, req.Caps)
 	enc := packfile.NewEncoder(sw, snap, false)
 	if _, err := enc.Encode(objs, 10); err != nil {
+		e.uploadPackTracer.recordBeginCloseWriteFail(reqID)
 		return
 	}
-	_ = sw.Close()
+	if err := sw.Close(); err != nil {
+		e.uploadPackTracer.recordBeginCloseWriteFail(reqID)
+		return
+	}
+	if rc != nil {
+		if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			e.uploadPackTracer.recordBeginCloseWriteFail(reqID)
+			return
+		}
+	}
+	e.uploadPackTracer.recordBeginCloseDone(reqID)
 }
 
 func readUploadPackBody(r *http.Request) ([]byte, error) {
@@ -562,9 +931,9 @@ func parseStrictHexHash(raw string) (plumbing.Hash, error) {
 	return plumbing.NewHash(strings.ToLower(raw)), nil
 }
 
-func resolveWantTargetLocked(sto storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, *plumbing.Hash, error) {
+func resolveWantTargetLocked(sto storer.EncodedObjectStorer, h plumbing.Hash) (plumbing.Hash, []plumbing.Hash, error) {
 	cur := h
-	var firstTag *plumbing.Hash
+	var tags []plumbing.Hash
 	for hop := 0; hop < 8; hop++ {
 		obj, err := sto.EncodedObject(plumbing.AnyObject, cur)
 		if err != nil {
@@ -572,16 +941,13 @@ func resolveWantTargetLocked(sto storer.EncodedObjectStorer, h plumbing.Hash) (p
 		}
 		switch obj.Type() {
 		case plumbing.CommitObject:
-			return cur, firstTag, nil
+			return cur, tags, nil
 		case plumbing.TagObject:
 			tag, err := object.GetTag(sto, cur)
 			if err != nil {
 				return plumbing.ZeroHash, nil, err
 			}
-			if firstTag == nil {
-				cp := cur
-				firstTag = &cp
-			}
+			tags = append(tags, cur)
 			cur = tag.Target
 		default:
 			return plumbing.ZeroHash, nil, fmt.Errorf("want %s is %s, not commit or tag", cur.String(), obj.Type().String())
@@ -872,23 +1238,30 @@ func collectTreeObjectsLocked(
 	return nil
 }
 
-func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedObjectStorer, objs []plumbing.Hash) (*memory.Storage, func(), error) {
+func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedObjectStorer, objs []plumbing.Hash, reqID string) (*memory.Storage, func(), error) {
 	snap := memory.NewStorage()
 	var totalBytes int64
 	var reserved int64
+	var tracedUnits int
+	var once sync.Once
 	release := func() {
-		if reserved > 0 {
-			e.releaseUploadPackSnapshotBytes(reserved)
-			reserved = 0
-		}
+		once.Do(func() {
+			if reserved > 0 || tracedUnits > 0 {
+				e.releaseUploadPackSnapshotBytesWithTrace(reserved, reqID, tracedUnits)
+				reserved = 0
+				tracedUnits = 0
+			}
+		})
 	}
 	for _, h := range objs {
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, ctxErr
 		}
 		obj, err := src.EncodedObject(plumbing.AnyObject, h)
 		if err != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, err
 		}
@@ -898,25 +1271,35 @@ func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedOb
 		}
 		totalBytes += sz
 		if totalBytes > maxUploadPackUnpackedBytes {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, fmt.Errorf("upload-pack unpacked object size exceeds %d bytes", maxUploadPackUnpackedBytes)
 		}
-		if err := e.reserveUploadPackSnapshotBytes(sz); err != nil {
+		prevUnits := tracedUnits
+		if err := e.reserveUploadPackSnapshotBytesWithTrace(sz, reqID, reserved, &tracedUnits); err != nil {
+			if !errors.Is(err, errUploadPackMemBudget) {
+				e.uploadPackTracer.recordBeginCloseCancel(reqID)
+			}
 			release()
 			return nil, nil, err
 		}
 		reserved += sz
+		if tracedUnits > prevUnits && e.uploadPackAfterReserve != nil {
+			e.uploadPackAfterReserve(reqID, tracedUnits)
+		}
 		dstObj := snap.NewEncodedObject()
 		dstObj.SetType(obj.Type())
 		dstObj.SetSize(obj.Size())
 		rc, err := obj.Reader()
 		if err != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, err
 		}
 		wc, err := dstObj.Writer()
 		if err != nil {
 			_ = rc.Close()
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, err
 		}
@@ -924,18 +1307,22 @@ func (e *Engine) snapshotObjectsLocked(ctx context.Context, src storer.EncodedOb
 		closeW := wc.Close()
 		closeR := rc.Close()
 		if cpErr != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, cpErr
 		}
 		if closeW != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, closeW
 		}
 		if closeR != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, closeR
 		}
 		if _, err := snap.SetEncodedObject(dstObj); err != nil {
+			e.uploadPackTracer.recordBeginCloseCancel(reqID)
 			release()
 			return nil, nil, err
 		}
