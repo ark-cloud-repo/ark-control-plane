@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -79,22 +80,43 @@ type BundleOp struct {
 }
 
 type LeaseCommitResult struct {
-	Ops     []BundleOp
-	Actions []*arkv1.ActionItem
+	Ops            []BundleOp
+	Actions        []*arkv1.ActionItem
+	PendingBatchID string
+	PendingBatch   json.RawMessage
 }
 
 type LeaseCommitFn func(currentHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*LeaseCommitResult, error)
 
+type UnsettledPendingBatch struct {
+	BatchID       string
+	CommitRevID   string
+	PreBatchRevID string
+	Payload       json.RawMessage
+}
+
+type PendingBatchHistoryEntry struct {
+	BatchID       string
+	CommitRevID   string
+	PreBatchRevID string
+	Payload       json.RawMessage
+	Settled       bool
+	Reverted      bool
+}
+
 type trailerPayload struct {
-	ActivityID    string                  `json:"activity_id"`
-	TenantID      string                  `json:"tenant_id"`
-	Title         string                  `json:"title"`
-	Actor         string                  `json:"actor"`
-	SourceIP      string                  `json:"source_ip"`
-	Status        arkv1.ActivityStatus    `json:"status"`
-	FailureReason string                  `json:"failure_reason,omitempty"`
-	Timing        *arkv1.ValidationTiming `json:"timing,omitempty"`
-	Actions       []*arkv1.ActionItem     `json:"actions"`
+	ActivityID         string                  `json:"activity_id"`
+	TenantID           string                  `json:"tenant_id"`
+	Title              string                  `json:"title"`
+	Actor              string                  `json:"actor"`
+	SourceIP           string                  `json:"source_ip"`
+	Status             arkv1.ActivityStatus    `json:"status"`
+	FailureReason      string                  `json:"failure_reason,omitempty"`
+	Timing             *arkv1.ValidationTiming `json:"timing,omitempty"`
+	Actions            []*arkv1.ActionItem     `json:"actions"`
+	PreBatchRevisionID string                  `json:"pre_batch_revision_id,omitempty"`
+	PendingBatchID     string                  `json:"pending_batch_id,omitempty"`
+	PendingBatch       json.RawMessage         `json:"pending_batch,omitempty"`
 }
 
 type Engine struct {
@@ -161,13 +183,21 @@ func (e *Engine) LastCommitForPath(filePath string) (string, error) {
 }
 
 func (e *Engine) lastCommitForPathLocked(filePath string) string {
-	cleanPath := strings.TrimPrefix(path.Clean(filePath), "/")
 	head, err := e.repo.Head()
 	if err != nil {
 		return ""
 	}
 	cur, err := e.repo.CommitObject(head.Hash())
 	if err != nil {
+		return ""
+	}
+	return e.lastCommitForPathFromLocked(cur, filePath)
+}
+
+func (e *Engine) lastCommitForPathFromLocked(start *object.Commit, filePath string) string {
+	cleanPath := strings.TrimPrefix(path.Clean(filePath), "/")
+	cur := start
+	if cur == nil {
 		return ""
 	}
 	curTree, err := cur.Tree()
@@ -213,6 +243,90 @@ func (e *Engine) lastCommitForPathLocked(filePath string) string {
 		cur = parent
 		curEntry = pEntry
 	}
+}
+
+func (e *Engine) isAncestorLocked(ancestor plumbing.Hash, desc *object.Commit) bool {
+	if desc == nil {
+		return false
+	}
+	queue := []*object.Commit{desc}
+	visited := map[plumbing.Hash]bool{desc.Hash: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.Hash == ancestor {
+			return true
+		}
+		for _, ph := range cur.ParentHashes {
+			if visited[ph] {
+				continue
+			}
+			visited[ph] = true
+			if p, err := e.repo.CommitObject(ph); err == nil {
+				queue = append(queue, p)
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) RevisionContainsCommit(appliedRevID, batchCommitRevID string, paths []string) (bool, error) {
+	appliedRevID = strings.TrimSpace(appliedRevID)
+	batchCommitRevID = strings.TrimSpace(batchCommitRevID)
+	if appliedRevID == "" || batchCommitRevID == "" {
+		return false, nil
+	}
+	if appliedRevID == batchCommitRevID {
+		return true, nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	appliedCommit, err := e.resolveCommitLocked(appliedRevID)
+	if err != nil {
+		return false, nil
+	}
+	batchCommit, err := e.resolveCommitLocked(batchCommitRevID)
+	if err != nil {
+		return false, nil
+	}
+	if !e.isAncestorLocked(batchCommit.Hash, appliedCommit) {
+		return false, nil
+	}
+	if len(paths) == 0 {
+		return true, nil
+	}
+	appliedFiles, err := readTreeFiles(appliedCommit)
+	if err != nil {
+		return false, err
+	}
+	batchFiles, err := readTreeFiles(batchCommit)
+	if err != nil {
+		return false, err
+	}
+	for _, rawPath := range paths {
+		cleanPath := strings.TrimPrefix(path.Clean(rawPath), "/")
+		if cleanPath == "" || cleanPath == "." {
+			continue
+		}
+		aBytes, aOK := appliedFiles[cleanPath]
+		bBytes, bOK := batchFiles[cleanPath]
+		if aOK == bOK && (!aOK || bytes.Equal(aBytes, bBytes)) {
+			continue
+		}
+		lastRev := e.lastCommitForPathFromLocked(appliedCommit, cleanPath)
+		if lastRev == "" {
+			return false, nil
+		}
+		if lastRev == batchCommit.Hash.String() {
+			continue
+		}
+		lastCommit, cErr := e.repo.CommitObject(plumbing.NewHash(lastRev))
+		if cErr != nil || !e.isAncestorLocked(batchCommit.Hash, lastCommit) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (e *Engine) HeadRevision() (string, error) {
@@ -360,7 +474,7 @@ func (e *Engine) CommitWithLeaseCheck(
 	if err != nil {
 		return nil, nil, curHead, err
 	}
-	ev, rev, err := e.commitTreeLocked(
+	ev, rev, err := e.commitTreeWithPendingLocked(
 		actor,
 		sourceIP,
 		tenantID,
@@ -371,6 +485,9 @@ func (e *Engine) CommitWithLeaseCheck(
 		res.Actions,
 		treeHash,
 		parents,
+		curHead,
+		res.PendingBatchID,
+		res.PendingBatch,
 	)
 	if err != nil {
 		return nil, nil, curHead, err
@@ -387,6 +504,34 @@ func (e *Engine) commitTreeLocked(
 	treeHash plumbing.Hash,
 	parents []plumbing.Hash,
 ) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
+	return e.commitTreeWithPendingLocked(
+		actor,
+		sourceIP,
+		tenantID,
+		title,
+		status,
+		failureReason,
+		timing,
+		actions,
+		treeHash,
+		parents,
+		"",
+		"",
+		nil,
+	)
+}
+
+func (e *Engine) commitTreeWithPendingLocked(
+	actor, sourceIP, tenantID, title string,
+	status arkv1.ActivityStatus,
+	failureReason string,
+	timing *arkv1.ValidationTiming,
+	actions []*arkv1.ActionItem,
+	treeHash plumbing.Hash,
+	parents []plumbing.Hash,
+	preBatchRevID, pendingBatchID string,
+	pendingBatch json.RawMessage,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, error) {
 	if actor == "" {
 		actor = "admin@ark"
 	}
@@ -396,15 +541,18 @@ func (e *Engine) commitTreeLocked(
 	now := time.Now().UTC()
 	activityID := newActivityID()
 	payload := trailerPayload{
-		ActivityID:    activityID,
-		TenantID:      tenantID,
-		Title:         title,
-		Actor:         actor,
-		SourceIP:      sourceIP,
-		Status:        status,
-		FailureReason: failureReason,
-		Timing:        timing,
-		Actions:       actions,
+		ActivityID:         activityID,
+		TenantID:           tenantID,
+		Title:              title,
+		Actor:              actor,
+		SourceIP:           sourceIP,
+		Status:             status,
+		FailureReason:      failureReason,
+		Timing:             timing,
+		Actions:            actions,
+		PreBatchRevisionID: preBatchRevID,
+		PendingBatchID:     pendingBatchID,
+		PendingBatch:       pendingBatch,
 	}
 	rawTrailer, err := json.Marshal(payload)
 	if err != nil {
@@ -646,6 +794,7 @@ func (e *Engine) RollbackToBefore(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	_ = e.markAllPendingSettledLocked(plumbing.NewHash(rev.Id))
 	return ev, rev, dstFiles, nil
 }
 
@@ -703,6 +852,7 @@ func (e *Engine) RestoreToRevision(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	_ = e.markAllPendingSettledLocked(plumbing.NewHash(rev.Id))
 	return ev, rev, dstFiles, nil
 }
 
@@ -1099,7 +1249,7 @@ func storeDirNode(repo *git.Repository, node *dirNode) (plumbing.Hash, error) {
 	return repo.Storer.SetEncodedObject(obj)
 }
 
-func parseCommitActivity(c *object.Commit) (*arkv1.ActivityEvent, bool) {
+func parseCommitTrailer(c *object.Commit) (*trailerPayload, bool) {
 	for _, line := range strings.Split(c.Message, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, actionEventsTrailer) {
@@ -1108,22 +1258,30 @@ func parseCommitActivity(c *object.Commit) (*arkv1.ActivityEvent, bool) {
 			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 				return nil, false
 			}
-			return &arkv1.ActivityEvent{
-				Id:            payload.ActivityID,
-				TenantId:      payload.TenantID,
-				RevisionId:    c.Hash.String(),
-				Title:         payload.Title,
-				Actor:         payload.Actor,
-				SourceIp:      payload.SourceIP,
-				Status:        payload.Status,
-				FailureReason: payload.FailureReason,
-				Timing:        payload.Timing,
-				Actions:       payload.Actions,
-				OccurredAt:    timestamppb.New(c.Author.When),
-			}, true
+			return &payload, true
 		}
 	}
 	return nil, false
+}
+
+func parseCommitActivity(c *object.Commit) (*arkv1.ActivityEvent, bool) {
+	payload, ok := parseCommitTrailer(c)
+	if !ok {
+		return nil, false
+	}
+	return &arkv1.ActivityEvent{
+		Id:            payload.ActivityID,
+		TenantId:      payload.TenantID,
+		RevisionId:    c.Hash.String(),
+		Title:         payload.Title,
+		Actor:         payload.Actor,
+		SourceIp:      payload.SourceIP,
+		Status:        payload.Status,
+		FailureReason: payload.FailureReason,
+		Timing:        payload.Timing,
+		Actions:       payload.Actions,
+		OccurredAt:    timestamppb.New(c.Author.When),
+	}, true
 }
 
 func hasActionType(actions []*arkv1.ActionItem, target arkv1.ActionType) bool {
@@ -1284,4 +1442,188 @@ func formatSpecValue(v any) string {
 		return "none"
 	}
 	return fmt.Sprint(v)
+}
+
+func settledRefName(batchID string) plumbing.ReferenceName {
+	safe := strings.NewReplacer("/", "-", "..", "-", " ", "-").Replace(strings.TrimSpace(batchID))
+	return plumbing.ReferenceName("refs/ark/settled/" + safe)
+}
+
+func revertedRefName(batchID string) plumbing.ReferenceName {
+	safe := strings.NewReplacer("/", "-", "..", "-", " ", "-").Replace(strings.TrimSpace(batchID))
+	return plumbing.ReferenceName("refs/ark/settled-reverted/" + safe)
+}
+
+func supersededMemberRefName(batchID, memberKey string) plumbing.ReferenceName {
+	safe := strings.NewReplacer("/", "-", "..", "-", " ", "-").Replace(strings.TrimSpace(batchID))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(memberKey)))
+	return plumbing.ReferenceName("refs/ark/superseded/" + safe + "/" + hex.EncodeToString(sum[:16]))
+}
+
+func (e *Engine) MarkPendingBatchSettled(batchID string) error {
+	if strings.TrimSpace(batchID) == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	head, err := e.repo.Head()
+	if err != nil {
+		return err
+	}
+	ref := plumbing.NewHashReference(settledRefName(batchID), head.Hash())
+	return e.repo.Storer.SetReference(ref)
+}
+
+func (e *Engine) MarkPendingBatchReverted(batchID string) error {
+	if strings.TrimSpace(batchID) == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	head, err := e.repo.Head()
+	if err != nil {
+		return err
+	}
+	if err := e.repo.Storer.SetReference(plumbing.NewHashReference(settledRefName(batchID), head.Hash())); err != nil {
+		return err
+	}
+	return e.repo.Storer.SetReference(plumbing.NewHashReference(revertedRefName(batchID), head.Hash()))
+}
+
+func (e *Engine) MarkPendingBatchMemberSuperseded(batchID, memberKey string) error {
+	if strings.TrimSpace(batchID) == "" || strings.TrimSpace(memberKey) == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	head, err := e.repo.Head()
+	if err != nil {
+		return err
+	}
+	ref := plumbing.NewHashReference(supersededMemberRefName(batchID, memberKey), head.Hash())
+	return e.repo.Storer.SetReference(ref)
+}
+
+func (e *Engine) IsPendingBatchMemberSuperseded(batchID, memberKey string) bool {
+	if strings.TrimSpace(batchID) == "" || strings.TrimSpace(memberKey) == "" {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	_, err := e.repo.Storer.Reference(supersededMemberRefName(batchID, memberKey))
+	return err == nil
+}
+
+func (e *Engine) ListPendingBatches() ([]PendingBatchHistoryEntry, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var out []PendingBatchHistoryEntry
+	seen := make(map[string]bool)
+	err = iter.ForEach(func(c *object.Commit) error {
+		payload, ok := parseCommitTrailer(c)
+		if !ok || payload.PendingBatchID == "" || len(payload.PendingBatch) == 0 {
+			return nil
+		}
+		if seen[payload.PendingBatchID] {
+			return nil
+		}
+		seen[payload.PendingBatchID] = true
+		_, settledErr := e.repo.Storer.Reference(settledRefName(payload.PendingBatchID))
+		_, revertedErr := e.repo.Storer.Reference(revertedRefName(payload.PendingBatchID))
+		copied := make([]byte, len(payload.PendingBatch))
+		copy(copied, payload.PendingBatch)
+		out = append(out, PendingBatchHistoryEntry{
+			BatchID:       payload.PendingBatchID,
+			CommitRevID:   c.Hash.String(),
+			PreBatchRevID: payload.PreBatchRevisionID,
+			Payload:       copied,
+			Settled:       settledErr == nil,
+			Reverted:      revertedErr == nil,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+func (e *Engine) ListUnsettledPendingBatches() ([]UnsettledPendingBatch, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	iter, err := e.repo.Log(&git.LogOptions{From: head.Hash()})
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var out []UnsettledPendingBatch
+	seen := make(map[string]bool)
+	err = iter.ForEach(func(c *object.Commit) error {
+		payload, ok := parseCommitTrailer(c)
+		if !ok || payload.PendingBatchID == "" || len(payload.PendingBatch) == 0 {
+			return nil
+		}
+		if seen[payload.PendingBatchID] {
+			return nil
+		}
+		seen[payload.PendingBatchID] = true
+		if _, refErr := e.repo.Storer.Reference(settledRefName(payload.PendingBatchID)); refErr == nil {
+			return nil
+		}
+		copied := make([]byte, len(payload.PendingBatch))
+		copy(copied, payload.PendingBatch)
+		out = append(out, UnsettledPendingBatch{
+			BatchID:       payload.PendingBatchID,
+			CommitRevID:   c.Hash.String(),
+			PreBatchRevID: payload.PreBatchRevisionID,
+			Payload:       copied,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+func (e *Engine) markAllPendingSettledLocked(headHash plumbing.Hash) error {
+	iter, err := e.repo.Log(&git.LogOptions{From: headHash})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	return iter.ForEach(func(c *object.Commit) error {
+		payload, ok := parseCommitTrailer(c)
+		if !ok || payload.PendingBatchID == "" {
+			return nil
+		}
+		ref := plumbing.NewHashReference(settledRefName(payload.PendingBatchID), headHash)
+		_ = e.repo.Storer.SetReference(ref)
+		return nil
+	})
 }
