@@ -1,6 +1,7 @@
 package tlsutil
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -341,32 +342,99 @@ func runScenarioKeylessTargetCAKeyConflictPreservesBoth(t *testing.T, tracePath 
 	runTLSMigrationConform(t, tracePath, 4, "DetectConflict", "ConflictFailed")
 }
 
+func runScenarioFullMultifileTargetConflictPreservesBoth(t *testing.T, tracePath string) {
+	t.Helper()
+	tmp := t.TempDir()
+	rec := newConformRecorder(t, tracePath)
+	legacyDir := filepath.Join(tmp, "legacy", "tls")
+	caPVCDir := filepath.Join(tmp, "ca-pvc", "tls")
+	hashes := seedLegacyBundleA(t, legacyDir, true)
+	if err := os.MkdirAll(caPVCDir, 0o700); err != nil {
+		t.Fatalf("mkdir caPVCDir: %v", err)
+	}
+	caBPEM, caBKeyPEM, tlsBPEM, tlsBKeyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+	targetFiles := map[string]struct {
+		raw  []byte
+		mode os.FileMode
+	}{
+		"ca.crt":  {raw: caBPEM, mode: 0o644},
+		"ca.key":  {raw: caBKeyPEM, mode: 0o600},
+		"tls.crt": {raw: tlsBPEM, mode: 0o644},
+		"tls.key": {raw: tlsBKeyPEM, mode: 0o600},
+	}
+	for name, f := range targetFiles {
+		if err := os.WriteFile(filepath.Join(caPVCDir, name), f.raw, f.mode); err != nil {
+			t.Fatalf("write target %s: %v", name, err)
+		}
+	}
+
+	cfg := LegacyMigrateConfig{
+		LegacyDir: legacyDir,
+		PVCDir:    caPVCDir,
+		TargetUID: os.Geteuid(),
+		TargetGID: os.Getegid(),
+		Trace:     &MigrationTraceSession{Recorder: rec, Baseline: hashes},
+	}
+	if err := MigrateLegacyTLS(cfg); !errors.Is(err, ErrTLSMigrationConflict) {
+		t.Fatalf("expected ErrTLSMigrationConflict, got %v", err)
+	}
+	if err := MigrateLegacyTLS(cfg); !errors.Is(err, ErrTLSMigrationConflict) {
+		t.Fatalf("expected ErrTLSMigrationConflict on retry, got %v", err)
+	}
+	for name, wantHash := range hashes {
+		got, err := os.ReadFile(filepath.Join(legacyDir, name))
+		if err != nil || sha256.Sum256(got) != wantHash {
+			t.Fatalf("legacy %s modified during conflict: %v", name, err)
+		}
+	}
+	for name, f := range targetFiles {
+		got, err := os.ReadFile(filepath.Join(caPVCDir, name))
+		if err != nil || !bytes.Equal(got, f.raw) {
+			t.Fatalf("target %s modified during conflict: %v", name, err)
+		}
+	}
+	closeConformRecorder(t, rec)
+	runTLSMigrationConform(t, tracePath, 4, "DetectConflict", "ConflictFailed")
+}
+
+func traceOutDir(t *testing.T) string {
+	t.Helper()
+	if d := strings.TrimSpace(os.Getenv("ARK_EXPORT_TLS_TRACES_DIR")); d != "" {
+		return d
+	}
+	return t.TempDir()
+}
+
 func TestMigrateLegacyTLSConformFullNormalAndRestart(t *testing.T) {
-	runScenarioFullNormalAndRestart(t, filepath.Join(t.TempDir(), "tlsmigration_01_full_normal_and_restart.ndjson"))
+	runScenarioFullNormalAndRestart(t, filepath.Join(traceOutDir(t), "tlsmigration_01_full_normal_and_restart.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformFullCrashDuringCopyAndRetry(t *testing.T) {
-	runScenarioFullCrashDuringCopyAndRetry(t, filepath.Join(t.TempDir(), "tlsmigration_02_full_copy_crash_and_retry.ndjson"))
+	runScenarioFullCrashDuringCopyAndRetry(t, filepath.Join(traceOutDir(t), "tlsmigration_02_full_copy_crash_and_retry.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformFullCrashDuringCleanupAndRetry(t *testing.T) {
-	runScenarioFullCrashDuringCleanupAndRetry(t, filepath.Join(t.TempDir(), "tlsmigration_03_full_cleanup_crash_and_retry.ndjson"))
+	runScenarioFullCrashDuringCleanupAndRetry(t, filepath.Join(traceOutDir(t), "tlsmigration_03_full_cleanup_crash_and_retry.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformFullTargetConflictPreservesBoth(t *testing.T) {
-	runScenarioFullTargetConflictPreservesBoth(t, filepath.Join(t.TempDir(), "tlsmigration_04_full_conflict_preserves_both.ndjson"))
+	runScenarioFullTargetConflictPreservesBoth(t, filepath.Join(traceOutDir(t), "tlsmigration_04_full_conflict_preserves_both.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformKeylessNormalAndRestart(t *testing.T) {
-	runScenarioKeylessNormalAndRestart(t, filepath.Join(t.TempDir(), "tlsmigration_05_keyless_normal_and_restart.ndjson"))
+	runScenarioKeylessNormalAndRestart(t, filepath.Join(traceOutDir(t), "tlsmigration_05_keyless_normal_and_restart.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformKeylessCrashDuringCleanupAndRetry(t *testing.T) {
-	runScenarioKeylessCrashDuringCleanupAndRetry(t, filepath.Join(t.TempDir(), "tlsmigration_06_keyless_cleanup_crash_and_retry.ndjson"))
+	runScenarioKeylessCrashDuringCleanupAndRetry(t, filepath.Join(traceOutDir(t), "tlsmigration_06_keyless_cleanup_crash_and_retry.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformKeylessTargetCAKeyConflictPreservesBoth(t *testing.T) {
-	runScenarioKeylessTargetCAKeyConflictPreservesBoth(t, filepath.Join(t.TempDir(), "tlsmigration_07_keyless_target_cakey_conflict.ndjson"))
+	runScenarioKeylessTargetCAKeyConflictPreservesBoth(t, filepath.Join(traceOutDir(t), "tlsmigration_07_keyless_target_cakey_conflict.ndjson"))
+}
+
+func TestMigrateLegacyTLSConformFullMultifileTargetConflictPreservesBoth(t *testing.T) {
+	runScenarioFullMultifileTargetConflictPreservesBoth(t, filepath.Join(traceOutDir(t), "tlsmigration_08_full_multifile_target_conflict_preserves_both.ndjson"))
 }
 
 func TestMigrateLegacyTLSConformNegativeViolationRejected(t *testing.T) {
@@ -375,12 +443,16 @@ func TestMigrateLegacyTLSConformNegativeViolationRejected(t *testing.T) {
 	rec := newConformRecorder(t, tracePath)
 	if err := rec.Record(trace.Observation{
 		State: map[string]any{
-			"bundleKind":      "Full",
-			"phase":           "Idle",
-			"legacy":          map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
-			"target":          map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
-			"targetDirSynced": false,
-			"targetVerified":  false,
+			"bundleKind":         "Full",
+			"phase":              "Idle",
+			"legacy":             map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
+			"target":             map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
+			"targetDirSynced":    false,
+			"targetVerified":     false,
+			"initLegacy":         map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
+			"initTarget":         map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
+			"prevLegacy":         map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
+			"prevCleanupAllowed": false,
 		},
 	}); err != nil {
 		t.Fatalf("record initial invalid observation: %v", err)
@@ -389,12 +461,16 @@ func TestMigrateLegacyTLSConformNegativeViolationRejected(t *testing.T) {
 		Action: "RemoveLegacyFile",
 		Params: []any{"ca_key"},
 		State: map[string]any{
-			"bundleKind":      "Full",
-			"phase":           "CleaningLegacy",
-			"legacy":          map[string]string{"ca_crt": "A", "ca_key": "Absent", "tls_crt": "A", "tls_key": "A"},
-			"target":          map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
-			"targetDirSynced": false,
-			"targetVerified":  false,
+			"bundleKind":         "Full",
+			"phase":              "CleaningLegacy",
+			"legacy":             map[string]string{"ca_crt": "A", "ca_key": "Absent", "tls_crt": "A", "tls_key": "A"},
+			"target":             map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
+			"targetDirSynced":    false,
+			"targetVerified":     false,
+			"initLegacy":         map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
+			"initTarget":         map[string]string{"ca_crt": "Absent", "ca_key": "B", "tls_crt": "Absent", "tls_key": "Absent"},
+			"prevLegacy":         map[string]string{"ca_crt": "A", "ca_key": "A", "tls_crt": "A", "tls_key": "A"},
+			"prevCleanupAllowed": false,
 		},
 	}); err != nil {
 		t.Fatalf("record violating observation: %v", err)

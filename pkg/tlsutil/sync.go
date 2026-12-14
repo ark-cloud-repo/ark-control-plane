@@ -63,11 +63,15 @@ type LegacyMigrateConfig struct {
 }
 
 type MigrationTraceSession struct {
-	Recorder   *trace.Recorder
-	Baseline   map[string][32]byte
-	started    bool
-	phase      string
-	bundleKind string
+	Recorder           *trace.Recorder
+	Baseline           map[string][32]byte
+	started            bool
+	phase              string
+	bundleKind         string
+	initLegacy         map[string]string
+	initTarget         map[string]string
+	lastLegacy         map[string]string
+	lastCleanupAllowed bool
 }
 
 const (
@@ -711,6 +715,42 @@ func (cfg LegacyMigrateConfig) recordRestartOrInit(legacyDir, pvcDir string, leg
 	}
 }
 
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func computeCleanupAllowed(bundleKind, phase string, dirSynced, verified bool, tgtState map[string]string) bool {
+	if phase != "CleaningLegacy" || !dirSynced || !verified {
+		return false
+	}
+	for _, f := range managedTLSFiles {
+		if tgtState[f.tlaKey] == "B" {
+			return false
+		}
+	}
+	if bundleKind == bundleKindKeyless {
+		if tgtState["ca_key"] != "Absent" {
+			return false
+		}
+		for _, f := range keylessTLSFiles {
+			if tgtState[f.tlaKey] != "A" {
+				return false
+			}
+		}
+		return true
+	}
+	for _, f := range managedTLSFiles {
+		if tgtState[f.tlaKey] != "A" {
+			return false
+		}
+	}
+	return true
+}
+
 func (cfg LegacyMigrateConfig) recordTrace(action string, params any, phase string, dirSynced, verified bool, legacyDir, pvcDir string) error {
 	if cfg.Trace == nil || cfg.Trace.Recorder == nil {
 		return nil
@@ -723,17 +763,34 @@ func (cfg LegacyMigrateConfig) recordTrace(action string, params any, phase stri
 	if err != nil {
 		return err
 	}
+	var prevLegacy map[string]string
+	var prevCleanupAllowed bool
+	if action == "" || cfg.Trace.initLegacy == nil {
+		cfg.Trace.initLegacy = cloneStringMap(legState)
+		cfg.Trace.initTarget = cloneStringMap(tgtState)
+		prevLegacy = cloneStringMap(legState)
+		prevCleanupAllowed = false
+	} else {
+		prevLegacy = cloneStringMap(cfg.Trace.lastLegacy)
+		prevCleanupAllowed = cfg.Trace.lastCleanupAllowed
+	}
 	cfg.Trace.phase = phase
+	cfg.Trace.lastLegacy = cloneStringMap(legState)
+	cfg.Trace.lastCleanupAllowed = computeCleanupAllowed(cfg.Trace.bundleKind, phase, dirSynced, verified, tgtState)
 	return cfg.Trace.Recorder.Record(trace.Observation{
 		Action: action,
 		Params: params,
 		State: map[string]any{
-			"bundleKind":      cfg.Trace.bundleKind,
-			"phase":           phase,
-			"legacy":          legState,
-			"target":          tgtState,
-			"targetDirSynced": dirSynced,
-			"targetVerified":  verified,
+			"bundleKind":         cfg.Trace.bundleKind,
+			"phase":              phase,
+			"legacy":             legState,
+			"target":             tgtState,
+			"targetDirSynced":    dirSynced,
+			"targetVerified":     verified,
+			"initLegacy":         cloneStringMap(cfg.Trace.initLegacy),
+			"initTarget":         cloneStringMap(cfg.Trace.initTarget),
+			"prevLegacy":         prevLegacy,
+			"prevCleanupAllowed": prevCleanupAllowed,
 		},
 	})
 }
