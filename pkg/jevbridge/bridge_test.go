@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
@@ -224,5 +225,46 @@ func TestBridgeFallbackNICSameNameAsSubnetDisambiguation(t *testing.T) {
 	}
 	if subByToken["subnet-db"] != "subnet-db" {
 		t.Fatalf("expected subnet-db nic rewired to subnet-db, got %+v", subByToken)
+	}
+}
+
+func TestBridgePropagatesMCPToolErrorWithoutFallback(t *testing.T) {
+	ctx := context.Background()
+	store := seedMultiNICTestStore(t)
+
+	const rejectionMsg = "ambiguous intent: progressive reference clause detected"
+	mcpToolErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"` + rejectionMsg + `"}]}}`))
+	}))
+	defer mcpToolErr.Close()
+
+	_, err := NewClient(mcpToolErr.URL).Compile(ctx, store, "prod-core", "create vpc prod-vpc and create subnet app-sub in prod-vpc")
+	if !errors.Is(err, ErrInvalidIntent) || !strings.Contains(err.Error(), rejectionMsg) {
+		t.Fatalf("expected ErrInvalidIntent containing %q without deterministic fallback, got %v", rejectionMsg, err)
+	}
+
+	mcpMissingTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[{"operation_id":"op-1","action":"OPERATION_ACTION_UPDATE","kind":"RESOURCE_KIND_VIRTUAL_MACHINE","target_name":"missing-vm","spec":{"vcpu":4}}]}}}`))
+	}))
+	defer mcpMissingTarget.Close()
+
+	_, err = NewClient(mcpMissingTarget.URL).Compile(ctx, store, "prod-core", "update vm vm-custom-net0 to 4 vcpu")
+	if !errors.Is(err, ErrInvalidIntent) || !strings.Contains(err.Error(), "missing-vm") {
+		t.Fatalf("expected ErrInvalidIntent for nonexistent update target without deterministic fallback, got %v", err)
+	}
+
+	mcp500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "mcp outage", http.StatusInternalServerError)
+	}))
+	defer mcp500.Close()
+
+	fbRes, err := NewClient(mcp500.URL).Compile(ctx, store, "prod-core", "create vm qa-fallback-vm in subnet subnet-app")
+	if err != nil {
+		t.Fatalf("expected HTTP 500 to fall back to compileDeterministic, got %v", err)
+	}
+	if fbRes.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK {
+		t.Fatalf("expected DETERMINISTIC_FALLBACK on HTTP 500, got %v", fbRes.EngineSource)
 	}
 }

@@ -341,7 +341,7 @@ func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt
 		if err == nil {
 			return res, nil
 		}
-		if errors.Is(err, ErrBlockedResource) || errors.Is(err, ErrTooManyOperations) {
+		if errors.Is(err, ErrBlockedResource) || errors.Is(err, ErrTooManyOperations) || errors.Is(err, ErrInvalidIntent) {
 			return nil, err
 		}
 		fallbackReason = err.Error()
@@ -408,7 +408,7 @@ func (c *Client) callMCP(
 		if len(rpcResp.Result.Content) > 0 && rpcResp.Result.Content[0].Text != "" {
 			msg = rpcResp.Result.Content[0].Text
 		}
-		return nil, errors.New(msg)
+		return nil, fmt.Errorf("%w: %s", ErrInvalidIntent, msg)
 	}
 
 	rawPayload := rpcResp.Result.StructuredContent
