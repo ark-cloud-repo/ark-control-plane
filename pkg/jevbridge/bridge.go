@@ -341,7 +341,7 @@ func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt
 		if err == nil {
 			return res, nil
 		}
-		if errors.Is(err, ErrBlockedResource) || errors.Is(err, ErrTooManyOperations) {
+		if errors.Is(err, ErrBlockedResource) || errors.Is(err, ErrTooManyOperations) || errors.Is(err, ErrInvalidIntent) {
 			return nil, err
 		}
 		fallbackReason = err.Error()
@@ -408,7 +408,7 @@ func (c *Client) callMCP(
 		if len(rpcResp.Result.Content) > 0 && rpcResp.Result.Content[0].Text != "" {
 			msg = rpcResp.Result.Content[0].Text
 		}
-		return nil, errors.New(msg)
+		return nil, fmt.Errorf("%w: %s", ErrInvalidIntent, msg)
 	}
 
 	rawPayload := rpcResp.Result.StructuredContent
@@ -1004,7 +1004,6 @@ func compileClause(
 			spec["vcpu"] = vcpu
 			spec["memory_mib"] = memMiB
 			spec["image_ref"] = imageRef
-			spec["node_name"] = "ark-node-01"
 			spec["nics"] = []any{
 				map[string]any{
 					"nic_name":   "eth0",
@@ -1208,9 +1207,6 @@ func buildUpdateSpec(
 
 func workloadContextToMap(wl *WorkloadContext) map[string]any {
 	nodeName := wl.NodeName
-	if nodeName == "" {
-		nodeName = "ark-node-01"
-	}
 	nics := make([]any, 0, len(wl.NICs))
 	for _, n := range wl.NICs {
 		entry := map[string]any{
@@ -1236,8 +1232,10 @@ func workloadContextToMap(wl *WorkloadContext) map[string]any {
 		"vcpu":       int64(wl.VCPU),
 		"memory_mib": int64(wl.MemoryMiB),
 		"image_ref":  wl.ImageRef,
-		"node_name":  nodeName,
 		"nics":       nics,
+	}
+	if nodeName != "" {
+		out["node_name"] = nodeName
 	}
 	if wl.GPUProfile != "" {
 		out["gpu_profile"] = wl.GPUProfile

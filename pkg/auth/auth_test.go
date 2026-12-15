@@ -118,7 +118,7 @@ func TestRequireAuthMiddlewareAndVerifier(t *testing.T) {
 	})
 	handler := MiddlewareWithVerifier(tm, RequireAuthMiddleware(true)(inner))
 
-	for _, allowed := range []string{"/healthz", "/api/v1/auth/login", "/api/v1/cluster/join", "/internal/git/state.git/HEAD"} {
+	for _, allowed := range []string{"/healthz", "/api/v1/auth/login", "/api/v1/cluster/join", "/internal/git/state.git/HEAD", "/ws/console"} {
 		req := httptest.NewRequest(http.MethodGet, allowed, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -127,7 +127,11 @@ func TestRequireAuthMiddlewareAndVerifier(t *testing.T) {
 		}
 	}
 
-	for _, blocked := range []string{"/ark.v1.WorkloadService/ListWorkloads", "/ws/console?ticket=abc"} {
+	if id := ExtractIdentityWithVerifier(httptest.NewRequest(http.MethodGet, "/ws/console?token="+validTok, nil), tm); id.Authenticated {
+		t.Fatalf("expected /ws/console query token to be ignored, got %+v", id)
+	}
+
+	for _, blocked := range []string{"/ark.v1.WorkloadService/ListWorkloads"} {
 		req := httptest.NewRequest(http.MethodPost, blocked, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
