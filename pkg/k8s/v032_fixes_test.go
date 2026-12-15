@@ -17,7 +17,9 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/structpb"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -158,6 +160,12 @@ func TestDryRunStagedVPCFallbackPreservesAuthTimeoutAndOtherVPCErrors(t *testing
 		case "generic-failed-get-vpc":
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"failed to get vpc","code":422}`))
+		case "prefix-overlap-old":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"Vpc.kubeovn.io \"staged-vpc-old\" not found","code":422}`))
+		case "prefix-overlap-lead":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"Vpc.kubeovn.io \"old-staged-vpc\" not found","code":422}`))
 		}
 	}))
 	defer ts.Close()
@@ -168,11 +176,21 @@ func TestDryRunStagedVPCFallbackPreservesAuthTimeoutAndOtherVPCErrors(t *testing
 	})
 	stagedCtx := validator.WithStagedVPCs(context.Background(), map[string]string{"staged-vpc": "prod-core"})
 
-	for _, mode := range []string{"forbidden", "timeout", "other-vpc", "generic-failed-get-vpc"} {
+	for _, mode := range []string{"forbidden", "timeout", "other-vpc", "generic-failed-get-vpc", "prefix-overlap-old", "prefix-overlap-lead"} {
 		errMode = mode
 		if err := runner.DryRun(stagedCtx, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subYAML); err == nil {
 			t.Fatalf("mode %s: expected error preserved without ovn-cluster fallback", mode)
 		}
+	}
+
+	if isMissingSubnetVPCError(apierrors.NewNotFound(schema.GroupResource{Group: "kubeovn.io", Resource: "vpcs"}, "staged-vpc-old"), "staged-vpc") {
+		t.Fatalf("structured NotFound for staged-vpc-old must return false")
+	}
+	if isMissingSubnetVPCError(apierrors.NewNotFound(schema.GroupResource{Group: "", Resource: "namespaces"}, "staged-vpc"), "staged-vpc") {
+		t.Fatalf("structured NotFound for namespace staged-vpc must return false")
+	}
+	if !isMissingSubnetVPCError(apierrors.NewNotFound(schema.GroupResource{Group: "kubeovn.io", Resource: "vpcs"}, "staged-vpc"), "staged-vpc") {
+		t.Fatalf("structured NotFound for exact Vpc staged-vpc must return true")
 	}
 }
 

@@ -395,6 +395,146 @@ func TestPowerActionRejectsOrphanCacheMissingAndInvalidGitManifest(t *testing.T)
 	if headNow, _ := eng.HeadRevision(); headNow != headBeforeForeign {
 		t.Fatalf("HEAD must stay unchanged on foreign-vm STOP, got %s -> %s", headBeforeForeign, headNow)
 	}
+
+	nsMismatchPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "ns-mismatch-vm")
+	nsMismatchBase, mErr := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "ns-mismatch-vm", map[string]any{
+		"vcpu":       2,
+		"memory_mib": 1024,
+		"image_ref":  "quay.io/kubevirt/cirros-container-disk-demo:latest",
+	})
+	if mErr != nil {
+		t.Fatalf("BuildManifest ns-mismatch-vm: %v", mErr)
+	}
+	nsMismatchYAML := []byte(strings.Replace(string(nsMismatchBase), "namespace: prod-core", "namespace: other", 1))
+	if _, _, cErr := eng.CommitBundle(ctx, "admin", "127.0.0.1", "prod-core", "Seed ns-mismatch-vm", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{{Path: nsMismatchPath, Content: nsMismatchYAML}}); cErr != nil {
+		t.Fatalf("seed ns-mismatch-vm: %v", cErr)
+	}
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "ns-mismatch-vm",
+		TenantId: "prod-core",
+		Name:     "ns-mismatch-vm",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 2, MemoryMib: 1024},
+	})
+	headBeforeNSMismatch, _ := eng.HeadRevision()
+	if _, pErr := wlClient.PowerActionWorkload(ctx, connect.NewRequest(&arkv1.PowerActionWorkloadRequest{
+		TenantId: "prod-core",
+		Id:       "ns-mismatch-vm",
+		Action:   arkv1.PowerAction_POWER_ACTION_STOP,
+	})); pErr == nil || connect.CodeOf(pErr) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for namespace mismatch STOP, got %v", pErr)
+	}
+	if headNow, _ := eng.HeadRevision(); headNow != headBeforeNSMismatch {
+		t.Fatalf("HEAD must stay unchanged on ns-mismatch-vm STOP, got %s -> %s", headBeforeNSMismatch, headNow)
+	}
+	filesAfterNSMismatch, _ := eng.CurrentTreeFiles()
+	if string(filesAfterNSMismatch[nsMismatchPath]) != string(nsMismatchYAML) {
+		t.Fatalf("ns-mismatch-vm raw bytes changed on rejected STOP")
+	}
+
+	noSpecPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "no-spec-vm")
+	noSpecYAML := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: no-spec-vm\n  namespace: prod-core\n")
+	if _, _, cErr := eng.CommitBundle(ctx, "admin", "127.0.0.1", "prod-core", "Seed no-spec-vm", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{{Path: noSpecPath, Content: noSpecYAML}}); cErr != nil {
+		t.Fatalf("seed no-spec-vm: %v", cErr)
+	}
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "no-spec-vm",
+		TenantId: "prod-core",
+		Name:     "no-spec-vm",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 1, MemoryMib: 512},
+	})
+	headBeforeNoSpec, _ := eng.HeadRevision()
+	if _, pErr := wlClient.PowerActionWorkload(ctx, connect.NewRequest(&arkv1.PowerActionWorkloadRequest{
+		TenantId: "prod-core",
+		Id:       "no-spec-vm",
+		Action:   arkv1.PowerAction_POWER_ACTION_STOP,
+	})); pErr == nil || connect.CodeOf(pErr) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected CodeFailedPrecondition for spec-less VM STOP, got %v", pErr)
+	}
+	if headNow, _ := eng.HeadRevision(); headNow != headBeforeNoSpec {
+		t.Fatalf("HEAD must stay unchanged on no-spec-vm STOP, got %s -> %s", headBeforeNoSpec, headNow)
+	}
+	filesAfterNoSpec, _ := eng.CurrentTreeFiles()
+	if string(filesAfterNoSpec[noSpecPath]) != string(noSpecYAML) {
+		t.Fatalf("no-spec-vm raw bytes changed on rejected STOP")
+	}
+
+	officialExtraPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "official-extra-vm")
+	officialExtraYAML := []byte(`apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: official-extra-vm
+  namespace: prod-core
+  annotations:
+    ark.cloud/tenant: prod-core
+    ark.cloud/run-strategy: Always
+spec:
+  runStrategy: Always
+  template:
+    spec:
+      domain:
+        cpu:
+          cores: 2
+        devices:
+          rng: {}
+        memory:
+          guest: 1024Mi
+      volumes:
+        - name: containerdisk
+          containerDisk:
+            image: quay.io/kubevirt/cirros-container-disk-demo:latest
+`)
+	if _, _, cErr := eng.CommitBundle(ctx, "admin", "127.0.0.1", "prod-core", "Seed official-extra-vm", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{{Path: officialExtraPath, Content: officialExtraYAML}}); cErr != nil {
+		t.Fatalf("seed official-extra-vm: %v", cErr)
+	}
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "official-extra-vm",
+		TenantId: "prod-core",
+		Name:     "official-extra-vm",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 2, MemoryMib: 1024},
+	})
+	if _, pErr := wlClient.PowerActionWorkload(ctx, connect.NewRequest(&arkv1.PowerActionWorkloadRequest{
+		TenantId: "prod-core",
+		Id:       "official-extra-vm",
+		Action:   arkv1.PowerAction_POWER_ACTION_STOP,
+	})); pErr != nil {
+		t.Fatalf("STOP official-extra-vm failed: %v", pErr)
+	}
+	filesAfterOfficial, _ := eng.CurrentTreeFiles()
+	gotOfficial := string(filesAfterOfficial[officialExtraPath])
+	if !strings.Contains(gotOfficial, "runStrategy: Halted") || !strings.Contains(gotOfficial, "ark.cloud/run-strategy: Halted") || !strings.Contains(gotOfficial, "rng: {}") {
+		t.Fatalf("official KubeVirt VM power mutation must preserve rng: {} and update runStrategy, got:\n%s", gotOfficial)
+	}
+
+	legacyVMPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "legacy-power-vm")
+	legacyVMYAML := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: legacy-power-vm\n  namespace: prod-core\nspec:\n  id: legacy-power-vm\n  vcpu: 2\n  memory_mib: 1024\n")
+	if _, _, cErr := eng.CommitBundle(ctx, "admin", "127.0.0.1", "prod-core", "Seed legacy-power-vm", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{{Path: legacyVMPath, Content: legacyVMYAML}}); cErr != nil {
+		t.Fatalf("seed legacy-power-vm: %v", cErr)
+	}
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "legacy-power-vm",
+		TenantId: "prod-core",
+		Name:     "legacy-power-vm",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 2, MemoryMib: 1024},
+	})
+	if _, pErr := wlClient.PowerActionWorkload(ctx, connect.NewRequest(&arkv1.PowerActionWorkloadRequest{
+		TenantId: "prod-core",
+		Id:       "legacy-power-vm",
+		Action:   arkv1.PowerAction_POWER_ACTION_STOP,
+	})); pErr != nil {
+		t.Fatalf("STOP legacy-power-vm failed: %v", pErr)
+	}
+	filesAfterLegacy, _ := eng.CurrentTreeFiles()
+	if !strings.Contains(string(filesAfterLegacy[legacyVMPath]), "runStrategy: Halted") {
+		t.Fatalf("legacy VM explicit conversion on STOP must set runStrategy: Halted, got:\n%s", string(filesAfterLegacy[legacyVMPath]))
+	}
 }
 
 func TestNamespaceManagementCasesExistingBaselineDefaultAndNewManaged(t *testing.T) {
@@ -471,5 +611,194 @@ func TestNamespaceManagementCasesExistingBaselineDefaultAndNewManaged(t *testing
 	nsNew, exists := files[adapters.NamespaceManifestPath("new-managed")]
 	if !exists || !strings.Contains(string(nsNew), "app.kubernetes.io/managed-by: ark-control-plane") || !strings.Contains(string(nsNew), "pod-security.kubernetes.io/enforce: privileged") {
 		t.Fatalf("new managed tenant must receive privileged managed namespace.yaml, got exists=%v\n%s", exists, string(nsNew))
+	}
+}
+
+func TestCrossTenantNetworkReferencesRejectedUnderLeaseAndRestore(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	aNetPath, _ := adapters.ManifestPath("tenant-a", arkv1.ResourceKind_RESOURCE_KIND_VPC, "a-net")
+	aNetYAML, _ := adapters.BuildVpcYAML("tenant-a", "a-net", map[string]any{"cidr_block": "10.60.0.0/16"})
+	if _, _, initErr := eng.CommitBundle(ctx, "system@ark", "127.0.0.1", "tenant-a", "Seed tenant-a VPC in Git only", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: "tenants/.gitkeep", Content: []byte("")},
+		{Path: aNetPath, Content: aNetYAML},
+	}); initErr != nil {
+		t.Fatalf("init CommitBundle: %v", initErr)
+	}
+
+	bSubHistPath, _ := adapters.ManifestPath("tenant-b", arkv1.ResourceKind_RESOURCE_KIND_SUBNET, "restore-sub")
+	bSubHistYAML, _ := adapters.BuildSubnetYAML("tenant-b", "restore-sub", map[string]any{
+		"vpc_id":     "reclaimed-vpc",
+		"cidr_block": "10.70.1.0/24",
+	})
+	_, histRev, histErr := eng.CommitBundle(ctx, "admin@b", "127.0.0.1", "tenant-b", "Historical tenant-b subnet", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: bSubHistPath, Content: bSubHistYAML},
+	})
+	if histErr != nil {
+		t.Fatalf("commit historical subnet: %v", histErr)
+	}
+	aReclaimedPath, _ := adapters.ManifestPath("tenant-a", arkv1.ResourceKind_RESOURCE_KIND_VPC, "reclaimed-vpc")
+	aReclaimedYAML, _ := adapters.BuildVpcYAML("tenant-a", "reclaimed-vpc", map[string]any{"cidr_block": "10.70.0.0/16"})
+	if _, _, rErr := eng.CommitBundle(ctx, "admin@a", "127.0.0.1", "tenant-a", "Claim reclaimed-vpc for tenant-a", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: bSubHistPath, Delete: true},
+		{Path: aReclaimedPath, Content: aReclaimedYAML},
+	}); rErr != nil {
+		t.Fatalf("commit tenant-a reclaimed-vpc: %v", rErr)
+	}
+
+	store := cache.NewStore(true)
+	store.UpsertNode(&arkv1.Node{Name: "ark-lab-01", InternalIp: "192.168.200.72", CpuCores: 8, MemoryTotalMib: 16384, Ready: true})
+	store.UpsertSubnet(&arkv1.Subnet{
+		Id:        "private-a",
+		TenantId:  "tenant-a",
+		VpcId:     "a-net",
+		Name:      "private-a",
+		CidrBlock: "10.60.1.0/24",
+	})
+	store.UpsertSubnet(&arkv1.Subnet{
+		Id:        "ovn-default",
+		TenantId:  "system",
+		VpcId:     "ovn-cluster",
+		Name:      "ovn-default",
+		CidrBlock: "10.244.0.0/16",
+	})
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	srv := NewServer(store, eng, val, upgrade.NewManager(store, eng, nil), consoleproxy.NewProxy([]byte("test-secret"), store, nil))
+	srv.BatchWatchdog().SetStandaloneAutoSettle(true)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	txClient := arkv1connect.NewTransactionServiceClient(ts.Client(), ts.URL)
+	tmClient := arkv1connect.NewTimeMachineServiceClient(ts.Client(), ts.URL)
+
+	headBeforeSub, _ := eng.HeadRevision()
+	subSpec, _ := structpb.NewStruct(map[string]any{
+		"vpc_id":     "a-net",
+		"cidr_block": "10.60.2.0/24",
+	})
+	if _, subErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-sub-cross-git",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+			TenantId:    "tenant-b",
+			TargetName:  "b-sub",
+			Spec:        subSpec,
+		}},
+	})); subErr == nil || connect.CodeOf(subErr) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for Subnet/b-sub referencing Git-only tenant-a Vpc/a-net, got %v", subErr)
+	}
+	if headNow, _ := eng.HeadRevision(); headNow != headBeforeSub {
+		t.Fatalf("HEAD changed on rejected cross-tenant Subnet commit: %s -> %s", headBeforeSub, headNow)
+	}
+
+	vmNoIPSpec, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       1,
+		"memory_mib": 512,
+		"image_ref":  "quay.io/kubevirt/cirros-container-disk-demo:latest",
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "private-a"},
+		},
+	})
+	if _, vmErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-vm-cross-noip",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "tenant-b",
+			TargetName:  "b-vm",
+			Spec:        vmNoIPSpec,
+		}},
+	})); vmErr == nil || connect.CodeOf(vmErr) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied for VM/b-vm referencing tenant-a Subnet/private-a without explicit IP, got %v", vmErr)
+	}
+	if headNow, _ := eng.HeadRevision(); headNow != headBeforeSub {
+		t.Fatalf("HEAD changed on rejected cross-tenant VM commit: %s -> %s", headBeforeSub, headNow)
+	}
+
+	valCrossResp, valCrossErr := txClient.ValidateTransaction(ctx, connect.NewRequest(&arkv1.ValidateTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_STAGED,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-val-cross",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+			TenantId:    "tenant-b",
+			TargetName:  "b-sub",
+			Spec:        subSpec,
+		}},
+	}))
+	if valCrossErr != nil || valCrossResp.Msg.Valid {
+		t.Fatalf("expected ValidateTransaction Valid=false for Git-only cross-tenant VPC ref, got resp=%+v err=%v", valCrossResp, valCrossErr)
+	}
+
+	simResp, simErr := tmClient.SimulateCherryPickRestore(ctx, connect.NewRequest(&arkv1.SimulateCherryPickRestoreRequest{
+		TenantId:         "tenant-b",
+		SourceRevisionId: histRev.Id,
+		ResourceKind:     "Subnet",
+		TargetName:       "restore-sub",
+	}))
+	if simErr != nil {
+		t.Fatalf("SimulateCherryPickRestore: %v", simErr)
+	}
+	if simResp.Msg.Impact.SafeDryRunPassed || simResp.Msg.Impact.ConflictCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected SafeDryRunPassed=false OWNER_CONFLICT on cross-tenant restore simulate, got %+v", simResp.Msg.Impact)
+	}
+	if _, execErr := tmClient.ExecuteCherryPickRestore(ctx, connect.NewRequest(&arkv1.ExecuteCherryPickRestoreRequest{
+		TenantId:               "tenant-b",
+		SourceRevisionId:       histRev.Id,
+		ResourceKind:           "Subnet",
+		TargetName:             "restore-sub",
+		ExpectedHeadRevisionId: headBeforeSub,
+	})); execErr == nil || connect.CodeOf(execErr) != connect.CodePermissionDenied {
+		t.Fatalf("expected CodePermissionDenied on cross-tenant ExecuteCherryPickRestore, got %v", execErr)
+	}
+	if headNow, _ := eng.HeadRevision(); headNow != headBeforeSub {
+		t.Fatalf("HEAD changed on rejected cherry-pick restore: %s -> %s", headBeforeSub, headNow)
+	}
+
+	sharedSubSpec, _ := structpb.NewStruct(map[string]any{
+		"vpc_id":     "ovn-cluster",
+		"cidr_block": "10.62.1.0/24",
+	})
+	if _, okSubErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-shared-sub",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+			TenantId:    "tenant-b",
+			TargetName:  "b-shared-sub",
+			Spec:        sharedSubSpec,
+		}},
+	})); okSubErr != nil {
+		t.Fatalf("expected shared ovn-cluster Subnet create to succeed, got %v", okSubErr)
+	}
+
+	sharedVMSpec, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       1,
+		"memory_mib": 512,
+		"image_ref":  "quay.io/kubevirt/cirros-container-disk-demo:latest",
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "ovn-default"},
+		},
+	})
+	if _, okVMErr := txClient.CommitTransaction(ctx, connect.NewRequest(&arkv1.CommitTransactionRequest{
+		Mode: arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE,
+		Operations: []*arkv1.TransactionOperation{{
+			OperationId: "op-shared-vm",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    "tenant-b",
+			TargetName:  "b-shared-vm",
+			Spec:        sharedVMSpec,
+		}},
+	})); okVMErr != nil {
+		t.Fatalf("expected shared ovn-default VM create without explicit IP to succeed, got %v", okVMErr)
 	}
 }

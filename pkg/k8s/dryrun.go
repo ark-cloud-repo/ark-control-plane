@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
@@ -294,6 +295,15 @@ func isMissingNamespaceError(err error, ns string) bool {
 	return false
 }
 
+var (
+	reQuotedVPCErrorName      = regexp.MustCompile("(?i)\\bvpcs?(?:\\.[a-z0-9.-]+)?[\\s/:]+[\"']([^\"'\\s]+)[\"']")
+	reUnquotedVPCNotFoundName = regexp.MustCompile("(?i)\\bvpcs?(?:\\.[a-z0-9.-]+)?(?:[\\s/]+|:\\s*)([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)\\s+(?:not\\s+found|does\\s+not\\s+exist|not\\s+exist)\\b")
+)
+
+func hasMissingSubnetVPCPhrase(low string) bool {
+	return strings.Contains(low, "not found") || strings.Contains(low, "does not exist") || strings.Contains(low, "not exist")
+}
+
 func isMissingSubnetVPCError(err error, vpcName string) bool {
 	trimmedVPC := strings.TrimSpace(vpcName)
 	if err == nil || trimmedVPC == "" {
@@ -304,8 +314,43 @@ func isMissingSubnetVPCError(err error, vpcName string) bool {
 		apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) {
 		return false
 	}
-	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "vpc") &&
-		strings.Contains(low, strings.ToLower(trimmedVPC)) &&
-		(strings.Contains(low, "not found") || strings.Contains(low, "does not exist") || strings.Contains(low, "not exist"))
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	var statusErr *apierrors.StatusError
+	if errors.As(err, &statusErr) && statusErr.ErrStatus.Details != nil {
+		d := statusErr.ErrStatus.Details
+		kindLow := strings.ToLower(strings.TrimSpace(d.Kind))
+		if kindLow == "vpc" || kindLow == "vpcs" {
+			if d.Group != "" && !strings.EqualFold(d.Group, "kubeovn.io") {
+				return false
+			}
+			return d.Name == trimmedVPC && (apierrors.IsNotFound(err) || hasMissingSubnetVPCPhrase(low))
+		}
+		if apierrors.IsNotFound(err) && kindLow != "" {
+			return false
+		}
+	}
+	if !hasMissingSubnetVPCPhrase(low) {
+		return false
+	}
+	var names []string
+	for _, m := range reQuotedVPCErrorName.FindAllStringSubmatch(msg, -1) {
+		if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+			names = append(names, strings.TrimSpace(m[1]))
+		}
+	}
+	for _, m := range reUnquotedVPCNotFoundName.FindAllStringSubmatch(msg, -1) {
+		if len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+			names = append(names, strings.TrimSpace(m[1]))
+		}
+	}
+	if len(names) == 0 {
+		return false
+	}
+	for _, n := range names {
+		if n != trimmedVPC {
+			return false
+		}
+	}
+	return true
 }

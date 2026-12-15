@@ -264,4 +264,158 @@ func TestClusterScopedVpcAndSubnetOwnershipAndReservedNames(t *testing.T) {
 			}
 		}
 	}
+
+	store.UpsertSubnet(&arkv1.Subnet{
+		Id:        "ovn-default",
+		TenantId:  "system",
+		VpcId:     "ovn-cluster",
+		Name:      "ovn-default",
+		CidrBlock: "10.244.0.0/16",
+	})
+	vmNoIPPrimary, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       1,
+		"memory_mib": 512,
+		"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "shared-sub"}},
+	})
+	okPrimary, _, resPrimary := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+		OperationId: "op-vm-noip-primary",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "tenant-b",
+		TargetName:  "vm-noip-primary",
+		Spec:        vmNoIPPrimary,
+	}})
+	if okPrimary || len(resPrimary) != 1 || resPrimary[0].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for VM primary NIC without IP on tenant-a subnet, got ok=%v res=%+v", okPrimary, resPrimary)
+	}
+
+	vmNoIPSecondary, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       1,
+		"memory_mib": 512,
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "ovn-default"},
+			map[string]any{"nic_name": "eth1", "subnet_id": "shared-sub"},
+		},
+	})
+	okSecondary, _, resSecondary := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+		OperationId: "op-vm-noip-sec",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "tenant-b",
+		TargetName:  "vm-noip-sec",
+		Spec:        vmNoIPSecondary,
+	}})
+	if okSecondary || len(resSecondary) != 1 || resSecondary[0].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for VM secondary NIC without IP on tenant-a subnet, got ok=%v res=%+v", okSecondary, resSecondary)
+	}
+
+	vmTopSub, _ := structpb.NewStruct(map[string]any{"vcpu": 1, "memory_mib": 512, "subnet_id": "shared-sub"})
+	okTopSub, _, resTopSub := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+		OperationId: "op-vm-top-sub",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "tenant-b",
+		TargetName:  "vm-top-sub",
+		Spec:        vmTopSub,
+	}})
+	if okTopSub || len(resTopSub) != 1 || resTopSub[0].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for VM top-level subnet_id on tenant-a subnet, got ok=%v res=%+v", okTopSub, resTopSub)
+	}
+
+	vmTopVpc, _ := structpb.NewStruct(map[string]any{"vcpu": 1, "memory_mib": 512, "vpc_id": "shared-net"})
+	okTopVpc, _, resTopVpc := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+		OperationId: "op-vm-top-vpc",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "tenant-b",
+		TargetName:  "vm-top-vpc",
+		Spec:        vmTopVpc,
+	}})
+	if okTopVpc || len(resTopVpc) != 1 || resTopVpc[0].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for VM top-level vpc_id on tenant-a vpc, got ok=%v res=%+v", okTopVpc, resTopVpc)
+	}
+
+	vmSharedDefault, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       1,
+		"memory_mib": 512,
+		"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "ovn-default"}},
+	})
+	okShared, _, resShared := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+		OperationId: "op-vm-shared-default",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "tenant-b",
+		TargetName:  "vm-shared-default",
+		Spec:        vmSharedDefault,
+	}})
+	if !okShared || len(resShared) != 1 || !resShared[0].Passed {
+		t.Fatalf("expected VM on shared ovn-default without explicit IP to pass, got ok=%v res=%+v", okShared, resShared)
+	}
+}
+
+func TestDeletingStoppedVMDoesNotFreeActiveCapacity(t *testing.T) {
+	store := cache.NewStore(true)
+	store.UpsertNode(&arkv1.Node{Name: "node-4c", CpuCores: 4, MemoryTotalMib: 8192, Ready: true})
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "prod-core/vm-run",
+		TenantId: "prod-core",
+		Name:     "vm-run",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 3, MemoryMib: 4096},
+	})
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "prod-core/vm-stop",
+		TenantId: "prod-core",
+		Name:     "vm-stop",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 3, MemoryMib: 4096},
+	})
+
+	val := NewValidator(store, StandaloneDryRunner{})
+	newVMSpec, _ := structpb.NewStruct(map[string]any{"vcpu": 3, "memory_mib": 1024})
+	okCPU, _, resCPU, _ := val.ValidateOperationsOrdered(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-del-stop", Action: arkv1.OperationAction_OPERATION_ACTION_DELETE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-stop"},
+		{OperationId: "op-new-vm", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-new", Spec: newVMSpec},
+	})
+	if okCPU || len(resCPU) != 2 || resCPU[1].ErrorCode != "CAPACITY_EXCEEDED" {
+		t.Fatalf("deleting stopped VM must not free CPU capacity; expected CAPACITY_EXCEEDED, got ok=%v res=%+v", okCPU, resCPU)
+	}
+
+	storeMem := cache.NewStore(true)
+	storeMem.UpsertNode(&arkv1.Node{Name: "node-mem", CpuCores: 8, MemoryTotalMib: 8192, Ready: true})
+	storeMem.UpsertWorkload(&arkv1.Workload{
+		Id:       "prod-core/vm-run-mem",
+		TenantId: "prod-core",
+		Name:     "vm-run-mem",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 1, MemoryMib: 6144},
+	})
+	storeMem.UpsertWorkload(&arkv1.Workload{
+		Id:       "prod-core/vm-stop-mem",
+		TenantId: "prod-core",
+		Name:     "vm-stop-mem",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 1, MemoryMib: 6144},
+	})
+	valMem := NewValidator(storeMem, StandaloneDryRunner{})
+	newMemSpec, _ := structpb.NewStruct(map[string]any{"vcpu": 1, "memory_mib": 4096})
+	okMem, _, resMem, _ := valMem.ValidateOperationsOrdered(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-del-stop-mem", Action: arkv1.OperationAction_OPERATION_ACTION_DELETE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-stop-mem"},
+		{OperationId: "op-new-vm-mem", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-new-mem", Spec: newMemSpec},
+	})
+	if okMem || len(resMem) != 2 || resMem[1].ErrorCode != "CAPACITY_EXCEEDED" {
+		t.Fatalf("deleting stopped VM must not free memory capacity; expected CAPACITY_EXCEEDED, got ok=%v res=%+v", okMem, resMem)
+	}
+
+	okDelRun, _, resDelRun, _ := val.ValidateOperationsOrdered(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-del-run", Action: arkv1.OperationAction_OPERATION_ACTION_DELETE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-run"},
+		{OperationId: "op-new-vm-ok", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, TenantId: "prod-core", TargetName: "vm-new-ok", Spec: newVMSpec},
+	})
+	if !okDelRun || len(resDelRun) != 2 || !resDelRun[0].Passed || !resDelRun[1].Passed {
+		t.Fatalf("deleting running VM should free its active capacity for new VM, got ok=%v res=%+v", okDelRun, resDelRun)
+	}
 }

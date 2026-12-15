@@ -65,8 +65,13 @@ func (s *services) ExecuteCherryPickRestore(
 	}
 	if !impact.SafeDryRunPassed {
 		code := connect.CodeFailedPrecondition
-		if impact.ConflictCode == "IP_CONFLICT" {
+		switch impact.ConflictCode {
+		case "IP_CONFLICT":
 			code = connect.CodeAlreadyExists
+		case "OWNER_CONFLICT":
+			code = connect.CodePermissionDenied
+		case "RESERVED_NAME":
+			code = connect.CodeInvalidArgument
 		}
 		return nil, connect.NewError(code, fmt.Errorf("%s: %s", impact.ConflictCode, impact.BlockerReason))
 	}
@@ -169,6 +174,9 @@ func (s *services) ExecuteCherryPickRestore(
 			if op.Spec != nil {
 				specMap = op.Spec.AsMap()
 			}
+			if netErr := s.validateOpClusterNetworks(op, specMap, currentFiles, nil, nil); netErr != nil {
+				return nil, netErr
+			}
 			pendingRec = watchdog.PendingBatchRecord{
 				BatchID:       batchID,
 				Origin:        "CherryPick",
@@ -220,6 +228,15 @@ func (s *services) ExecuteCherryPickRestore(
 	if err != nil {
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) {
 			return nil, connect.NewError(connect.CodeAborted, err)
+		}
+		if errors.Is(err, ErrClusterNetworkOwnerConflict) {
+			return nil, connect.NewError(connect.CodePermissionDenied, err)
+		}
+		if errors.Is(err, ErrClusterNetworkReserved) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		if errors.Is(err, ErrClusterNetworkConflict) {
+			return nil, connect.NewError(connect.CodeAlreadyExists, err)
 		}
 		if errors.Is(err, gitengine.ErrNoDiffWithHead) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
@@ -337,6 +354,20 @@ func (s *services) evaluateCherryPick(
 	}
 
 	valid, timing, results, _ := s.validator.ValidateOperationsOrdered(ctx, []*arkv1.TransactionOperation{op})
+	var netConflictCode string
+	var netConflictMsg string
+	if s.engine != nil {
+		if gitFiles, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
+			if netErr := s.validateOpClusterNetworks(op, snapDoc.Spec, gitFiles, nil, nil); netErr != nil {
+				valid = false
+				netConflictCode = "OWNER_CONFLICT"
+				if errors.Is(netErr, ErrClusterNetworkReserved) {
+					netConflictCode = "RESERVED_NAME"
+				}
+				netConflictMsg = netErr.Error()
+			}
+		}
+	}
 	headAfter, hErr := s.engine.HeadRevision()
 	if hErr != nil {
 		return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, hErr)
@@ -364,6 +395,10 @@ func (s *services) evaluateCherryPick(
 			impact.ConflictCode = "RESOURCE_UNSETTLED_TX"
 		}
 		impact.BlockerReason = uErr.Error()
+	} else if netConflictCode != "" {
+		impact.SafeDryRunPassed = false
+		impact.ConflictCode = netConflictCode
+		impact.BlockerReason = netConflictMsg
 	} else if !valid {
 		for _, r := range results {
 			if !r.Passed {

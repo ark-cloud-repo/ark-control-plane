@@ -226,23 +226,19 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 				return nil, ErrPowerTargetNotInGit
 			}
 			doc, parseErr := adapters.ParseManifest(curRaw)
-			if parseErr != nil || doc == nil || doc.Spec == nil {
+			if parseErr != nil || doc == nil {
 				return nil, ErrPowerManifestInvalid
 			}
-			if doc.CanonicalArkKind() != resKind || doc.Metadata.Name != w.Name || doc.EffectiveTenant() != tenant {
-				return nil, ErrPowerManifestInvalid
-			}
-			specMap := doc.Spec
-			beforeStrategy := strFromMap(specMap, "run_strategy")
+			beforeStrategy := strFromMap(doc.Spec, "run_strategy")
 			if beforeStrategy == "" {
 				beforeStrategy = "Always"
 			}
-			specMap["run_strategy"] = targetRunStrategy
-			delete(specMap, "paused")
-			delete(specMap, "restart_requested_at")
-			yamlBytes, bErr := adapters.BuildManifest(resKind, tenant, w.Name, specMap)
-			if bErr != nil {
-				return nil, bErr
+			yamlBytes, parsedBefore, pErr := adapters.UpdateVirtualMachinePowerYAML(curRaw, tenant, w.Name, targetRunStrategy)
+			if pErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPowerManifestInvalid, pErr)
+			}
+			if parsedBefore != "" {
+				beforeStrategy = parsedBefore
 			}
 			bundleOps := []gitengine.BundleOp{{Path: manifestPath, Content: yamlBytes}}
 			committedPaths = []string{manifestPath}
@@ -1142,6 +1138,34 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 		valid = false
 		results = append(results, nsFail)
 	}
+	if gitFiles != nil {
+		simDeletes := make(map[string]bool)
+		simOwners := make(map[string]string)
+		for _, op := range validator.TopologicalSortOps(preparedOps) {
+			if op == nil {
+				continue
+			}
+			specMap := map[string]any{}
+			if op.Spec != nil {
+				specMap = op.Spec.AsMap()
+			}
+			if netErr := s.validateOpClusterNetworks(op, specMap, gitFiles, simDeletes, simOwners); netErr != nil {
+				valid = false
+				code := "OWNER_CONFLICT"
+				if errors.Is(netErr, ErrClusterNetworkReserved) {
+					code = "RESERVED_NAME"
+				}
+				results = append(results, &arkv1.OperationValidationResult{
+					OperationId:  op.OperationId,
+					Passed:       false,
+					Stage:        "preflight",
+					Field:        "spec",
+					ErrorCode:    code,
+					ErrorMessage: netErr.Error(),
+				})
+			}
+		}
+	}
 	if s.engine != nil {
 		headAfterRead, hErr := s.engine.HeadRevision()
 		if hErr != nil {
@@ -1187,6 +1211,8 @@ var (
 	ErrPowerTargetNotInGit  = errors.New("POWER_TARGET_NOT_IN_GIT: target workload manifest does not exist in Git")
 	ErrPowerManifestInvalid = errors.New("POWER_MANIFEST_INVALID: target workload manifest is invalid or ownership mismatch")
 	ErrClusterNetworkConflict = errors.New("CLUSTER_NETWORK_CONFLICT: cluster-scoped VPC or Subnet conflicts with another tenant")
+	ErrClusterNetworkOwnerConflict = errors.New("OWNER_CONFLICT: cross-tenant cluster network conflict")
+	ErrClusterNetworkReserved = errors.New("RESERVED_NAME: built-in cluster network cannot be modified")
 )
 
 func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation) (string, error) {
@@ -1599,26 +1625,6 @@ func (s *services) applyTransactionCore(
 				if pErr != nil {
 					return nil, pErr
 				}
-				if opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
-					if (opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && adapters.IsBuiltInVpcName(opCopy.TargetName)) ||
-						(opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && adapters.IsBuiltInSubnetName(opCopy.TargetName)) {
-						return nil, fmt.Errorf("%w: %s %s is a built-in cluster network", ErrClusterNetworkConflict, adapters.KindDisplayName(opCopy.Kind), opCopy.TargetName)
-					}
-					if ownerTenant, conflict := checkClusterNetworkConflictInFiles(currentFiles, queuedDeletes, opCopy.Kind, tenant, opCopy.TargetName); conflict {
-						return nil, fmt.Errorf("%w: %s %s is owned by tenant %s", ErrClusterNetworkConflict, adapters.KindDisplayName(opCopy.Kind), opCopy.TargetName, ownerTenant)
-					}
-					kdir, _ := adapters.KindDir(opCopy.Kind)
-					netKey := kdir + "/" + opCopy.TargetName
-					if prevOwner, taken := batchNetOwners[netKey]; taken && prevOwner != tenant {
-						return nil, fmt.Errorf("%w: %s %s conflicts with tenant %s in batch", ErrClusterNetworkConflict, adapters.KindDisplayName(opCopy.Kind), opCopy.TargetName, prevOwner)
-					}
-					if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
-						queuedDeletes[manifestPath] = true
-						delete(batchNetOwners, netKey)
-					} else {
-						batchNetOwners[netKey] = tenant
-					}
-				}
 
 				if expRev := strings.TrimSpace(opCopy.ExpectedResourceRevisionId); expRev != "" {
 					if pathRev := lastCommitForPath(manifestPath); pathRev != "" && pathRev != expRev {
@@ -1694,6 +1700,10 @@ func (s *services) applyTransactionCore(
 							opCopy.Spec = st
 						}
 					}
+				}
+
+				if netErr := s.validateOpClusterNetworks(opCopy, specMap, currentFiles, queuedDeletes, batchNetOwners); netErr != nil {
+					return nil, netErr
 				}
 
 				if s.batchWatchdog == nil && opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
@@ -1802,6 +1812,12 @@ func (s *services) applyTransactionCore(
 		s.store.AbortBatchReservation(batchRes)
 		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+		if errors.Is(err, ErrClusterNetworkOwnerConflict) {
+			return nil, false, connect.NewError(connect.CodePermissionDenied, err)
+		}
+		if errors.Is(err, ErrClusterNetworkReserved) {
+			return nil, false, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 		if errors.Is(err, ErrClusterNetworkConflict) {
 			return nil, false, connect.NewError(connect.CodeAlreadyExists, err)
@@ -2134,22 +2150,213 @@ func checkClusterNetworkConflictInFiles(
 	if err != nil {
 		return "", false
 	}
-	suffix := "/" + kdir + "/" + strings.TrimSpace(targetName) + "/manifest.yaml"
+	trimmedTarget := strings.TrimSpace(targetName)
+	if trimmedTarget == "" {
+		return "", false
+	}
+	segment := "/" + kdir + "/"
 	normTenant := adapters.NormalizeTenant(tenant)
-	for p := range currentFiles {
-		if queuedDeletes[p] || !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, suffix) {
+	for p, raw := range currentFiles {
+		if queuedDeletes[p] || !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, "/manifest.yaml") || !strings.Contains(p, segment) {
 			continue
 		}
 		trimmed := strings.TrimPrefix(p, "tenants/")
-		otherTenant := strings.TrimSuffix(trimmed, suffix)
-		if otherTenant == "" || strings.Contains(otherTenant, "/") {
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 4 || parts[1] != kdir || parts[3] != "manifest.yaml" {
 			continue
 		}
-		if adapters.NormalizeTenant(otherTenant) != normTenant {
-			return otherTenant, true
+		dirTenant := parts[0]
+		dirName := parts[2]
+		doc, parseErr := adapters.ParseManifest(raw)
+		matchesName := dirName == trimmedTarget
+		if !matchesName && parseErr == nil && doc != nil && strings.TrimSpace(doc.Metadata.Name) == trimmedTarget {
+			matchesName = true
+		}
+		if !matchesName {
+			continue
+		}
+		if adapters.NormalizeTenant(dirTenant) != normTenant {
+			return dirTenant, true
+		}
+		if parseErr == nil && doc != nil && doc.EffectiveTenant() != normTenant {
+			return doc.EffectiveTenant(), true
 		}
 	}
 	return "", false
+}
+
+func extractSpecNetworkRefs(kind arkv1.ResourceKind, spec map[string]any) ([]string, []string) {
+	if len(spec) == 0 {
+		return nil, nil
+	}
+	var vpcs []string
+	var subs []string
+	addUnique := func(dst *[]string, val string) {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == trimmed {
+				return
+			}
+		}
+		*dst = append(*dst, trimmed)
+	}
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+		addUnique(&subs, strFromMap(spec, "subnet_id"))
+		switch rawNics := spec["nics"].(type) {
+		case []any:
+			for _, item := range rawNics {
+				if m, ok := item.(map[string]any); ok {
+					addUnique(&subs, strFromMap(m, "subnet_id"))
+				}
+			}
+		case []map[string]any:
+			for _, m := range rawNics {
+				addUnique(&subs, strFromMap(m, "subnet_id"))
+			}
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+		addUnique(&subs, strFromMap(spec, "subnet_id"))
+	}
+	return vpcs, subs
+}
+
+func (s *services) checkNetworkRefOwner(
+	kind arkv1.ResourceKind,
+	netName string,
+	tenant string,
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	batchNetOwners map[string]string,
+) (string, bool) {
+	trimmed := strings.TrimSpace(netName)
+	if trimmed == "" {
+		return "", false
+	}
+	if kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && adapters.IsSharedVpcName(trimmed) {
+		return "", false
+	}
+	if kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && adapters.IsSharedSubnetName(trimmed) {
+		return "", false
+	}
+	normTenant := adapters.NormalizeTenant(tenant)
+	kdir, _ := adapters.KindDir(kind)
+	if batchNetOwners != nil {
+		if owner, taken := batchNetOwners[kdir+"/"+trimmed]; taken {
+			if owner != normTenant {
+				return owner, true
+			}
+			return "", false
+		}
+	}
+	if ownerTenant, conflict := checkClusterNetworkConflictInFiles(currentFiles, queuedDeletes, kind, normTenant, trimmed); conflict {
+		return ownerTenant, true
+	}
+	if s.store != nil {
+		var obsTenant string
+		var found bool
+		switch kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+			if existing, ok := s.store.GetVpc("", trimmed); ok {
+				obsTenant = adapters.NormalizeTenant(existing.TenantId)
+				found = true
+			}
+		case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+			if existing, ok := s.store.GetSubnet("", trimmed); ok {
+				obsTenant = adapters.NormalizeTenant(existing.TenantId)
+				found = true
+			}
+		}
+		if found && obsTenant != normTenant {
+			if obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed); err != nil || !queuedDeletes[obsPath] {
+				return obsTenant, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *services) validateOpClusterNetworks(
+	op *arkv1.TransactionOperation,
+	specMap map[string]any,
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	batchNetOwners map[string]string,
+) error {
+	if op == nil {
+		return nil
+	}
+	tenant := adapters.NormalizeTenant(op.TenantId)
+	if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC || op.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
+		if (op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && adapters.IsBuiltInVpcName(op.TargetName)) ||
+			(op.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && adapters.IsBuiltInSubnetName(op.TargetName)) {
+			return fmt.Errorf("%w: %s %s is a built-in cluster network", ErrClusterNetworkReserved, adapters.KindDisplayName(op.Kind), op.TargetName)
+		}
+		if ownerTenant, conflict := checkClusterNetworkConflictInFiles(currentFiles, queuedDeletes, op.Kind, tenant, op.TargetName); conflict {
+			return fmt.Errorf("%w: %s %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, ownerTenant)
+		}
+		kdir, _ := adapters.KindDir(op.Kind)
+		netKey := kdir + "/" + strings.TrimSpace(op.TargetName)
+		if batchNetOwners != nil {
+			if prevOwner, taken := batchNetOwners[netKey]; taken && prevOwner != tenant {
+				return fmt.Errorf("%w: %s %s conflicts with tenant %s in batch", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, prevOwner)
+			}
+		}
+		if s.store != nil {
+			var obsTenant string
+			var found bool
+			if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC {
+				if existing, ok := s.store.GetVpc("", op.TargetName); ok {
+					obsTenant = adapters.NormalizeTenant(existing.TenantId)
+					found = true
+				}
+			} else {
+				if existing, ok := s.store.GetSubnet("", op.TargetName); ok {
+					obsTenant = adapters.NormalizeTenant(existing.TenantId)
+					found = true
+				}
+			}
+			if found && obsTenant != tenant {
+				if obsPath, pErr := adapters.ManifestPath(obsTenant, op.Kind, op.TargetName); pErr != nil || !queuedDeletes[obsPath] {
+					return fmt.Errorf("%w: %s %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, obsTenant)
+				}
+			}
+		}
+		if manifestPath, pErr := adapters.ManifestPath(tenant, op.Kind, op.TargetName); pErr == nil {
+			if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				if queuedDeletes != nil {
+					queuedDeletes[manifestPath] = true
+				}
+				if batchNetOwners != nil {
+					delete(batchNetOwners, netKey)
+				}
+			} else if batchNetOwners != nil {
+				batchNetOwners[netKey] = tenant
+			}
+		}
+	}
+	if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		return nil
+	}
+	vpcIDs, subIDs := extractSpecNetworkRefs(op.Kind, specMap)
+	for _, vpcID := range vpcIDs {
+		if owner, conflict := s.checkNetworkRefOwner(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, tenant, currentFiles, queuedDeletes, batchNetOwners); conflict {
+			return fmt.Errorf("%w: vpc %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, vpcID, owner)
+		}
+	}
+	for _, subID := range subIDs {
+		if owner, conflict := s.checkNetworkRefOwner(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, tenant, currentFiles, queuedDeletes, batchNetOwners); conflict {
+			return fmt.Errorf("%w: subnet %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, subID, owner)
+		}
+	}
+	return nil
 }
 
 func maybePrependNamespaceOp(

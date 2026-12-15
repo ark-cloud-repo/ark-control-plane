@@ -179,6 +179,14 @@ func IsBuiltInSubnetName(name string) bool {
 	return trimmed == "ovn-default" || trimmed == "join"
 }
 
+func IsSharedVpcName(name string) bool {
+	return strings.TrimSpace(name) == "ovn-cluster"
+}
+
+func IsSharedSubnetName(name string) bool {
+	return strings.TrimSpace(name) == "ovn-default"
+}
+
 func IsNamespacedResourceKind(kind arkv1.ResourceKind) bool {
 	switch kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
@@ -986,7 +994,7 @@ func ParseManifest(data []byte) (*ManifestDocument, error) {
 		}
 		doc.RawSpec = rawCopy
 	} else {
-		doc.RawSpec = map[string]any{}
+		doc.RawSpec = nil
 	}
 	doc.Spec = normalizeMap(ExtractArkSpec(&doc))
 	return &doc, nil
@@ -1468,7 +1476,7 @@ func resolveRunStrategy(spec map[string]any) string {
 }
 
 func extractRunStrategy(raw map[string]any, anns map[string]string) string {
-	if rs := firstNonEmpty(stringVal(raw, "run_strategy"), annVal(anns, "ark.cloud/run-strategy"), stringVal(raw, "runStrategy")); rs != "" {
+	if rs := firstNonEmpty(stringVal(raw, "run_strategy"), stringVal(raw, "runStrategy"), annVal(anns, "ark.cloud/run-strategy")); rs != "" {
 		if strings.EqualFold(rs, "Halted") || strings.EqualFold(rs, "Stopped") {
 			return "Halted"
 		}
@@ -1912,4 +1920,151 @@ func rolesFromNodeLabels(labels map[string]string) []string {
 		roles = append(roles, "COMPUTE")
 	}
 	return roles
+}
+
+func UpdateVirtualMachinePowerYAML(raw []byte, expectedTenant, expectedName, targetRunStrategy string) ([]byte, string, error) {
+	doc, err := ParseManifest(raw)
+	if err != nil || doc == nil {
+		return nil, "", fmt.Errorf("invalid virtual machine manifest: %w", err)
+	}
+	if doc.Kind != "VirtualMachine" || doc.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE {
+		return nil, "", fmt.Errorf("manifest kind %q is not VirtualMachine", doc.Kind)
+	}
+	trimmedName := strings.TrimSpace(expectedName)
+	if strings.TrimSpace(doc.Metadata.Name) != trimmedName {
+		return nil, "", fmt.Errorf("manifest metadata.name %q does not match %q", doc.Metadata.Name, trimmedName)
+	}
+	normTenant := NormalizeTenant(expectedTenant)
+	rawNS := strings.TrimSpace(doc.Metadata.Namespace)
+	if rawNS == "" || NormalizeTenant(rawNS) != normTenant {
+		return nil, "", fmt.Errorf("manifest metadata.namespace %q does not match tenant %q", rawNS, normTenant)
+	}
+	if doc.Metadata.Annotations != nil {
+		if annTenant := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/tenant"]); annTenant != "" && NormalizeTenant(annTenant) != normTenant {
+			return nil, "", fmt.Errorf("manifest annotation ark.cloud/tenant %q does not match tenant %q", annTenant, normTenant)
+		}
+	}
+	if doc.Metadata.Labels != nil {
+		if lblTenant := strings.TrimSpace(doc.Metadata.Labels["ark.cloud/tenant"]); lblTenant != "" && NormalizeTenant(lblTenant) != normTenant {
+			return nil, "", fmt.Errorf("manifest label ark.cloud/tenant %q does not match tenant %q", lblTenant, normTenant)
+		}
+	}
+	if len(doc.RawSpec) == 0 {
+		return nil, "", fmt.Errorf("virtual machine manifest spec is required")
+	}
+	if tmplLblTenant := nestedStr(doc.RawSpec, "template", "metadata", "labels", "ark.cloud/tenant"); tmplLblTenant != "" && NormalizeTenant(tmplLblTenant) != normTenant {
+		return nil, "", fmt.Errorf("manifest template label ark.cloud/tenant %q does not match tenant %q", tmplLblTenant, normTenant)
+	}
+
+	beforeStrategy := extractRunStrategy(doc.RawSpec, doc.Metadata.Annotations)
+	if beforeStrategy == "" {
+		beforeStrategy = "Always"
+	}
+
+	if tmpl, ok := doc.RawSpec["template"].(map[string]any); ok {
+		tmplSpec, okSpec := tmpl["spec"].(map[string]any)
+		if !okSpec {
+			return nil, "", fmt.Errorf("virtual machine template.spec is required")
+		}
+		domain, okDomain := tmplSpec["domain"].(map[string]any)
+		if !okDomain || len(domain) == 0 {
+			return nil, "", fmt.Errorf("virtual machine template.spec.domain is required")
+		}
+		var root yaml.Node
+		if err := yaml.Unmarshal(raw, &root); err != nil {
+			return nil, "", fmt.Errorf("parse virtual machine YAML tree: %w", err)
+		}
+		if root.Kind != yaml.DocumentNode || len(root.Content) != 1 || root.Content[0].Kind != yaml.MappingNode {
+			return nil, "", fmt.Errorf("virtual machine manifest root must be a YAML mapping")
+		}
+		rootMap := root.Content[0]
+		specNode := yamlMapLookup(rootMap, "spec")
+		if specNode == nil || specNode.Kind != yaml.MappingNode {
+			return nil, "", fmt.Errorf("virtual machine spec node must be a mapping")
+		}
+		yamlMapSetString(specNode, "runStrategy", targetRunStrategy)
+		yamlMapDelete(specNode, "running")
+
+		if metaNode := yamlMapLookup(rootMap, "metadata"); metaNode != nil && metaNode.Kind == yaml.MappingNode {
+			if annsNode := yamlMapLookup(metaNode, "annotations"); annsNode != nil && annsNode.Kind == yaml.MappingNode {
+				if yamlMapLookup(annsNode, "ark.cloud/run-strategy") != nil {
+					yamlMapSetString(annsNode, "ark.cloud/run-strategy", targetRunStrategy)
+				}
+				yamlMapDelete(annsNode, "ark.cloud/paused")
+				yamlMapDelete(annsNode, "ark.cloud/restart-requested-at")
+			}
+		}
+		if tmplNode := yamlMapLookup(specNode, "template"); tmplNode != nil && tmplNode.Kind == yaml.MappingNode {
+			if tmplMetaNode := yamlMapLookup(tmplNode, "metadata"); tmplMetaNode != nil && tmplMetaNode.Kind == yaml.MappingNode {
+				if tmplAnnsNode := yamlMapLookup(tmplMetaNode, "annotations"); tmplAnnsNode != nil && tmplAnnsNode.Kind == yaml.MappingNode {
+					yamlMapDelete(tmplAnnsNode, "ark.cloud/restart-requested-at")
+				}
+			}
+		}
+		updated, err := yaml.Marshal(&root)
+		if err != nil {
+			return nil, "", fmt.Errorf("marshal updated virtual machine YAML: %w", err)
+		}
+		return updated, beforeStrategy, nil
+	}
+
+	if intValAny(doc.RawSpec["vcpu"]) <= 0 || intValAny(doc.RawSpec["memory_mib"]) <= 0 {
+		return nil, "", fmt.Errorf("legacy virtual machine manifest requires positive vcpu and memory_mib")
+	}
+	specMap := make(map[string]any, len(doc.Spec))
+	for k, v := range doc.Spec {
+		specMap[k] = v
+	}
+	specMap["run_strategy"] = targetRunStrategy
+	delete(specMap, "paused")
+	delete(specMap, "restart_requested_at")
+	delete(specMap, "running")
+	updated, err := BuildVirtualMachineYAML(normTenant, trimmedName, specMap)
+	if err != nil {
+		return nil, "", err
+	}
+	return updated, beforeStrategy, nil
+}
+
+func yamlMapLookup(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func yamlMapSetString(m *yaml.Node, key, val string) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content[i+1].Kind = yaml.ScalarNode
+			m.Content[i+1].Tag = "!!str"
+			m.Content[i+1].Value = val
+			m.Content[i+1].Style = 0
+			return
+		}
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val},
+	)
+}
+
+func yamlMapDelete(m *yaml.Node, key string) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			return
+		}
+	}
 }

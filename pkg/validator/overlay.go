@@ -25,6 +25,11 @@ type stagedClusterSubnetInfo struct {
 	tenant string
 }
 
+type stagedWorkloadUsage struct {
+	milliCPU int64
+	memMib   uint64
+}
+
 type stagedOverlay struct {
 	vpcs                  map[string]netip.Prefix
 	subnets               map[string]stagedSubnetInfo
@@ -34,6 +39,7 @@ type stagedOverlay struct {
 	deletedClusterSubnets map[string]bool
 	volumes               map[string]bool
 	workloads             map[string]bool
+	workloadUsage         map[string]stagedWorkloadUsage
 	deleted               map[string]bool
 	releasedIPs           map[string]bool
 	releasedVLANs         map[uint32]bool
@@ -51,6 +57,7 @@ func newStagedOverlay() *stagedOverlay {
 		deletedClusterSubnets: make(map[string]bool),
 		volumes:               make(map[string]bool),
 		workloads:             make(map[string]bool),
+		workloadUsage:         make(map[string]stagedWorkloadUsage),
 		deleted:               make(map[string]bool),
 		releasedIPs:           make(map[string]bool),
 		releasedVLANs:         make(map[uint32]bool),
