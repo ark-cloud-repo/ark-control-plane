@@ -643,12 +643,22 @@ func TestUploadPackProtocolValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST: %v", err)
 		}
+		_, read503Err := io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
+		if read503Err != nil {
+			t.Fatalf("read 503 body: %v", read503Err)
+		}
 		if resp.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("status = %d, want 503 when snapshot exceeds budget", resp.StatusCode)
 		}
-		if memEng.uploadPackSnapshotUsed != 0 {
-			t.Fatalf("leaked snapshot memory usage: %d", memEng.uploadPackSnapshotUsed)
+		memEng.uploadPackMemMu.Lock()
+		usedAfter503 := memEng.uploadPackSnapshotUsed
+		memEng.uploadPackMemMu.Unlock()
+		if usedAfter503 != 0 {
+			t.Fatalf("leaked snapshot memory usage: %d", usedAfter503)
+		}
+		if len(memEng.uploadPackSem) != 0 {
+			t.Fatalf("leaked upload-pack slot after 503: %d", len(memEng.uploadPackSem))
 		}
 
 		memEng.uploadPackMemBudget = maxUploadPackTotalSnapshotBytes
@@ -656,12 +666,22 @@ func TestUploadPackProtocolValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("POST retry: %v", err)
 		}
+		okBody, readOKErr := io.ReadAll(respOK.Body)
 		_ = respOK.Body.Close()
-		if respOK.StatusCode != http.StatusOK {
-			t.Fatalf("retry status = %d, want 200", respOK.StatusCode)
+		if readOKErr != nil {
+			t.Fatalf("read retry body: %v", readOKErr)
 		}
-		if memEng.uploadPackSnapshotUsed != 0 {
-			t.Fatalf("leaked snapshot memory after 200: %d", memEng.uploadPackSnapshotUsed)
+		if respOK.StatusCode != http.StatusOK || !bytes.Contains(okBody, []byte("PACK")) {
+			t.Fatalf("retry status = %d body=%q, want 200 with PACK", respOK.StatusCode, string(okBody))
+		}
+		memEng.uploadPackMemMu.Lock()
+		usedAfter200 := memEng.uploadPackSnapshotUsed
+		memEng.uploadPackMemMu.Unlock()
+		if usedAfter200 != 0 {
+			t.Fatalf("leaked snapshot memory after 200: %d", usedAfter200)
+		}
+		if len(memEng.uploadPackSem) != 0 {
+			t.Fatalf("leaked upload-pack slot after 200: %d", len(memEng.uploadPackSem))
 		}
 	})
 }
