@@ -56,6 +56,18 @@ rules:
   - apiGroups: ["kustomize.toolkit.fluxcd.io"]
     resources: ["kustomizations"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    resourceNames: ["ark-tenants"]
+    verbs: ["patch"]
+  - apiGroups: ["source.toolkit.fluxcd.io"]
+    resources: ["gitrepositories"]
+    resourceNames: ["ark-state-git"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["notification.toolkit.fluxcd.io"]
+    resources: ["receivers"]
+    resourceNames: ["ark-tenant-webhook"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

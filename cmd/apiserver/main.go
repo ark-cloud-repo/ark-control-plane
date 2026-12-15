@@ -56,8 +56,10 @@ func main() {
 	namespace := flag.String("namespace", "ark-system", "kubernetes namespace")
 	leaseName := flag.String("lease-name", "ark-gitengine-lock", "kubernetes lease name")
 	corsOrigins := flag.String("cors-origins", "", "comma-separated CORS origins")
-	fluxWebhookURL := flag.String("flux-webhook-url", "", "Flux webhook receiver URL")
-	fluxWebhookSecret := flag.String("flux-webhook-secret", "", "Flux webhook HMAC-SHA256 secret")
+	fluxWebhookURL        := flag.String("flux-webhook-url", "", "Flux webhook receiver URL")
+	fluxWebhookBaseURL    := flag.String("flux-webhook-base-url", k8s.DefaultFluxWebhookBaseURL, "Flux webhook receiver service base URL")
+	fluxReceiverName      := flag.String("flux-receiver-name", k8s.DefaultFluxReceiverName, "Flux notification Receiver name")
+	fluxWebhookSecret     := flag.String("flux-webhook-secret", "", "Flux webhook HMAC-SHA256 secret")
 	mirrorRemoteURL := flag.String("mirror-remote-url", "", "remote git URL for mirroring state.git")
 	pluginsDir := flag.String("plugins-dir", "", "directory containing */plugin.yaml manifests")
 	gitAuthToken := flag.String("git-auth-token", "", "bearer token for /internal/git/state.git")
@@ -115,6 +117,8 @@ func main() {
 	applyEnvFallback(gitAuthToken, "ARK_GIT_TOKEN")
 	applyEnvFallback(fluxWebhookSecret, "ARK_FLUX_WEBHOOK_SECRET")
 	applyEnvFallback(fluxWebhookSecret, "ARK_WEBHOOK_TOKEN")
+	applyEnvFallbackIfUnset(explicit, "flux-webhook-base-url", fluxWebhookBaseURL, "ARK_FLUX_WEBHOOK_BASE_URL")
+	applyEnvFallbackIfUnset(explicit, "flux-receiver-name", fluxReceiverName, "ARK_FLUX_RECEIVER_NAME")
 	applyEnvFallback(tlsSANS, "ARK_TLS_SANS")
 	applyEnvFallback(adminPasswordHash, "ARK_ADMIN_PASSWORD_HASH")
 	applyEnvFallback(jwtSecret, "ARK_JWT_SECRET")
@@ -382,8 +386,12 @@ func main() {
 		JevBridge:         jevClient,
 		BatchWatchdog:     bw,
 	}
-	if *fluxWebhookURL != "" {
+	if *fluxWebhookURL != "" || (*mode == "kubernetes" && dynClient != nil) {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
+		if *mode == "kubernetes" && dynClient != nil {
+			notifier.WithKubernetesClient(dynClient, *fluxNamespace, *fluxWebhookBaseURL, *fluxReceiverName).
+				WithFluxTargets(*fluxSourceName, *fluxKustomizationName)
+		}
 		opts.PostCommitHook = func(_ context.Context, revID, tenantID string, paths []string) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

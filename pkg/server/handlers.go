@@ -164,41 +164,125 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
 	}
+	var targetStatus arkv1.WorkloadStatus
+	var targetDetail string
+	var targetRunStrategy string
+	var restartAt string
+	setPaused := false
+	clearPaused := false
 	switch req.Msg.Action {
-	case arkv1.PowerAction_POWER_ACTION_START, arkv1.PowerAction_POWER_ACTION_RESUME, arkv1.PowerAction_POWER_ACTION_RESTART:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
-		w.StatusDetail = "Healthy"
+	case arkv1.PowerAction_POWER_ACTION_START, arkv1.PowerAction_POWER_ACTION_RESUME:
+		targetStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+		targetDetail = "Healthy"
+		targetRunStrategy = "Always"
+		clearPaused = true
+	case arkv1.PowerAction_POWER_ACTION_RESTART:
+		targetStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+		targetDetail = "Healthy"
+		targetRunStrategy = "Always"
+		restartAt = time.Now().UTC().Format(time.RFC3339Nano)
+		clearPaused = true
 	case arkv1.PowerAction_POWER_ACTION_STOP, arkv1.PowerAction_POWER_ACTION_FORCE_STOP:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
-		w.StatusDetail = "Stopped"
+		targetStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		targetDetail = "Stopped"
+		targetRunStrategy = "Halted"
+		clearPaused = true
 	case arkv1.PowerAction_POWER_ACTION_PAUSE:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
-		w.StatusDetail = "Paused"
+		targetStatus = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		targetDetail = "Paused"
+		setPaused = true
 	default:
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported power action"))
 	}
-	s.store.UpsertWorkload(w)
+
+	tenant := adapters.NormalizeTenant(w.TenantId)
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if w.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	manifestPath, pErr := adapters.ManifestPath(tenant, resKind, w.Name)
+	if pErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, pErr)
+	}
+
 	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), w.TenantId,
+	sourceIP := sourceIPFromContext(ctx)
+	var committedPaths []string
+	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+		ctx,
+		id.Actor,
+		sourceIP,
+		tenant,
+		"",
 		fmt.Sprintf("%s %s", req.Msg.Action.String(), w.Name),
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
 		&arkv1.ValidationTiming{PreflightUs: 40, DryRunMs: 1, ReconcileMs: 2},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
-			BadgeLabel: "POWER",
-			TargetKind: "VirtualMachine",
-			TargetName: w.Name,
-			Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
-			StateLabel: w.Status.String(),
-		}},
 		nil,
+		func(_ string, currentFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			specMap := map[string]any{}
+			if curRaw, ok := currentFiles[manifestPath]; ok {
+				if doc, parseErr := adapters.ParseManifest(curRaw); parseErr == nil && doc != nil && doc.Spec != nil {
+					specMap = doc.Spec
+				}
+			}
+			if len(specMap) == 0 {
+				specMap = workloadSpecToMap(w.Name, w.NodeName, w.Spec)
+			}
+			beforeStrategy := strFromMap(specMap, "run_strategy")
+			if beforeStrategy == "" {
+				beforeStrategy = "Always"
+			}
+			if targetRunStrategy != "" {
+				specMap["run_strategy"] = targetRunStrategy
+			} else if strFromMap(specMap, "run_strategy") == "" {
+				specMap["run_strategy"] = beforeStrategy
+			}
+			if restartAt != "" {
+				specMap["restart_requested_at"] = restartAt
+			}
+			if clearPaused {
+				delete(specMap, "paused")
+			} else if setPaused {
+				specMap["paused"] = true
+			}
+			yamlBytes, bErr := adapters.BuildManifest(resKind, tenant, w.Name, specMap)
+			if bErr != nil {
+				return nil, bErr
+			}
+			bundleOps := []gitengine.BundleOp{{Path: manifestPath, Content: yamlBytes}}
+			committedPaths = []string{manifestPath}
+			emittedNS := make(map[string]bool)
+			if nsErr := maybePrependNamespaceOp(tenant, currentFiles, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+				return nil, nsErr
+			}
+			afterStrategy := strFromMap(specMap, "run_strategy")
+			if afterStrategy == "" {
+				afterStrategy = beforeStrategy
+			}
+			return &gitengine.LeaseCommitResult{
+				Ops: bundleOps,
+				Actions: []*arkv1.ActionItem{{
+					ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+					BadgeLabel: "POWER",
+					TargetKind: adapters.KindDisplayName(resKind),
+					TargetName: w.Name,
+					Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
+					Deltas:     []*arkv1.FieldDelta{{Field: "run_strategy", BeforeValue: beforeStrategy, AfterValue: afterStrategy}},
+					StateLabel: targetStatus.String(),
+				}},
+			}, nil
+		},
 	)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	w.Status = targetStatus
+	w.StatusDetail = targetDetail
+	w.Revision = rev
+	s.store.UpsertWorkload(w)
 	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, w.TenantId, nil)
+	s.notifyPostCommit(ctx, rev.Id, tenant, committedPaths)
 	return connect.NewResponse(&arkv1.PowerActionWorkloadResponse{
 		Workload: w,
 		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -548,7 +632,16 @@ func (s *services) CreateVolume(ctx context.Context, req *connect.Request[arkv1.
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
 	poolName := req.Msg.PoolName
 	if poolName == "" {
-		poolName = "ceph-nvme-block"
+		pools := s.store.ListStoragePools()
+		for _, p := range pools {
+			if p.DefaultPool {
+				poolName = p.Name
+				break
+			}
+		}
+		if poolName == "" && len(pools) > 0 {
+			poolName = pools[0].Name
+		}
 	}
 	specStruct, err := structpb.NewStruct(map[string]any{
 		"id":               req.Msg.Name,
@@ -1468,6 +1561,7 @@ func (s *services) applyTransactionCore(
 			var members []watchdog.BatchMember
 			mergedOps = make([]*arkv1.TransactionOperation, 0, len(orderedOps))
 			committedPaths = make([]string, 0, len(orderedOps))
+			emittedNS := make(map[string]bool)
 
 			for _, op := range orderedOps {
 				if op == nil {
@@ -1575,6 +1669,11 @@ func (s *services) applyTransactionCore(
 					}
 					bundleOps = append(bundleOps, gitengine.BundleOp{Path: manifestPath, Content: y})
 					committedPaths = append(committedPaths, manifestPath)
+					if adapters.IsNamespacedResourceKind(opCopy.Kind) {
+						if nsErr := maybePrependNamespaceOp(tenant, currentFiles, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+							return nil, nsErr
+						}
+					}
 					newIPs = extractSpecIPs(specMap)
 				}
 
@@ -1944,16 +2043,41 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
 			ImportProgressPct: 100,
 			CreatedAt:         timestamppb.Now(),
-			Relations:         &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{op.TargetName}},
+			Relations:         &arkv1.ResourceRelations{NodeId: "", VolumeIds: []string{op.TargetName}},
 		})
 	}
 }
 
+func maybePrependNamespaceOp(
+	tenant string,
+	currentFiles map[string][]byte,
+	emittedNS map[string]bool,
+	bundleOps *[]gitengine.BundleOp,
+	committedPaths *[]string,
+) error {
+	if adapters.IsSystemNamespace(tenant) {
+		return nil
+	}
+	nsPath := adapters.NamespaceManifestPath(tenant)
+	if emittedNS[nsPath] {
+		return nil
+	}
+	if _, exists := currentFiles[nsPath]; exists {
+		emittedNS[nsPath] = true
+		return nil
+	}
+	nsBytes, err := adapters.BuildNamespaceYAML(tenant)
+	if err != nil {
+		return err
+	}
+	emittedNS[nsPath] = true
+	*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
+	*committedPaths = append([]string{nsPath}, *committedPaths...)
+	return nil
+}
+
 func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec map[string]any, rev *arkv1.RevisionRef) *arkv1.Workload {
 	nodeName := strFromMap(spec, "node_name")
-	if nodeName == "" {
-		nodeName = "ark-node-01"
-	}
 	var nics []*arkv1.NetworkAttachment
 	var subnetID string
 	if rawNics, ok := spec["nics"].([]any); ok {
@@ -1995,19 +2119,25 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 		}
 	}
 	vpcID := strFromMap(spec, "vpc_id")
-	if vpcID == "" {
-		vpcID = "prod-vpc"
-	}
 	if subnetID == "" {
 		subnetID = strFromMap(spec, "subnet_id")
+	}
+	status := arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+	statusDetail := "Healthy"
+	if strings.EqualFold(strFromMap(spec, "run_strategy"), "Halted") {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		statusDetail = "Stopped"
+	} else if paused, ok := spec["paused"].(bool); ok && paused {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		statusDetail = "Paused"
 	}
 	return &arkv1.Workload{
 		Id:           name,
 		TenantId:     tenant,
 		Name:         name,
 		Kind:         kind,
-		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
-		StatusDetail: "Healthy",
+		Status:       status,
+		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
 			Vcpu:       uint32(intFromMap(spec, "vcpu")),
@@ -2030,11 +2160,13 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 }
 
 func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[string]any {
-	if targetNode == "" {
-		targetNode = "ark-node-01"
-	}
+	targetNode = strings.TrimSpace(targetNode)
 	if spec == nil {
-		return map[string]any{"id": name, "node_name": targetNode}
+		out := map[string]any{"id": name}
+		if targetNode != "" {
+			out["node_name"] = targetNode
+		}
+		return out
 	}
 	nics := make([]any, 0, len(spec.Nics))
 	for _, n := range spec.Nics {
@@ -2057,16 +2189,19 @@ func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[st
 			"bootable":     v.Bootable,
 		})
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":          name,
 		"vcpu":        spec.Vcpu,
 		"memory_mib":  spec.MemoryMib,
 		"image_ref":   spec.ImageRef,
 		"gpu_profile": spec.GpuProfile,
-		"node_name":   targetNode,
 		"nics":        nics,
 		"volumes":     vols,
 	}
+	if targetNode != "" {
+		out["node_name"] = targetNode
+	}
+	return out
 }
 
 func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1.ActionItem {

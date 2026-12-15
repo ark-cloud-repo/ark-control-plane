@@ -116,6 +116,7 @@ func (s *services) ExecuteCherryPickRestore(
 	var pendingRec watchdog.PendingBatchRecord
 	reconcileStart := time.Now()
 
+	var committedPaths []string
 	var leaseUnsettledErr error
 	onLeaseAcquired := func() {
 		if _, uErr := s.findUnsettledTargetConflict([]*arkv1.TransactionOperation{op}); uErr != nil {
@@ -188,8 +189,16 @@ func (s *services) ExecuteCherryPickRestore(
 			if mErr != nil {
 				return nil, mErr
 			}
+			bundleOps := []gitengine.BundleOp{{Path: manifestPath, Content: rawBytes}}
+			committedPaths = []string{manifestPath}
+			if op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE && adapters.IsNamespacedResourceKind(resKind) {
+				emittedNS := make(map[string]bool)
+				if nsErr := maybePrependNamespaceOp(tenant, currentFiles, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+					return nil, nsErr
+				}
+			}
 			return &gitengine.LeaseCommitResult{
-				Ops:            []gitengine.BundleOp{{Path: manifestPath, Content: rawBytes}},
+				Ops:            bundleOps,
 				Actions:        actionItems,
 				PendingBatchID: batchID,
 				PendingBatch:   rawPending,
@@ -235,7 +244,10 @@ func (s *services) ExecuteCherryPickRestore(
 
 	s.publishTopologyForExtraOps([]*arkv1.TransactionOperation{op})
 	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, tenant, []string{manifestPath})
+	if len(committedPaths) == 0 {
+		committedPaths = []string{manifestPath}
+	}
+	s.notifyPostCommit(ctx, rev.Id, tenant, committedPaths)
 
 	return connect.NewResponse(&arkv1.ExecuteCherryPickRestoreResponse{
 		RestoreEvent: ev,

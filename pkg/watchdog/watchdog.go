@@ -564,7 +564,7 @@ func (w *Watchdog) syncWorkloadStatus(resource string, op TrackedOp, status arkv
 		Kind:         kind,
 		Status:       status,
 		StatusDetail: detail,
-		NodeName:     "ark-node-01",
+		NodeName:     strSpecVal(op.Spec["node_name"]),
 		Spec: &arkv1.WorkloadSpec{
 			Nics: nics,
 		},

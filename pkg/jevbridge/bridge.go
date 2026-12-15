@@ -1004,7 +1004,6 @@ func compileClause(
 			spec["vcpu"] = vcpu
 			spec["memory_mib"] = memMiB
 			spec["image_ref"] = imageRef
-			spec["node_name"] = "ark-node-01"
 			spec["nics"] = []any{
 				map[string]any{
 					"nic_name":   "eth0",
@@ -1208,9 +1207,6 @@ func buildUpdateSpec(
 
 func workloadContextToMap(wl *WorkloadContext) map[string]any {
 	nodeName := wl.NodeName
-	if nodeName == "" {
-		nodeName = "ark-node-01"
-	}
 	nics := make([]any, 0, len(wl.NICs))
 	for _, n := range wl.NICs {
 		entry := map[string]any{
@@ -1236,8 +1232,10 @@ func workloadContextToMap(wl *WorkloadContext) map[string]any {
 		"vcpu":       int64(wl.VCPU),
 		"memory_mib": int64(wl.MemoryMiB),
 		"image_ref":  wl.ImageRef,
-		"node_name":  nodeName,
 		"nics":       nics,
+	}
+	if nodeName != "" {
+		out["node_name"] = nodeName
 	}
 	if wl.GPUProfile != "" {
 		out["gpu_profile"] = wl.GPUProfile

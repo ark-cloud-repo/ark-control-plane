@@ -1,0 +1,311 @@
+package adapters
+
+import (
+	"strings"
+	"testing"
+
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"gopkg.in/yaml.v3"
+)
+
+func TestOfficialK8sManifestBuildersAndRoundTrip(t *testing.T) {
+	nsYAML, err := BuildNamespaceYAML("prod-core")
+	if err != nil {
+		t.Fatalf("BuildNamespaceYAML: %v", err)
+	}
+	var rawNS map[string]any
+	if err := yaml.Unmarshal(nsYAML, &rawNS); err != nil {
+		t.Fatalf("unmarshal namespace: %v", err)
+	}
+	if rawNS["kind"] != "Namespace" || rawNS["apiVersion"] != "v1" {
+		t.Fatalf("unexpected namespace header: %+v", rawNS)
+	}
+	metaNS := rawNS["metadata"].(map[string]any)
+	if _, hasNs := metaNS["namespace"]; hasNs {
+		t.Fatalf("cluster-scoped Namespace must omit metadata.namespace: %+v", metaNS)
+	}
+	labelsNS := metaNS["labels"].(map[string]any)
+	if labelsNS["pod-security.kubernetes.io/enforce"] != "privileged" ||
+		labelsNS["pod-security.kubernetes.io/audit"] != "privileged" ||
+		labelsNS["pod-security.kubernetes.io/warn"] != "privileged" {
+		t.Fatalf("missing privileged PSA labels: %+v", labelsNS)
+	}
+	annsNS := metaNS["annotations"].(map[string]any)
+	if annsNS["kustomize.toolkit.fluxcd.io/prune"] != "disabled" {
+		t.Fatalf("missing flux prune guard annotation: %+v", annsNS)
+	}
+	parsedNS, err := ParseManifest(nsYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest(Namespace): %v", err)
+	}
+	if parsedNS.EffectiveTenant() != "prod-core" {
+		t.Fatalf("EffectiveTenant = %q", parsedNS.EffectiveTenant())
+	}
+
+	vmYAML, err := BuildVirtualMachineYAML("prod-core", "web-vm-01", map[string]any{
+		"id":          "web-vm-01",
+		"vcpu":        2,
+		"memory_mib":  2048,
+		"image_ref":   "quay.io/kubevirt/fedora-cloud-container-disk-demo:latest",
+		"vpc_id":      "prod-vpc",
+		"subnet_id":   "app-sub",
+		"gpu_profile": "nvidia-l4",
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "app-sub", "ip_address": "10.40.1.10", "mac_address": "02:00:00:00:00:10"},
+			map[string]any{"nic_name": "eth1", "subnet_id": "db-sub", "ip_address": "10.40.2.10", "vlan_id": 20},
+		},
+		"volumes": []any{
+			map[string]any{"volume_id": "data-vol-01", "storage_pool": "local-path", "size_gib": 20, "mount_path": "/dev/vdb", "bootable": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML: %v", err)
+	}
+	var rawVM map[string]any
+	if err := yaml.Unmarshal(vmYAML, &rawVM); err != nil {
+		t.Fatalf("unmarshal VM: %v", err)
+	}
+	specVM := rawVM["spec"].(map[string]any)
+	if _, hasRunning := specVM["running"]; hasRunning {
+		t.Fatalf("VirtualMachine spec must never contain spec.running alongside runStrategy")
+	}
+	if specVM["runStrategy"] != "Always" {
+		t.Fatalf("runStrategy = %v, want Always", specVM["runStrategy"])
+	}
+	tmpl := specVM["template"].(map[string]any)
+	tmplMeta := tmpl["metadata"].(map[string]any)
+	tmplAnns := tmplMeta["annotations"].(map[string]any)
+	if tmplAnns["kubevirt.io/allow-pod-bridge-network-live-migration"] != "true" {
+		t.Fatalf("missing live-migration bridge annotation: %+v", tmplAnns)
+	}
+	if tmplAnns["ovn.kubernetes.io/logical_switch"] != "app-sub" || tmplAnns["ovn.kubernetes.io/ip_address"] != "10.40.1.10" {
+		t.Fatalf("missing Kube-OVN annotations on VM template: %+v", tmplAnns)
+	}
+	tmplSpec := tmpl["spec"].(map[string]any)
+	if _, hasSel := tmplSpec["nodeSelector"]; hasSel {
+		t.Fatalf("nodeSelector must be omitted when node_name is empty")
+	}
+	parsedVM, err := ParseManifest(vmYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest(VM): %v", err)
+	}
+	if parsedVM.Spec["vcpu"] != 2 || parsedVM.Spec["memory_mib"] != 2048 || parsedVM.Spec["run_strategy"] != "Always" {
+		t.Fatalf("parsed VM spec mismatch: %+v", parsedVM.Spec)
+	}
+	if _, hasNode := parsedVM.Spec["node_name"]; hasNode {
+		t.Fatalf("unexpected node_name in parsed VM spec: %+v", parsedVM.Spec)
+	}
+	if nics := parsedVM.Spec["nics"].([]any); len(nics) != 2 {
+		t.Fatalf("expected 2 preserved NICs, got %+v", nics)
+	}
+	if vols := parsedVM.Spec["volumes"].([]any); len(vols) != 1 {
+		t.Fatalf("expected 1 preserved volume, got %+v", vols)
+	}
+
+	haltedYAML, err := BuildVirtualMachineYAML("prod-core", "vm-halted", map[string]any{
+		"running":   false,
+		"node_name": "ark-lab-01",
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML halted: %v", err)
+	}
+	if !strings.Contains(string(haltedYAML), "runStrategy: Halted") || !strings.Contains(string(haltedYAML), "kubernetes.io/hostname: ark-lab-01") {
+		t.Fatalf("unexpected halted VM yaml:\n%s", string(haltedYAML))
+	}
+	parsedHalted, err := ParseManifest(haltedYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest halted VM: %v", err)
+	}
+	if parsedHalted.Spec["run_strategy"] != "Halted" || parsedHalted.Spec["node_name"] != "ark-lab-01" {
+		t.Fatalf("halted roundtrip mismatch: %+v", parsedHalted.Spec)
+	}
+
+	podYAML, err := BuildPodYAML("prod-core", "app-pod", map[string]any{
+		"vcpu":       2,
+		"memory_mib": 512,
+		"image_ref":  "nginx:1.27-alpine",
+		"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "app-sub", "ip_address": "10.40.1.25"}},
+	})
+	if err != nil {
+		t.Fatalf("BuildPodYAML: %v", err)
+	}
+	var rawPod map[string]any
+	if err := yaml.Unmarshal(podYAML, &rawPod); err != nil {
+		t.Fatalf("unmarshal Pod: %v", err)
+	}
+	podAnns := rawPod["metadata"].(map[string]any)["annotations"].(map[string]any)
+	if podAnns["ovn.kubernetes.io/logical_switch"] != "app-sub" || podAnns["ovn.kubernetes.io/ip_address"] != "10.40.1.25" {
+		t.Fatalf("missing Pod Kube-OVN annotations: %+v", podAnns)
+	}
+	if _, hasPodSel := rawPod["spec"].(map[string]any)["nodeSelector"]; hasPodSel {
+		t.Fatalf("Pod nodeSelector must be omitted when node_name is empty")
+	}
+	parsedPod, err := ParseManifest(podYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest Pod: %v", err)
+	}
+	if parsedPod.Spec["vcpu"] != 2 || parsedPod.Spec["memory_mib"] != 512 || parsedPod.Spec["image_ref"] != "nginx:1.27-alpine" {
+		t.Fatalf("parsed Pod spec mismatch: %+v", parsedPod.Spec)
+	}
+
+	vpcYAML, err := BuildVpcYAML("prod-core", "prod-vpc", map[string]any{
+		"cidr_block": "10.40.0.0/16", "router_name": "prod-router", "vni": 1002, "mtu": 1450,
+	})
+	if err != nil {
+		t.Fatalf("BuildVpcYAML: %v", err)
+	}
+	var rawVpc map[string]any
+	if err := yaml.Unmarshal(vpcYAML, &rawVpc); err != nil {
+		t.Fatalf("unmarshal Vpc: %v", err)
+	}
+	vpcMeta := rawVpc["metadata"].(map[string]any)
+	if _, hasNs := vpcMeta["namespace"]; hasNs {
+		t.Fatalf("cluster-scoped Vpc must omit metadata.namespace")
+	}
+	if specVpc, hasSpec := rawVpc["spec"].(map[string]any); hasSpec && len(specVpc) != 0 {
+		t.Fatalf("Vpc spec must not contain non-CRD fields: %+v", specVpc)
+	}
+	parsedVpc, err := ParseManifest(vpcYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest Vpc: %v", err)
+	}
+	if parsedVpc.EffectiveTenant() != "prod-core" || parsedVpc.Spec["cidr_block"] != "10.40.0.0/16" || parsedVpc.Spec["vni"] != 1002 {
+		t.Fatalf("parsed Vpc mismatch: tenant=%s spec=%+v", parsedVpc.EffectiveTenant(), parsedVpc.Spec)
+	}
+
+	subYAML, err := BuildSubnetYAML("prod-core", "app-sub", map[string]any{
+		"vpc_id": "prod-vpc", "cidr_block": "10.40.1.0/24", "gateway_ip": "10.40.1.1", "vlan_id": 100, "mtu": 1450, "nat_outgoing": true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSubnetYAML: %v", err)
+	}
+	var rawSub map[string]any
+	if err := yaml.Unmarshal(subYAML, &rawSub); err != nil {
+		t.Fatalf("unmarshal Subnet: %v", err)
+	}
+	if _, hasNs := rawSub["metadata"].(map[string]any)["namespace"]; hasNs {
+		t.Fatalf("cluster-scoped Subnet must omit metadata.namespace")
+	}
+	specSub := rawSub["spec"].(map[string]any)
+	if _, hasVlan := specSub["vlan"]; hasVlan {
+		t.Fatalf("Subnet spec must omit spec.vlan")
+	}
+	if _, hasMtu := specSub["mtu"]; hasMtu {
+		t.Fatalf("Subnet spec must omit spec.mtu")
+	}
+	if specSub["vpc"] != "prod-vpc" || specSub["cidrBlock"] != "10.40.1.0/24" || specSub["gateway"] != "10.40.1.1" || specSub["protocol"] != "IPv4" {
+		t.Fatalf("unexpected Kube-OVN Subnet spec: %+v", specSub)
+	}
+	parsedSub, err := ParseManifest(subYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest Subnet: %v", err)
+	}
+	if parsedSub.Spec["vpc_id"] != "prod-vpc" || parsedSub.Spec["vlan_id"] != 100 || parsedSub.Spec["mtu"] != 1450 || parsedSub.Spec["nat_outgoing"] != true {
+		t.Fatalf("parsed Subnet mismatch: %+v", parsedSub.Spec)
+	}
+
+	pvcYAML, err := BuildVolumeYAML("prod-core", "data-vol-01", map[string]any{
+		"pool_name": "local-path", "size_gib": 20, "access_mode": "RWO",
+	})
+	if err != nil {
+		t.Fatalf("BuildVolumeYAML: %v", err)
+	}
+	var rawPVC map[string]any
+	if err := yaml.Unmarshal(pvcYAML, &rawPVC); err != nil {
+		t.Fatalf("unmarshal PVC: %v", err)
+	}
+	if rawPVC["kind"] != "PersistentVolumeClaim" {
+		t.Fatalf("kind = %v, want PersistentVolumeClaim", rawPVC["kind"])
+	}
+	parsedPVC, err := ParseManifest(pvcYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest PVC: %v", err)
+	}
+	if parsedPVC.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_VOLUME || parsedPVC.Spec["size_gib"] != 20 || parsedPVC.Spec["pool_name"] != "local-path" {
+		t.Fatalf("parsed PVC mismatch: kind=%v spec=%+v", parsedPVC.CanonicalArkKind(), parsedPVC.Spec)
+	}
+
+	fipYAML, err := BuildFloatingIPYAML("prod-core", "203.0.113.10", map[string]any{
+		"floating_ip": "203.0.113.10", "workload_id": "web-vm-01", "nic_name": "eth0", "subnet_id": "app-sub",
+	})
+	if err != nil {
+		t.Fatalf("BuildFloatingIPYAML: %v", err)
+	}
+	var rawFIP map[string]any
+	if err := yaml.Unmarshal(fipYAML, &rawFIP); err != nil {
+		t.Fatalf("unmarshal IP: %v", err)
+	}
+	if rawFIP["kind"] != "IP" {
+		t.Fatalf("kind = %v, want IP", rawFIP["kind"])
+	}
+	parsedFIP, err := ParseManifest(fipYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest IP: %v", err)
+	}
+	if parsedFIP.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP || parsedFIP.Spec["floating_ip"] != "203.0.113.10" || parsedFIP.Spec["workload_id"] != "web-vm-01" {
+		t.Fatalf("parsed IP mismatch: %+v", parsedFIP.Spec)
+	}
+
+	nodeYAML, err := BuildNodeRolesYAML("system", "ark-lab-01", map[string]any{
+		"id": "ark-lab-01", "roles": []string{"CONTROLLER", "COMPUTE"},
+	})
+	if err != nil {
+		t.Fatalf("BuildNodeRolesYAML: %v", err)
+	}
+	parsedNode, err := ParseManifest(nodeYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest Node: %v", err)
+	}
+	if parsedNode.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES || parsedNode.Metadata.Annotations["kustomize.toolkit.fluxcd.io/prune"] != "disabled" {
+		t.Fatalf("parsed Node mismatch: kind=%v anns=%+v", parsedNode.CanonicalArkKind(), parsedNode.Metadata.Annotations)
+	}
+
+	pluginYAML, err := BuildPluginYAML("system", "ext-dns-dhcp", map[string]any{
+		"id": "ext-dns-dhcp", "status": "ACTIVE", "config_json": `{"domain":"ark.local"}`,
+	})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML: %v", err)
+	}
+	parsedPlugin, err := ParseManifest(pluginYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest ConfigMap: %v", err)
+	}
+	if parsedPlugin.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_PLUGIN || parsedPlugin.Spec["status"] != "ACTIVE" || parsedPlugin.EffectiveTenant() != "system" {
+		t.Fatalf("parsed Plugin mismatch: %+v", parsedPlugin)
+	}
+}
+
+func TestLegacySnakeCaseParseManifestCompatibility(t *testing.T) {
+	legacy := []byte(`apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: legacy-vm
+  namespace: prod-core
+spec:
+  id: legacy-vm
+  vcpu: 4
+  memory_mib: 4096
+  image_ref: ubuntu:24.04
+  nics:
+    - nic_name: eth0
+      subnet_id: subnet-app
+      ip_address: 10.20.1.50
+`)
+	doc, err := ParseManifest(legacy)
+	if err != nil {
+		t.Fatalf("ParseManifest legacy: %v", err)
+	}
+	if doc.Spec["vcpu"] != 4 || doc.Spec["memory_mib"] != 4096 || doc.Spec["subnet_id"] != "subnet-app" {
+		t.Fatalf("legacy compatibility mismatch: %+v", doc.Spec)
+	}
+	if !IsSystemNamespace("kube-system") || !IsSystemNamespace("system") || IsSystemNamespace("prod-core") {
+		t.Fatalf("IsSystemNamespace mismatch")
+	}
+	if !IsNamespacedResourceKind(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE) ||
+		!IsNamespacedResourceKind(arkv1.ResourceKind_RESOURCE_KIND_POD) ||
+		!IsNamespacedResourceKind(arkv1.ResourceKind_RESOURCE_KIND_VOLUME) ||
+		IsNamespacedResourceKind(arkv1.ResourceKind_RESOURCE_KIND_SUBNET) ||
+		IsNamespacedResourceKind(arkv1.ResourceKind_RESOURCE_KIND_VPC) {
+		t.Fatalf("IsNamespacedResourceKind mismatch")
+	}
+}

@@ -102,6 +102,16 @@ func (v *Validator) ValidateOperationsOrdered(
 		return false, &arkv1.ValidationTiming{PreflightUs: preflightUs, DryRunMs: 0}, results, orderIDs
 	}
 
+	stagedVPCs := make(map[string]bool)
+	for _, op := range ordered {
+		if op != nil && op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+			if name := strings.TrimSpace(op.TargetName); name != "" {
+				stagedVPCs[name] = true
+			}
+		}
+	}
+	dryCtx := WithStagedVPCs(ctx, stagedVPCs)
+
 	dryStart := time.Now()
 	allDryPassed := true
 	for i, op := range ordered {
@@ -118,7 +128,7 @@ func (v *Validator) ValidateOperationsOrdered(
 			allDryPassed = false
 			continue
 		}
-		if err := v.dryRunner.DryRun(ctx, op.Kind, manifest); err != nil {
+		if err := v.dryRunner.DryRun(dryCtx, op.Kind, manifest); err != nil {
 			results[i] = failResult(op.OperationId, "dry_run", "spec", "DRY_RUN_REJECTED", err.Error())
 			allDryPassed = false
 		}
@@ -236,11 +246,19 @@ func (v *Validator) preflightWorkload(
 			deltaMem = 0
 		}
 	}
-	if capVCPU > 0 && *usedVCPU+deltaVCPU > capVCPU {
-		return failResult(op.OperationId, "preflight", "spec.vcpu", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient CPU capacity: requested %d vCPU, available %d vCPU", deltaVCPU, capVCPU-*usedVCPU))
+	var availVCPU uint32
+	if capVCPU > *usedVCPU {
+		availVCPU = capVCPU - *usedVCPU
 	}
-	if capMemMib > 0 && *usedMemMib+deltaMem > capMemMib {
-		return failResult(op.OperationId, "preflight", "spec.memory_mib", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient memory capacity: requested %d MiB, available %d MiB", deltaMem, capMemMib-*usedMemMib))
+	if capVCPU > 0 && deltaVCPU > 0 && deltaVCPU > availVCPU {
+		return failResult(op.OperationId, "preflight", "spec.vcpu", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient CPU capacity: requested %d vCPU, available %d vCPU", deltaVCPU, availVCPU))
+	}
+	var availMem uint64
+	if capMemMib > *usedMemMib {
+		availMem = capMemMib - *usedMemMib
+	}
+	if capMemMib > 0 && deltaMem > 0 && deltaMem > availMem {
+		return failResult(op.OperationId, "preflight", "spec.memory_mib", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient memory capacity: requested %d MiB, available %d MiB", deltaMem, availMem))
 	}
 	*usedVCPU += deltaVCPU
 	*usedMemMib += deltaMem
@@ -346,10 +364,16 @@ func (v *Validator) preflightSubnet(
 		return passResult(op.OperationId)
 	}
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+		if trimmed := strings.TrimSpace(op.TargetName); trimmed != "" && trimmed[0] >= '0' && trimmed[0] <= '9' {
+			return failResult(op.OperationId, "preflight", "target_name", "INVALID_NAME", fmt.Sprintf("subnet %s must start with a lowercase letter (Kube-OVN requirement)", op.TargetName))
+		}
 		if _, stagedExists := ov.subnets[subKey]; exists || stagedExists {
 			return failResult(op.OperationId, "preflight", "target_name", "DUPLICATE_NAME", fmt.Sprintf("subnet %s already exists", op.TargetName))
 		}
 	} else if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+		if trimmed := strings.TrimSpace(op.TargetName); trimmed != "" && trimmed[0] >= '0' && trimmed[0] <= '9' {
+			return failResult(op.OperationId, "preflight", "target_name", "INVALID_NAME", fmt.Sprintf("subnet %s must start with a lowercase letter (Kube-OVN requirement)", op.TargetName))
+		}
 		if _, stagedExists := ov.subnets[subKey]; !exists && !stagedExists {
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("subnet %s not found", op.TargetName))
 		}
@@ -524,7 +548,7 @@ func (v *Validator) clusterCapacity() (usedVCPU uint32, usedMem uint64, capVCPU 
 		capMem += n.MemoryTotalMib
 	}
 	for _, w := range v.store.ListWorkloads("", arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED, "") {
-		if w.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED || w.Spec == nil {
+		if w.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED || w.Spec == nil || adapters.IsSystemNamespace(w.TenantId) {
 			continue
 		}
 		usedVCPU += w.Spec.Vcpu

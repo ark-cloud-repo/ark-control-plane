@@ -1339,10 +1339,14 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 		if err != nil {
 			continue
 		}
+		effectiveTenant := doc.EffectiveTenant()
+		if effectiveTenant == "" {
+			effectiveTenant = tenant
+		}
 		switch doc.Kind {
 		case "VirtualMachine", "Pod":
 			var prev *arkv1.Workload
-			if cur, ok := b.store.GetWorkload(tenant, m.Name); ok {
+			if cur, ok := b.store.GetWorkload(effectiveTenant, m.Name); ok {
 				prev = cur
 			}
 			w := cache.WorkloadFromDocument(doc, m.Name, prev, rev)
@@ -1350,7 +1354,7 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 		case "Vpc":
 			b.store.UpsertVpc(&arkv1.Vpc{
 				Id:         m.Name,
-				TenantId:   tenant,
+				TenantId:   effectiveTenant,
 				Name:       m.Name,
 				CidrBlock:  strSpecVal(doc.Spec["cidr_block"]),
 				RouterName: strSpecVal(doc.Spec["router_name"]),
@@ -1363,7 +1367,7 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 			vpcID := strSpecVal(doc.Spec["vpc_id"])
 			b.store.UpsertSubnet(&arkv1.Subnet{
 				Id:          m.Name,
-				TenantId:    tenant,
+				TenantId:    effectiveTenant,
 				VpcId:       vpcID,
 				Name:        m.Name,
 				CidrBlock:   strSpecVal(doc.Spec["cidr_block"]),
@@ -1375,14 +1379,14 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 				Synced:      true,
 				Relations:   &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: m.Name},
 			})
-		case "Volume":
+		case "Volume", "PersistentVolumeClaim":
 			accessMode := arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO
 			if strings.EqualFold(strSpecVal(doc.Spec["access_mode"]), "RWX") || strings.EqualFold(strSpecVal(doc.Spec["access_mode"]), "VOLUME_ACCESS_MODE_RWX") {
 				accessMode = arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
 			}
 			b.store.UpsertVolume(&arkv1.Volume{
 				Id:                m.Name,
-				TenantId:          tenant,
+				TenantId:          effectiveTenant,
 				Name:              m.Name,
 				PoolName:          strSpecVal(doc.Spec["pool_name"]),
 				SizeGib:           uint64(intSpecVal(doc.Spec["size_gib"])),
@@ -1390,6 +1394,14 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 				Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
 				ImportProgressPct: 100,
 			})
+		case "FloatingIP", "IP":
+			if fip := strSpecVal(doc.Spec["floating_ip"]); fip != "" {
+				owner := strSpecVal(doc.Spec["workload_id"])
+				if owner == "" {
+					owner = m.Name
+				}
+				_ = b.store.ReserveIP(fip, owner)
+			}
 		}
 	}
 }

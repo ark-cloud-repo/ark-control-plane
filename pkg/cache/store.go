@@ -1529,6 +1529,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		if err != nil {
 			continue
 		}
+		tenant := doc.EffectiveTenant()
 		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
 		if id == "" {
 			id = doc.Metadata.Name
@@ -1552,7 +1553,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newVpcs[id] = proto.Clone(prev).(*arkv1.Vpc)
 			} else {
 				newVpcs[id] = &arkv1.Vpc{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), RouterName: asString(doc.Spec["router_name"]),
 					Vni: uint32(asUint64(doc.Spec["vni"])), Mtu: uint32(asUint64(doc.Spec["mtu"])), Synced: true,
 				}
@@ -1566,13 +1567,13 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newSubnets[id] = clone
 			} else {
 				newSubnets[id] = &arkv1.Subnet{
-					Id: id, TenantId: doc.Metadata.Namespace, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), GatewayIp: asString(doc.Spec["gateway_ip"]),
 					VlanId: uint32(asUint64(doc.Spec["vlan_id"])), Mtu: uint32(asUint64(doc.Spec["mtu"])),
 					NatOutgoing: asBool(doc.Spec["nat_outgoing"]), TotalIps: 253, Synced: true,
 				}
 			}
-		case "Volume":
+		case "Volume", "PersistentVolumeClaim":
 			if prev, ok := oldVolumes[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Volume)
 				if sz := asUint64(doc.Spec["size_gib"]); sz > 0 {
@@ -1581,10 +1582,18 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newVolumes[id] = clone
 			} else {
 				newVolumes[id] = &arkv1.Volume{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
 					PoolName: asString(doc.Spec["pool_name"]), SizeGib: asUint64(doc.Spec["size_gib"]),
 					Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
 				}
+			}
+		case "FloatingIP", "IP":
+			if fip := asString(doc.Spec["floating_ip"]); fip != "" {
+				owner := asString(doc.Spec["workload_id"])
+				if owner == "" {
+					owner = id
+				}
+				newIPLocks[fip] = owner
 			}
 		}
 	}
@@ -1658,16 +1667,22 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 		telemetry = prev.Telemetry
 	}
 	nodeName := asString(doc.Spec["node_name"])
-	if nodeName == "" {
-		nodeName = "ark-node-01"
+	status := arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+	statusDetail := "Healthy"
+	if strings.EqualFold(asString(doc.Spec["run_strategy"]), "Halted") {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		statusDetail = "Stopped"
+	} else if asBool(doc.Spec["paused"]) {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		statusDetail = "Paused"
 	}
 	return &arkv1.Workload{
 		Id:           id,
-		TenantId:     doc.Metadata.Namespace,
+		TenantId:     doc.EffectiveTenant(),
 		Name:         doc.Metadata.Name,
 		Kind:         kind,
-		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
-		StatusDetail: "Healthy",
+		Status:       status,
+		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
 			Vcpu:       uint32(asUint64(doc.Spec["vcpu"])),

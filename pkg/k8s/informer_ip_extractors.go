@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"encoding/json"
 	"strings"
 
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -16,6 +17,27 @@ func appendCleanedIPs(dst []string, seen map[string]bool, raw string) []string {
 		}
 	}
 	return dst
+}
+
+func firstCleanedIP(raw string) string {
+	for _, part := range strings.Split(raw, ",") {
+		cleaned := strings.TrimSpace(strings.SplitN(strings.TrimSpace(part), "/", 2)[0])
+		if cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func hasAnyArkAnnotation(maps ...map[string]string) bool {
+	for _, m := range maps {
+		for k := range m {
+			if strings.HasPrefix(k, "ark.cloud/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractVMDesiredIPs(u *unstructured.Unstructured) []string {
@@ -114,20 +136,78 @@ func extractPodLiveIPs(u *unstructured.Unstructured) []string {
 }
 
 func extractSpecNicsOnly(u *unstructured.Unstructured) []*arkv1.NetworkAttachment {
+	if u == nil {
+		return nil
+	}
 	var nics []*arkv1.NetworkAttachment
-	if rawNics, ok, _ := unstructured.NestedSlice(u.Object, "spec", "nics"); ok {
+	if rawNics, ok, _ := unstructured.NestedSlice(u.Object, "spec", "nics"); ok && len(rawNics) > 0 {
 		for _, item := range rawNics {
 			if m, ok := item.(map[string]any); ok {
 				nics = append(nics, &arkv1.NetworkAttachment{
 					NicName:    asString(m["nic_name"]),
 					SubnetId:   asString(m["subnet_id"]),
-					IpAddress:  asString(m["ip_address"]),
+					IpAddress:  firstCleanedIP(asString(m["ip_address"])),
 					MacAddress: asString(m["mac_address"]),
 					FloatingIp: asString(m["floating_ip"]),
 					VlanId:     asUint32(m["vlan_id"]),
 				})
 			}
 		}
+		if len(nics) > 0 {
+			return nics
+		}
 	}
-	return nics
+
+	anns := u.GetAnnotations()
+	if anns != nil {
+		if rawJSON := strings.TrimSpace(anns["ark.cloud/nics"]); rawJSON != "" {
+			var parsed []map[string]any
+			if json.Unmarshal([]byte(rawJSON), &parsed) == nil && len(parsed) > 0 {
+				for _, m := range parsed {
+					nics = append(nics, &arkv1.NetworkAttachment{
+						NicName:    asString(m["nic_name"]),
+						SubnetId:   asString(m["subnet_id"]),
+						IpAddress:  firstCleanedIP(asString(m["ip_address"])),
+						MacAddress: asString(m["mac_address"]),
+						FloatingIp: asString(m["floating_ip"]),
+						VlanId:     asUint32(m["vlan_id"]),
+					})
+				}
+				if len(nics) > 0 {
+					return nics
+				}
+			}
+		}
+	}
+
+	tmplAnns, _, _ := unstructured.NestedStringMap(u.Object, "spec", "template", "metadata", "annotations")
+	ls := ""
+	ipRaw := ""
+	mac := ""
+	for _, src := range []map[string]string{tmplAnns, anns} {
+		if src == nil {
+			continue
+		}
+		if ls == "" {
+			ls = strings.TrimSpace(src["ovn.kubernetes.io/logical_switch"])
+		}
+		if ipRaw == "" {
+			ipRaw = strings.TrimSpace(src["ovn.kubernetes.io/ip_address"])
+		}
+		if mac == "" {
+			mac = strings.TrimSpace(src["ovn.kubernetes.io/mac_address"])
+		}
+	}
+	if ls == "" && ipRaw == "" && mac == "" {
+		return nil
+	}
+	if (ls == "ovn-default" || ls == "") && u.GetKind() == "Pod" && !hasAnyArkAnnotation(anns, tmplAnns) {
+		return nil
+	}
+	return []*arkv1.NetworkAttachment{{
+		NicName:    "eth0",
+		SubnetId:   ls,
+		IpAddress:  firstCleanedIP(ipRaw),
+		MacAddress: mac,
+	}}
 }

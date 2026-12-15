@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -19,6 +23,16 @@ import (
 )
 
 type DynamicClientFactory func(cfg *rest.Config) (dynamic.Interface, error)
+
+var gvrNamespace = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
+
+func WithStagedVPCs(ctx context.Context, vpcs map[string]bool) context.Context {
+	return validator.WithStagedVPCs(ctx, vpcs)
+}
+
+func StagedVPCsFromContext(ctx context.Context) map[string]bool {
+	return validator.StagedVPCsFromContext(ctx)
+}
 
 type gvrTarget struct {
 	gvr        schema.GroupVersionResource
@@ -160,9 +174,10 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		return fmt.Errorf("create dynamic client: %w", err)
 	}
 
+	var ns string
 	var resClient dynamic.ResourceInterface
 	if target.namespaced {
-		ns := strings.TrimSpace(obj.GetNamespace())
+		ns = strings.TrimSpace(obj.GetNamespace())
 		if ns == "" {
 			ns = "default"
 		}
@@ -176,5 +191,62 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		DryRun:       []string{metav1.DryRunAll},
 	}
 	_, err = resClient.Patch(ctx, name, types.ApplyPatchType, payload, opts)
+	if err != nil && target.namespaced && ns != "default" && isMissingNamespaceError(err, ns) {
+		nsManifest, nsBuildErr := adapters.BuildNamespaceYAML(ns)
+		if nsBuildErr != nil {
+			return nsBuildErr
+		}
+		nsJSON, nsConvErr := utilyaml.ToJSON(nsManifest)
+		if nsConvErr != nil {
+			return fmt.Errorf("convert namespace dry-run manifest: %w", nsConvErr)
+		}
+		if _, nsErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); nsErr != nil {
+			return nsErr
+		}
+		copyObj := obj.DeepCopy()
+		copyObj.SetNamespace("default")
+		fallbackPayload, mErr := json.Marshal(copyObj.Object)
+		if mErr != nil {
+			return fmt.Errorf("marshal fallback dry-run payload: %w", mErr)
+		}
+		_, err = dynClient.Resource(target.gvr).Namespace("default").Patch(ctx, name, types.ApplyPatchType, fallbackPayload, opts)
+		return err
+	}
+	if err != nil && kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
+		vpcName, _, _ := unstructured.NestedString(obj.Object, "spec", "vpc")
+		if vpcName != "" && vpcName != "ovn-cluster" && validator.StagedVPCsFromContext(ctx)[vpcName] && isMissingSubnetVPCError(err) {
+			copyObj := obj.DeepCopy()
+			if setErr := unstructured.SetNestedField(copyObj.Object, "ovn-cluster", "spec", "vpc"); setErr == nil {
+				if fallbackPayload, mErr := json.Marshal(copyObj.Object); mErr == nil {
+					_, err = resClient.Patch(ctx, name, types.ApplyPatchType, fallbackPayload, opts)
+				}
+			}
+		}
+	}
 	return err
+}
+
+func isMissingNamespaceError(err error, ns string) bool {
+	if err == nil || ns == "" || !apierrors.IsNotFound(err) {
+		return false
+	}
+	if strings.Contains(err.Error(), fmt.Sprintf("namespaces %q not found", ns)) {
+		return true
+	}
+	var statusErr *apierrors.StatusError
+	if errors.As(err, &statusErr) && statusErr.ErrStatus.Details != nil {
+		d := statusErr.ErrStatus.Details
+		if (d.Kind == "namespaces" || d.Kind == "Namespace") && d.Name == ns {
+			return true
+		}
+	}
+	return false
+}
+
+func isMissingSubnetVPCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "vpc") && (strings.Contains(low, "not found") || strings.Contains(low, "not exist") || strings.Contains(low, "failed to get vpc"))
 }
