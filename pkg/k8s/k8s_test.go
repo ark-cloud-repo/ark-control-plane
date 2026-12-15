@@ -233,6 +233,7 @@ func TestClusterSyncerAndSingleNodeToggle(t *testing.T) {
 		gvrNode:              "NodeList",
 		gvrStorageClass:      "StorageClassList",
 		gvrFluxKustomization: "KustomizationList",
+		gvrNamespace:         "NamespaceList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
@@ -424,6 +425,7 @@ func TestInformerPodReplacementDeleteProtectsPendingBatchIPs(t *testing.T) {
 		gvrNode:              "NodeList",
 		gvrStorageClass:      "StorageClassList",
 		gvrFluxKustomization: "KustomizationList",
+		gvrNamespace:         "NamespaceList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
@@ -582,6 +584,7 @@ func TestInformerFluxDegradedToFatalRollbackAndDelayedDelete(t *testing.T) {
 		gvrNode:              "NodeList",
 		gvrStorageClass:      "StorageClassList",
 		gvrFluxKustomization: "KustomizationList",
+		gvrNamespace:         "NamespaceList",
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
 	store := cache.NewStore(true)
@@ -917,6 +920,7 @@ func testGVRListKinds() map[schema.GroupVersionResource]string {
 		gvrNode:              "NodeList",
 		gvrStorageClass:      "StorageClassList",
 		gvrFluxKustomization: "KustomizationList",
+		gvrNamespace:         "NamespaceList",
 	}
 }
 

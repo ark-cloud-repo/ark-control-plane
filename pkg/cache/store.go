@@ -17,16 +17,25 @@ import (
 
 const DefaultTenant = "prod-core"
 
+type NamespaceInfo struct {
+	Name        string
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
 type Store struct {
 	mu                sync.RWMutex
 	singleNodeCluster bool
 	workloads         map[string]*arkv1.Workload
+	workloadMilliCPU  map[string]int64
 	vpcs              map[string]*arkv1.Vpc
 	subnets           map[string]*arkv1.Subnet
 	volumes           map[string]*arkv1.Volume
 	snapshots         map[string]*arkv1.VolumeSnapshot
 	pools             map[string]*arkv1.StoragePool
 	nodes             map[string]*arkv1.Node
+	nodeMilliCPU      map[string]int64
+	namespaces        map[string]NamespaceInfo
 	plugins           map[string]*arkv1.PluginManifest
 	activities        []*arkv1.ActivityEvent
 
@@ -74,12 +83,15 @@ func NewStore(singleNode bool) *Store {
 	return &Store{
 		singleNodeCluster:  singleNode,
 		workloads:          make(map[string]*arkv1.Workload),
+		workloadMilliCPU:   make(map[string]int64),
 		vpcs:               make(map[string]*arkv1.Vpc),
 		subnets:            make(map[string]*arkv1.Subnet),
 		volumes:            make(map[string]*arkv1.Volume),
 		snapshots:          make(map[string]*arkv1.VolumeSnapshot),
 		pools:              make(map[string]*arkv1.StoragePool),
 		nodes:              make(map[string]*arkv1.Node),
+		nodeMilliCPU:       make(map[string]int64),
+		namespaces:         make(map[string]NamespaceInfo),
 		plugins:            make(map[string]*arkv1.PluginManifest),
 		ipLocks:            make(map[string]string),
 		ipPendingTokens:    make(map[string]uint64),
@@ -381,6 +393,10 @@ func (s *Store) GetWorkload(tenant, id string) (*arkv1.Workload, bool) {
 }
 
 func (s *Store) UpsertWorkload(w *arkv1.Workload) {
+	s.UpsertWorkloadWithMilliCPU(w, 0)
+}
+
+func (s *Store) UpsertWorkloadWithMilliCPU(w *arkv1.Workload, milliCPU int64) {
 	clone := proto.Clone(w).(*arkv1.Workload)
 	var prevVpcID string
 	s.mu.Lock()
@@ -388,6 +404,11 @@ func (s *Store) UpsertWorkload(w *arkv1.Workload) {
 		prevVpcID = prev.Relations.VpcId
 	}
 	s.workloads[clone.Id] = clone
+	if milliCPU > 0 {
+		s.workloadMilliCPU[clone.Id] = milliCPU
+	} else {
+		delete(s.workloadMilliCPU, clone.Id)
+	}
 	s.recomputeSubnetCountsLocked()
 	s.recomputeNodeCountsLocked()
 	s.mu.Unlock()
@@ -402,11 +423,28 @@ func (s *Store) UpsertWorkload(w *arkv1.Workload) {
 	}
 }
 
+func (s *Store) WorkloadCPUMilli(w *arkv1.Workload) int64 {
+	if w == nil {
+		return 0
+	}
+	s.mu.RLock()
+	m, ok := s.workloadMilliCPU[w.Id]
+	s.mu.RUnlock()
+	if ok && m > 0 {
+		return m
+	}
+	if w.Spec != nil {
+		return int64(w.Spec.Vcpu) * 1000
+	}
+	return 0
+}
+
 func (s *Store) DeleteWorkload(id string) bool {
 	s.mu.Lock()
 	w, ok := s.workloads[id]
 	if ok {
 		delete(s.workloads, id)
+		delete(s.workloadMilliCPU, id)
 		s.recomputeSubnetCountsLocked()
 		s.recomputeNodeCountsLocked()
 	}
@@ -627,11 +665,33 @@ func (s *Store) GetNode(name string) (*arkv1.Node, bool) {
 }
 
 func (s *Store) UpsertNode(n *arkv1.Node) {
+	s.UpsertNodeWithMilliCPU(n, 0)
+}
+
+func (s *Store) UpsertNodeWithMilliCPU(n *arkv1.Node, milliCPU int64) {
 	clone := proto.Clone(n).(*arkv1.Node)
 	s.mu.Lock()
 	s.nodes[clone.Name] = clone
+	if milliCPU > 0 {
+		s.nodeMilliCPU[clone.Name] = milliCPU
+	} else {
+		delete(s.nodeMilliCPU, clone.Name)
+	}
 	s.recomputeNodeCountsLocked()
 	s.mu.Unlock()
+}
+
+func (s *Store) NodeCPUMilli(n *arkv1.Node) int64 {
+	if n == nil {
+		return 0
+	}
+	s.mu.RLock()
+	m, ok := s.nodeMilliCPU[n.Name]
+	s.mu.RUnlock()
+	if ok && m > 0 {
+		return m
+	}
+	return int64(n.CpuCores) * 1000
 }
 
 func (s *Store) DeleteNode(name string) bool {
@@ -639,9 +699,73 @@ func (s *Store) DeleteNode(name string) bool {
 	_, ok := s.nodes[name]
 	if ok {
 		delete(s.nodes, name)
+		delete(s.nodeMilliCPU, name)
 	}
 	s.mu.Unlock()
 	return ok
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) UpsertNamespace(name string, labels, annotations map[string]string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return
+	}
+	info := NamespaceInfo{
+		Name:        trimmed,
+		Labels:      cloneStringMap(labels),
+		Annotations: cloneStringMap(annotations),
+	}
+	s.mu.Lock()
+	if s.namespaces == nil {
+		s.namespaces = make(map[string]NamespaceInfo)
+	}
+	s.namespaces[trimmed] = info
+	s.mu.Unlock()
+}
+
+func (s *Store) DeleteNamespace(name string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.namespaces, trimmed)
+	s.mu.Unlock()
+}
+
+func (s *Store) GetNamespace(name string) (NamespaceInfo, bool) {
+	trimmed := strings.TrimSpace(name)
+	s.mu.RLock()
+	info, ok := s.namespaces[trimmed]
+	s.mu.RUnlock()
+	if !ok {
+		return NamespaceInfo{}, false
+	}
+	return NamespaceInfo{
+		Name:        info.Name,
+		Labels:      cloneStringMap(info.Labels),
+		Annotations: cloneStringMap(info.Annotations),
+	}, true
+}
+
+func (s *Store) IsExternalNamespace(name string) bool {
+	info, ok := s.GetNamespace(name)
+	if !ok {
+		return false
+	}
+	return info.Labels["app.kubernetes.io/managed-by"] != "ark-control-plane" ||
+		info.Labels["ark.cloud/tenant"] != info.Name
 }
 
 func (s *Store) ListPlugins() []*arkv1.PluginManifest {
@@ -1529,6 +1653,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		if err != nil {
 			continue
 		}
+		tenant := doc.EffectiveTenant()
 		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
 		if id == "" {
 			id = doc.Metadata.Name
@@ -1552,7 +1677,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newVpcs[id] = proto.Clone(prev).(*arkv1.Vpc)
 			} else {
 				newVpcs[id] = &arkv1.Vpc{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), RouterName: asString(doc.Spec["router_name"]),
 					Vni: uint32(asUint64(doc.Spec["vni"])), Mtu: uint32(asUint64(doc.Spec["mtu"])), Synced: true,
 				}
@@ -1566,13 +1691,13 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newSubnets[id] = clone
 			} else {
 				newSubnets[id] = &arkv1.Subnet{
-					Id: id, TenantId: doc.Metadata.Namespace, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), GatewayIp: asString(doc.Spec["gateway_ip"]),
 					VlanId: uint32(asUint64(doc.Spec["vlan_id"])), Mtu: uint32(asUint64(doc.Spec["mtu"])),
 					NatOutgoing: asBool(doc.Spec["nat_outgoing"]), TotalIps: 253, Synced: true,
 				}
 			}
-		case "Volume":
+		case "Volume", "PersistentVolumeClaim":
 			if prev, ok := oldVolumes[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Volume)
 				if sz := asUint64(doc.Spec["size_gib"]); sz > 0 {
@@ -1581,16 +1706,25 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				newVolumes[id] = clone
 			} else {
 				newVolumes[id] = &arkv1.Volume{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
 					PoolName: asString(doc.Spec["pool_name"]), SizeGib: asUint64(doc.Spec["size_gib"]),
 					Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
 				}
+			}
+		case "FloatingIP", "IP":
+			if fip := asString(doc.Spec["floating_ip"]); fip != "" {
+				owner := asString(doc.Spec["workload_id"])
+				if owner == "" {
+					owner = id
+				}
+				newIPLocks[fip] = owner
 			}
 		}
 	}
 
 	s.mu.Lock()
 	s.workloads = newWorkloads
+	s.workloadMilliCPU = make(map[string]int64)
 	s.vpcs = newVpcs
 	s.subnets = newSubnets
 	s.volumes = newVolumes
@@ -1658,16 +1792,22 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 		telemetry = prev.Telemetry
 	}
 	nodeName := asString(doc.Spec["node_name"])
-	if nodeName == "" {
-		nodeName = "ark-node-01"
+	status := arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+	statusDetail := "Healthy"
+	if strings.EqualFold(asString(doc.Spec["run_strategy"]), "Halted") {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		statusDetail = "Stopped"
+	} else if asBool(doc.Spec["paused"]) {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		statusDetail = "Paused"
 	}
 	return &arkv1.Workload{
 		Id:           id,
-		TenantId:     doc.Metadata.Namespace,
+		TenantId:     doc.EffectiveTenant(),
 		Name:         doc.Metadata.Name,
 		Kind:         kind,
-		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
-		StatusDetail: "Healthy",
+		Status:       status,
+		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
 			Vcpu:       uint32(asUint64(doc.Spec["vcpu"])),
