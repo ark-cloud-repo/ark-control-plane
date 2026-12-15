@@ -65,6 +65,10 @@ jobs:
         working-directory: ark-planning/specs/tla
         run: everystate -workers auto -config TLSMigration.cfg TLSMigration.tla
 
+      - name: Run exhaustive TLSBootstrapSync TLA+ model check
+        working-directory: ark-planning/specs/tla
+        run: everystate -workers auto -config TLSBootstrapSync.cfg TLSBootstrapSync.tla
+
       - name: Run unit, K8s fake, plugin & everystate conform tests
         working-directory: ark-control-plane
         run: |

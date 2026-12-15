@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/trace"
+	"golang.org/x/sys/unix"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -39,6 +42,30 @@ type SyncConfig struct {
 	FluxSecretName string
 	KubeClient     kubernetes.Interface
 	Now            func() time.Time
+	Trace          *SyncTraceSession
+	afterPVCWrite  func(name string) error
+}
+
+type SyncTraceSession struct {
+	Recorder         *trace.Recorder
+	InitKind         string
+	SecretKind       string
+	OutConflict      bool
+	ExtABaseline     map[string][32]byte
+	ExtBBaseline     map[string][32]byte
+	started          bool
+	phase            string
+	pvcSynced        bool
+	caKeyDurable     bool
+	caCrtDurable     bool
+	leafPhase        string
+	outPublished     string
+	fluxCA           string
+	ipRotations      int
+	initPVC          map[string]string
+	lastPVC          map[string]string
+	lastOutPublished string
+	lastPVCSynced    bool
 }
 
 func (c SyncConfig) withDefaults() SyncConfig {
@@ -380,7 +407,9 @@ func buildAndValidateSecretCandidate(
 
 func resolveDesiredPVCBundle(
 	cfg SyncConfig,
-	pvcFiles, secFiles map[string][]byte,
+	pvcFiles map[string][]byte,
+	pvcStats map[string]unix.Stat_t,
+	secFiles map[string][]byte,
 	pvcParsed, secParsed *parsedSyncDir,
 	now time.Time,
 ) (*pvcWritePlan, error) {
@@ -390,11 +419,12 @@ func resolveDesiredPVCBundle(
 	}
 	dnsSANs, ipSANs := collectSANs(extraSANs)
 
-	pvcEmpty := len(pvcFiles) == 0
+	pvcEmpty := len(pvcFiles) == 0 && len(pvcStats) == 0
 	pvcFullValid := evalLeafValidity(pvcFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP)
 	hasPVCCA := len(pvcParsed.caCerts) > 0
 	hasPVCCAKey := len(pvcParsed.caKeyPEM) > 0
 	hasSecCAKey := len(secParsed.caKeyPEM) > 0
+	hasOnlyCAKey := len(pvcFiles) == 1 && len(pvcStats) == 1 && pvcParsed.caSigner != nil && hasPVCCAKey && len(pvcParsed.caCerts) == 0 && len(pvcParsed.leafCerts) == 0 && pvcParsed.leafSigner == nil
 
 	canBackfillPVCCAKey := !hasPVCCAKey && hasPVCCA && hasSecCAKey && certMatchesSigner(pvcParsed.caCerts[0], secParsed.caSigner)
 
@@ -459,6 +489,27 @@ func resolveDesiredPVCBundle(
 		)
 	}
 
+	if hasOnlyCAKey {
+		caCert, caPEM, err := generateSyncCAWithSignerInMemory(pvcParsed.caSigner, now)
+		if err != nil {
+			return nil, err
+		}
+		chainPEM, leafKeyPEM, issued := tryIssueVerifiedLeafInMemory(
+			caCert, pvcParsed.caSigner, caPEM, pvcParsed.caKeyPEM,
+			dnsSANs, ipSANs, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP,
+		)
+		if !issued {
+			return nil, errors.New("resumed default ca and leaf failed in-memory verification")
+		}
+		return &pvcWritePlan{
+			writeCA:    true,
+			caPEM:      caPEM,
+			writeLeaf:  true,
+			leafPEM:    chainPEM,
+			leafKeyPEM: leafKeyPEM,
+		}, nil
+	}
+
 	if !pvcEmpty {
 		return nil, fmt.Errorf("%w: existing PVC TLS material cannot be reissued without ca.key or a valid replacement secret", ErrCAKeyRequiredForReissue)
 	}
@@ -483,6 +534,97 @@ func resolveDesiredPVCBundle(
 		leafPEM:    chainPEM,
 		leafKeyPEM: leafKeyPEM,
 	}, nil
+}
+
+func preflightOutDirManagedFiles(outHandle *dirHandle) error {
+	if outHandle == nil || outHandle.fd < 0 {
+		return errors.New("out dir handle is nil")
+	}
+	for _, f := range managedTLSFiles {
+		if _, err := checkManagedFileTargetStrict(outHandle, f.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensurePVCPrivateKeyModes(pvcHandle *dirHandle) error {
+	if pvcHandle == nil || pvcHandle.fd < 0 {
+		return errors.New("pvc dir handle is nil")
+	}
+	euid := currentEUID()
+	for _, name := range []string{"ca.key", "tls.key"} {
+		fullPath := filepath.Join(pvcHandle.path, name)
+		fd, err := unix.Openat(pvcHandle.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if err != nil {
+			var lst unix.Stat_t
+			if fErr := unix.Fstatat(pvcHandle.fd, name, &lst, unix.AT_SYMLINK_NOFOLLOW); fErr == nil && (lst.Mode&unix.S_IFMT) == unix.S_IFLNK {
+				return fmt.Errorf("%w: managed file %s is a symlink", ErrTLSMigrationConflict, fullPath)
+			}
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			if errors.Is(err, unix.ELOOP) {
+				return fmt.Errorf("%w: managed file %s is a symlink", ErrTLSMigrationConflict, fullPath)
+			}
+			return &os.PathError{Op: "open", Path: fullPath, Err: err}
+		}
+		var st unix.Stat_t
+		if fErr := unix.Fstat(fd, &st); fErr != nil {
+			_ = unix.Close(fd)
+			return &os.PathError{Op: "fstat", Path: fullPath, Err: fErr}
+		}
+		if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+			_ = unix.Close(fd)
+			return fmt.Errorf("%w: managed file %s is not a regular file", ErrTLSMigrationConflict, fullPath)
+		}
+		if st.Nlink != 1 {
+			_ = unix.Close(fd)
+			return fmt.Errorf("%w: managed file %s has %d hardlinks", ErrTLSMigrationConflict, fullPath, st.Nlink)
+		}
+		perm := os.FileMode(st.Mode & 0o7777)
+		if euid == 0 || dirOwnedByCurrentUser(&st, fullPath) {
+			if perm != 0o600 {
+				if cErr := unix.Fchmod(fd, 0o600); cErr != nil {
+					_ = unix.Close(fd)
+					return &os.PathError{Op: "chmod", Path: fullPath, Err: cErr}
+				}
+				if fErr := unix.Fstat(fd, &st); fErr != nil {
+					_ = unix.Close(fd)
+					return &os.PathError{Op: "fstat", Path: fullPath, Err: fErr}
+				}
+				perm = os.FileMode(st.Mode & 0o7777)
+				if perm != 0o600 {
+					_ = unix.Close(fd)
+					return fmt.Errorf("private key %s mode = %04o after chmod, want 0600", fullPath, perm)
+				}
+			}
+		} else if perm&0o7177 != 0 {
+			_ = unix.Close(fd)
+			return fmt.Errorf("private key %s has unsafe mode %04o and cannot be normalized to 0600", fullPath, perm)
+		}
+		_ = unix.Close(fd)
+	}
+	return nil
+}
+
+func verifyFinalPVCKeyModes(pvcHandle *dirHandle, stats map[string]unix.Stat_t) error {
+	euid := currentEUID()
+	for _, name := range []string{"ca.key", "tls.key"} {
+		st, ok := stats[name]
+		if !ok {
+			continue
+		}
+		fullPath := filepath.Join(pvcHandle.path, name)
+		perm := os.FileMode(st.Mode & 0o7777)
+		if perm&0o7177 != 0 {
+			return fmt.Errorf("private key %s has unsafe mode %04o before publish", fullPath, perm)
+		}
+		if (euid == 0 || dirOwnedByCurrentUser(&st, fullPath)) && perm != 0o600 {
+			return fmt.Errorf("private key %s mode = %04o, want 0600", fullPath, perm)
+		}
+	}
+	return nil
 }
 
 func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
@@ -528,7 +670,24 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 		return fmt.Errorf("%w: %s and %s resolve to the same directory", ErrTLSMigrationConflict, cfg.PVCDir, cfg.OutDir)
 	}
 
-	pvcFiles, _, err := readManagedTLSFilesFromHandle(pvcHandle)
+	if err := cfg.Trace.recordStartOrRestart(pvcHandle); err != nil {
+		return err
+	}
+
+	if err := preflightOutDirManagedFiles(outHandle); err != nil {
+		if errors.Is(err, ErrTLSMigrationConflict) {
+			if tErr := cfg.Trace.recordAction("DetectOutConflict", nil, "FailedConflict", false, false, false, "", true, pvcHandle); tErr != nil {
+				return tErr
+			}
+		}
+		return err
+	}
+
+	if err := cfg.Trace.recordAction("PreflightPass", nil, "PreflightPassed", false, false, false, "", false, pvcHandle); err != nil {
+		return err
+	}
+
+	pvcFiles, pvcStats, err := readManagedTLSFilesFromHandle(pvcHandle)
 	if err != nil {
 		return err
 	}
@@ -545,41 +704,175 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 		return err
 	}
 
-	plan, err := resolveDesiredPVCBundle(cfg, pvcFiles, secFiles, pvcParsed, secParsed, now)
+	plan, err := resolveDesiredPVCBundle(cfg, pvcFiles, pvcStats, secFiles, pvcParsed, secParsed, now)
 	if err != nil {
+		if errors.Is(err, ErrCAKeyRequiredForReissue) && cfg.Trace != nil && cfg.Trace.InitKind == "ExternalKeyless" {
+			if tErr := cfg.Trace.recordAction("RejectExternalWithoutValidSecret", nil, "FailedPreserved", false, false, false, "", false, pvcHandle); tErr != nil {
+				return tErr
+			}
+		}
 		return err
 	}
 
-	if plan.writeCA {
-		if err := writeFileAtomicHandle(pvcHandle, "ca.crt", plan.caPEM, 0o644); err != nil {
-			return fmt.Errorf("write pvc ca.crt: %w", err)
-		}
-	}
-	if plan.writeLeaf {
-		if err := writeFileAtomicHandle(pvcHandle, "tls.crt", plan.leafPEM, 0o644); err != nil {
-			return fmt.Errorf("write pvc tls.crt: %w", err)
-		}
-		if err := writeFileAtomicHandle(pvcHandle, "tls.key", plan.leafKeyPEM, 0o600); err != nil {
-			return fmt.Errorf("write pvc tls.key: %w", err)
-		}
-	}
+	isBlankSelf := cfg.Trace != nil && cfg.Trace.InitKind == "BlankSelf"
+	hasPVCKey := len(pvcFiles["ca.key"]) > 0
+	hasPVCCrt := len(pvcFiles["ca.crt"]) > 0
+
 	if plan.writeCAKey {
 		if err := writeFileAtomicHandle(pvcHandle, "ca.key", plan.caKeyPEM, 0o600); err != nil {
 			return fmt.Errorf("write pvc ca.key: %w", err)
+		}
+		if isBlankSelf {
+			if err := cfg.Trace.recordAction("WriteSelfCAKey", nil, "WritingPVC", false, false, false, "", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if err := syncDirAndParents(pvcHandle); err != nil {
+			if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+				return tErr
+			}
+			return fmt.Errorf("sync pvc tls dir: %w", err)
+		}
+		if isBlankSelf {
+			if err := cfg.Trace.recordAction("SyncAfterCAKey", nil, "WritingPVC", true, true, false, "", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if cfg.afterPVCWrite != nil {
+			if err := cfg.afterPVCWrite("ca.key"); err != nil {
+				return err
+			}
 		}
 	} else if plan.removeCAKey {
 		if err := unlinkManagedFileStrict(pvcHandle, "ca.key"); err != nil {
 			return fmt.Errorf("remove stale pvc ca.key: %w", err)
 		}
-	}
-	if plan.writeCA || plan.writeLeaf || plan.writeCAKey || plan.removeCAKey {
 		if err := syncDirAndParents(pvcHandle); err != nil {
+			if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+				return tErr
+			}
 			return fmt.Errorf("sync pvc tls dir: %w", err)
+		}
+		if cfg.afterPVCWrite != nil {
+			if err := cfg.afterPVCWrite("remove:ca.key"); err != nil {
+				return err
+			}
 		}
 	}
 
-	finalPVCFiles, _, err := readManagedTLSFilesFromHandle(pvcHandle)
+	if plan.writeCA {
+		if !plan.writeCAKey && hasPVCKey {
+			if err := syncDirAndParents(pvcHandle); err != nil {
+				if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+					return tErr
+				}
+				return fmt.Errorf("sync pvc tls dir: %w", err)
+			}
+			if isBlankSelf {
+				if err := cfg.Trace.recordAction("SyncAfterCAKey", nil, "WritingPVC", true, true, false, "", false, pvcHandle); err != nil {
+					return err
+				}
+			}
+		}
+		if err := writeFileAtomicHandle(pvcHandle, "ca.crt", plan.caPEM, 0o644); err != nil {
+			return fmt.Errorf("write pvc ca.crt: %w", err)
+		}
+		if plan.writeCAKey || hasPVCKey {
+			if err := cfg.Trace.recordAction("WriteSelfCACrt", nil, "WritingPVC", false, true, false, "", false, pvcHandle); err != nil {
+				return err
+			}
+		} else {
+			if err := cfg.Trace.recordAction("WriteExtBCACrt", nil, "WritingPVC", false, false, false, "Stale", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if err := syncDirAndParents(pvcHandle); err != nil {
+			if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+				return tErr
+			}
+			return fmt.Errorf("sync pvc tls dir: %w", err)
+		}
+		if plan.writeCAKey || hasPVCKey {
+			if err := cfg.Trace.recordAction("SyncAfterCACrt", nil, "WritingPVC", true, true, true, "", false, pvcHandle); err != nil {
+				return err
+			}
+		} else {
+			if err := cfg.Trace.recordAction("SyncAfterExtBCACrt", nil, "WritingPVC", true, false, true, "", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if cfg.afterPVCWrite != nil {
+			if err := cfg.afterPVCWrite("ca.crt"); err != nil {
+				return err
+			}
+		}
+	}
+
+	if plan.writeLeaf {
+		if !plan.writeCA && hasPVCKey && hasPVCCrt {
+			if err := syncDirAndParents(pvcHandle); err != nil {
+				if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+					return tErr
+				}
+				return fmt.Errorf("sync pvc tls dir: %w", err)
+			}
+			if isBlankSelf {
+				if err := cfg.Trace.recordAction("SyncAfterCACrt", nil, "WritingPVC", true, true, true, "", false, pvcHandle); err != nil {
+					return err
+				}
+			}
+		}
+		if err := writeFileAtomicHandle(pvcHandle, "tls.crt", plan.leafPEM, 0o644); err != nil {
+			return fmt.Errorf("write pvc tls.crt: %w", err)
+		}
+		if isBlankSelf {
+			if err := cfg.Trace.recordAction("WriteSelfLeafCrt", nil, "WritingPVC", false, true, true, "CrtOnly", false, pvcHandle); err != nil {
+				return err
+			}
+		} else if cfg.Trace != nil && cfg.Trace.InitKind == "ExternalKeyless" {
+			if err := cfg.Trace.recordAction("WriteExtBLeafCrt", nil, "WritingPVC", false, false, true, "CrtOnly", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if cfg.afterPVCWrite != nil {
+			if err := cfg.afterPVCWrite("tls.crt"); err != nil {
+				return err
+			}
+		}
+		if err := writeFileAtomicHandle(pvcHandle, "tls.key", plan.leafKeyPEM, 0o600); err != nil {
+			return fmt.Errorf("write pvc tls.key: %w", err)
+		}
+		if isBlankSelf {
+			if err := cfg.Trace.recordAction("WriteSelfLeafKey", nil, "WritingPVC", false, true, true, "PairValid", false, pvcHandle); err != nil {
+				return err
+			}
+		} else if cfg.Trace != nil && cfg.Trace.InitKind == "ExternalKeyless" {
+			if err := cfg.Trace.recordAction("WriteExtBLeafKey", nil, "WritingPVC", false, false, true, "PairValid", false, pvcHandle); err != nil {
+				return err
+			}
+		}
+		if cfg.afterPVCWrite != nil {
+			if err := cfg.afterPVCWrite("tls.key"); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := ensurePVCPrivateKeyModes(pvcHandle); err != nil {
+		return err
+	}
+	if err := syncDirAndParents(pvcHandle); err != nil {
+		if tErr := cfg.Trace.recordSyncFail(pvcHandle); tErr != nil {
+			return tErr
+		}
+		return fmt.Errorf("sync pvc tls dir: %w", err)
+	}
+
+	finalPVCFiles, finalPVCStats, err := readManagedTLSFilesFromHandle(pvcHandle)
 	if err != nil {
+		return err
+	}
+	if err := verifyFinalPVCKeyModes(pvcHandle, finalPVCStats); err != nil {
 		return err
 	}
 	pubParsed, err := parseSyncDirStrict(finalPVCFiles, "pvc")
@@ -588,6 +881,18 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 	}
 	if !evalLeafValidity(finalPVCFiles, now, cfg.RenewBefore, cfg.VerifyHostname, cfg.NodeIP) {
 		return errors.New("pvc tls bundle failed final verification before publish")
+	}
+	if err := preflightOutDirManagedFiles(outHandle); err != nil {
+		if errors.Is(err, ErrTLSMigrationConflict) {
+			if tErr := cfg.Trace.recordAction("DetectOutConflict", nil, "FailedConflict", false, false, false, "", true, pvcHandle); tErr != nil {
+				return tErr
+			}
+		}
+		return err
+	}
+
+	if err := cfg.Trace.recordAction("SyncAndVerifyPVC", nil, "PVCSynced", true, false, false, "", false, pvcHandle); err != nil {
+		return err
 	}
 
 	if err := writeFileAtomicHandle(outHandle, "tls.crt", pubParsed.leafPEM, 0o644); err != nil {
@@ -603,31 +908,31 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 		return fmt.Errorf("remove unexpected out ca.key: %w", err)
 	}
 
-	if cfg.KubeClient == nil {
-		return nil
-	}
-	sec, err := cfg.KubeClient.CoreV1().Secrets(cfg.FluxNamespace).Get(ctx, cfg.FluxSecretName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
+	if cfg.KubeClient != nil {
+		sec, err := cfg.KubeClient.CoreV1().Secrets(cfg.FluxNamespace).Get(ctx, cfg.FluxSecretName, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf("get %s/%s: %w", cfg.FluxNamespace, cfg.FluxSecretName, err)
+			}
+		} else if !bytes.Equal(sec.Data["ca.crt"], pubParsed.caPEM) {
+			patchPayload, err := json.Marshal(map[string]any{
+				"data": map[string]string{
+					"ca.crt": base64.StdEncoding.EncodeToString(pubParsed.caPEM),
+				},
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := cfg.KubeClient.CoreV1().Secrets(cfg.FluxNamespace).Patch(
+				ctx, cfg.FluxSecretName, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+			); err != nil {
+				return fmt.Errorf("patch %s/%s: %w", cfg.FluxNamespace, cfg.FluxSecretName, err)
+			}
 		}
-		return fmt.Errorf("get %s/%s: %w", cfg.FluxNamespace, cfg.FluxSecretName, err)
 	}
-	if bytes.Equal(sec.Data["ca.crt"], pubParsed.caPEM) {
-		return nil
-	}
-	patchPayload, err := json.Marshal(map[string]any{
-		"data": map[string]string{
-			"ca.crt": base64.StdEncoding.EncodeToString(pubParsed.caPEM),
-		},
-	})
-	if err != nil {
+
+	if err := cfg.Trace.recordPublish(pvcHandle); err != nil {
 		return err
-	}
-	if _, err := cfg.KubeClient.CoreV1().Secrets(cfg.FluxNamespace).Patch(
-		ctx, cfg.FluxSecretName, types.MergePatchType, patchPayload, metav1.PatchOptions{},
-	); err != nil {
-		return fmt.Errorf("patch %s/%s: %w", cfg.FluxNamespace, cfg.FluxSecretName, err)
 	}
 	return nil
 }
@@ -735,14 +1040,13 @@ func evalLeafValidity(files map[string][]byte, now time.Time, renewBefore time.D
 	return err == nil
 }
 
-func generateSyncCAInMemory(now time.Time) (*x509.Certificate, crypto.Signer, []byte, []byte, error) {
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("generate ca key: %w", err)
+func generateSyncCAWithSignerInMemory(caSigner crypto.Signer, now time.Time) (*x509.Certificate, []byte, error) {
+	if caSigner == nil {
+		return nil, nil, errors.New("nil ca signer")
 	}
 	serial, err := randomSerial()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -756,21 +1060,284 @@ func generateSyncCAInMemory(now time.Time) (*x509.Certificate, crypto.Signer, []
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &caKey.PublicKey, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, caSigner.Public(), caSigner)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("create ca cert: %w", err)
+		return nil, nil, fmt.Errorf("create ca cert: %w", err)
 	}
 	caCert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("parse ca cert: %w", err)
+		return nil, nil, fmt.Errorf("parse ca cert: %w", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return caCert, caPEM, nil
+}
+
+func generateSyncCAInMemory(now time.Time) (*x509.Certificate, crypto.Signer, []byte, []byte, error) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("generate ca key: %w", err)
+	}
+	caCert, caPEM, err := generateSyncCAWithSignerInMemory(caKey, now)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	keyDER, err := x509.MarshalECPrivateKey(caKey)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("marshal ca key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return caCert, caKey, caPEM, keyPEM, nil
+}
+
+func (s *SyncTraceSession) classifyDir(h *dirHandle) (map[string]string, error) {
+	files, _, err := readManagedTLSFilesFromHandle(h)
+	if err != nil {
+		return nil, err
+	}
+	state := make(map[string]string, len(managedTLSFiles))
+	for _, f := range managedTLSFiles {
+		raw, ok := files[f.name]
+		if !ok {
+			state[f.tlaKey] = "Absent"
+			continue
+		}
+		if s.ExtABaseline != nil {
+			if want, hasWant := s.ExtABaseline[f.name]; hasWant && sha256.Sum256(raw) == want {
+				state[f.tlaKey] = "ExtA"
+				continue
+			}
+		}
+		if s.ExtBBaseline != nil {
+			if want, hasWant := s.ExtBBaseline[f.name]; hasWant && sha256.Sum256(raw) == want {
+				state[f.tlaKey] = "ExtB"
+				continue
+			}
+		}
+		state[f.tlaKey] = "Self"
+	}
+	return state, nil
+}
+
+func (s *SyncTraceSession) emit(action string, params any, pvcState map[string]string) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	prevPVC := cloneStringMap(s.lastPVC)
+	prevOut := s.lastOutPublished
+	prevSynced := s.lastPVCSynced
+	s.lastPVC = cloneStringMap(pvcState)
+	s.lastOutPublished = s.outPublished
+	s.lastPVCSynced = s.pvcSynced
+	return s.Recorder.Record(trace.Observation{
+		Action: action,
+		Params: params,
+		State: map[string]any{
+			"initKind":         s.InitKind,
+			"phase":            s.phase,
+			"pvc":              cloneStringMap(pvcState),
+			"pvcSynced":        s.pvcSynced,
+			"caKeyDurable":     s.caKeyDurable,
+			"caCrtDurable":     s.caCrtDurable,
+			"leafPhase":        s.leafPhase,
+			"secretKind":       s.SecretKind,
+			"outConflict":      s.OutConflict,
+			"outPublished":     s.outPublished,
+			"fluxCA":           s.fluxCA,
+			"ipRotations":      s.ipRotations,
+			"initPVC":          cloneStringMap(s.initPVC),
+			"prevPVC":          prevPVC,
+			"prevOutPublished": prevOut,
+			"prevPVCSynced":    prevSynced,
+		},
+	})
+}
+
+func (s *SyncTraceSession) recordStartOrRestart(pvcHandle *dirHandle) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	pvcState, err := s.classifyDir(pvcHandle)
+	if err != nil {
+		return err
+	}
+	if !s.started {
+		s.started = true
+		if s.InitKind == "" {
+			s.InitKind = "BlankSelf"
+		}
+		if s.SecretKind == "" {
+			s.SecretKind = "None"
+		}
+		if s.leafPhase == "" {
+			if s.InitKind == "BlankSelf" {
+				s.leafPhase = "None"
+			} else {
+				s.leafPhase = "PairValid"
+			}
+		}
+		if s.outPublished == "" {
+			s.outPublished = "None"
+		}
+		if s.fluxCA == "" {
+			s.fluxCA = s.outPublished
+		}
+		s.phase = "Idle"
+		s.pvcSynced = false
+		s.caKeyDurable = false
+		s.caCrtDurable = false
+		s.initPVC = cloneStringMap(pvcState)
+		s.lastPVC = cloneStringMap(pvcState)
+		s.lastOutPublished = s.outPublished
+		s.lastPVCSynced = false
+		return s.emit("", nil, pvcState)
+	}
+	switch s.phase {
+	case "Published":
+		s.phase = "Idle"
+		s.pvcSynced = false
+		s.caKeyDurable = false
+		s.caCrtDurable = false
+		return s.emit("IdempotentRestart", nil, pvcState)
+	case "PreflightPassed", "WritingPVC", "PVCSynced", "FailedSync", "FailedConflict", "FailedPreserved":
+		s.phase = "Idle"
+		s.pvcSynced = false
+		s.caKeyDurable = false
+		s.caCrtDurable = false
+		if s.leafPhase == "CrtOnly" {
+			s.leafPhase = "Stale"
+		}
+		return s.emit("CrashAndRestart", nil, pvcState)
+	default:
+		return nil
+	}
+}
+
+func (s *SyncTraceSession) recordAction(
+	action string,
+	params any,
+	phase string,
+	pvcSynced bool,
+	caKeyDurable bool,
+	caCrtDurable bool,
+	leafPhase string,
+	outConflict bool,
+	pvcHandle *dirHandle,
+) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	pvcState, err := s.classifyDir(pvcHandle)
+	if err != nil {
+		return err
+	}
+	s.phase = phase
+	s.pvcSynced = pvcSynced
+	if phase == "PreflightPassed" {
+		s.caKeyDurable = false
+		s.caCrtDurable = false
+	} else if phase == "WritingPVC" {
+		s.caKeyDurable = caKeyDurable
+		s.caCrtDurable = caCrtDurable
+	}
+	if leafPhase != "" {
+		s.leafPhase = leafPhase
+	}
+	if outConflict {
+		s.OutConflict = true
+	}
+	return s.emit(action, params, pvcState)
+}
+
+func (s *SyncTraceSession) recordSyncFail(pvcHandle *dirHandle) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	pvcState, err := s.classifyDir(pvcHandle)
+	if err != nil {
+		return err
+	}
+	s.phase = "FailedSync"
+	s.pvcSynced = false
+	return s.emit("SyncPVCFail", nil, pvcState)
+}
+
+func (s *SyncTraceSession) recordPublish(pvcHandle *dirHandle) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	pvcState, err := s.classifyDir(pvcHandle)
+	if err != nil {
+		return err
+	}
+	s.phase = "Published"
+	s.outPublished = pvcState["ca_crt"]
+	s.fluxCA = pvcState["ca_crt"]
+	return s.emit("PublishOutAndFlux", nil, pvcState)
+}
+
+func (s *SyncTraceSession) recordClearOutConflict(pvcDir string) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	h, _, err := openDirNoFollow(pvcDir, false, 0)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	pvcState, err := s.classifyDir(h)
+	if err != nil {
+		return err
+	}
+	s.OutConflict = false
+	s.phase = "Idle"
+	s.pvcSynced = false
+	s.caKeyDurable = false
+	s.caCrtDurable = false
+	return s.emit("ClearOutConflict", nil, pvcState)
+}
+
+func (s *SyncTraceSession) recordSwitchSecret(pvcDir, secretKind string) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	h, _, err := openDirNoFollow(pvcDir, false, 0)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	pvcState, err := s.classifyDir(h)
+	if err != nil {
+		return err
+	}
+	s.SecretKind = secretKind
+	s.phase = "Idle"
+	s.pvcSynced = false
+	s.caKeyDurable = false
+	s.caCrtDurable = false
+	return s.emit("SwitchSecret", []any{secretKind}, pvcState)
+}
+
+func (s *SyncTraceSession) recordRotateNodeIP(pvcDir string, outConflict bool) error {
+	if s == nil || s.Recorder == nil {
+		return nil
+	}
+	h, _, err := openDirNoFollow(pvcDir, false, 0)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	pvcState, err := s.classifyDir(h)
+	if err != nil {
+		return err
+	}
+	s.phase = "Idle"
+	s.leafPhase = "Stale"
+	s.ipRotations++
+	s.OutConflict = outConflict
+	s.pvcSynced = false
+	s.caKeyDurable = false
+	s.caCrtDurable = false
+	return s.emit("RotateNodeIP", []any{outConflict}, pvcState)
 }
 
 func generateSignedLeafInMemory(
