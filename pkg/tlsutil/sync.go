@@ -62,10 +62,18 @@ type SyncTraceSession struct {
 	outPublished     string
 	fluxCA           string
 	ipRotations      int
+	pvcLeafGen       int
+	outLeafGen       int
 	initPVC          map[string]string
+	lastPhase        string
 	lastPVC          map[string]string
 	lastOutPublished string
+	lastFluxCA       string
+	lastOutLeafGen   int
 	lastPVCSynced    bool
+	lastCAKeyDurable bool
+	lastCACrtDurable bool
+	lastLeafPhase    string
 }
 
 func (c SyncConfig) withDefaults() SyncConfig {
@@ -1122,12 +1130,24 @@ func (s *SyncTraceSession) emit(action string, params any, pvcState map[string]s
 	if s == nil || s.Recorder == nil {
 		return nil
 	}
+	prevPhase := s.lastPhase
 	prevPVC := cloneStringMap(s.lastPVC)
 	prevOut := s.lastOutPublished
+	prevFlux := s.lastFluxCA
+	prevOutGen := s.lastOutLeafGen
 	prevSynced := s.lastPVCSynced
+	prevCAKeyDur := s.lastCAKeyDurable
+	prevCACrtDur := s.lastCACrtDurable
+	prevLeaf := s.lastLeafPhase
+	s.lastPhase = s.phase
 	s.lastPVC = cloneStringMap(pvcState)
 	s.lastOutPublished = s.outPublished
+	s.lastFluxCA = s.fluxCA
+	s.lastOutLeafGen = s.outLeafGen
 	s.lastPVCSynced = s.pvcSynced
+	s.lastCAKeyDurable = s.caKeyDurable
+	s.lastCACrtDurable = s.caCrtDurable
+	s.lastLeafPhase = s.leafPhase
 	return s.Recorder.Record(trace.Observation{
 		Action: action,
 		Params: params,
@@ -1144,10 +1164,18 @@ func (s *SyncTraceSession) emit(action string, params any, pvcState map[string]s
 			"outPublished":     s.outPublished,
 			"fluxCA":           s.fluxCA,
 			"ipRotations":      s.ipRotations,
+			"pvcLeafGen":       s.pvcLeafGen,
+			"outLeafGen":       s.outLeafGen,
 			"initPVC":          cloneStringMap(s.initPVC),
+			"prevPhase":        prevPhase,
 			"prevPVC":          prevPVC,
 			"prevOutPublished": prevOut,
+			"prevFluxCA":       prevFlux,
+			"prevOutLeafGen":   prevOutGen,
 			"prevPVCSynced":    prevSynced,
+			"prevCAKeyDurable": prevCAKeyDur,
+			"prevCACrtDurable": prevCACrtDur,
+			"prevLeafPhase":    prevLeaf,
 		},
 	})
 }
@@ -1181,14 +1209,31 @@ func (s *SyncTraceSession) recordStartOrRestart(pvcHandle *dirHandle) error {
 		if s.fluxCA == "" {
 			s.fluxCA = s.outPublished
 		}
+		if s.InitKind == "BlankSelf" {
+			s.pvcLeafGen = 0
+			s.outLeafGen = 0
+		} else {
+			s.pvcLeafGen = 1
+			if s.outPublished == "ExtA" {
+				s.outLeafGen = 1
+			} else {
+				s.outLeafGen = 0
+			}
+		}
 		s.phase = "Idle"
 		s.pvcSynced = false
 		s.caKeyDurable = false
 		s.caCrtDurable = false
 		s.initPVC = cloneStringMap(pvcState)
+		s.lastPhase = s.phase
 		s.lastPVC = cloneStringMap(pvcState)
 		s.lastOutPublished = s.outPublished
+		s.lastFluxCA = s.fluxCA
+		s.lastOutLeafGen = s.outLeafGen
 		s.lastPVCSynced = false
+		s.lastCAKeyDurable = false
+		s.lastCACrtDurable = false
+		s.lastLeafPhase = s.leafPhase
 		return s.emit("", nil, pvcState)
 	}
 	switch s.phase {
@@ -1242,6 +1287,12 @@ func (s *SyncTraceSession) recordAction(
 	if leafPhase != "" {
 		s.leafPhase = leafPhase
 	}
+	switch action {
+	case "WriteSelfLeafKey":
+		s.pvcLeafGen = s.ipRotations + 1
+	case "WriteExtBLeafKey":
+		s.pvcLeafGen = 2
+	}
 	if outConflict {
 		s.OutConflict = true
 	}
@@ -1272,6 +1323,7 @@ func (s *SyncTraceSession) recordPublish(pvcHandle *dirHandle) error {
 	s.phase = "Published"
 	s.outPublished = pvcState["ca_crt"]
 	s.fluxCA = pvcState["ca_crt"]
+	s.outLeafGen = s.pvcLeafGen
 	return s.emit("PublishOutAndFlux", nil, pvcState)
 }
 
