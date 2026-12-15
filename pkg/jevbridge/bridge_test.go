@@ -268,3 +268,92 @@ func TestBridgePropagatesMCPToolErrorWithoutFallback(t *testing.T) {
 		t.Fatalf("expected DETERMINISTIC_FALLBACK on HTTP 500, got %v", fbRes.EngineSource)
 	}
 }
+
+func TestBridgeRejectsMCPHTTP4xxRPCAndEmptyOpsWithoutFallback(t *testing.T) {
+	ctx := context.Background()
+	store := seedMultiNICTestStore(t)
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "rejected", status)
+		}))
+		_, err := NewClient(srv.URL).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0")
+		srv.Close()
+		if err == nil {
+			t.Fatalf("expected HTTP %d to fail without deterministic fallback", status)
+		}
+		if (status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity) && !errors.Is(err, ErrInvalidIntent) {
+			t.Fatalf("expected ErrInvalidIntent on HTTP %d, got %v", status, err)
+		}
+	}
+
+	rpcCases := []struct {
+		name           string
+		body           string
+		wantInvalidErr bool
+	}{
+		{
+			name:           "rpc invalid params",
+			body:           `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid prompt"}}`,
+			wantInvalidErr: true,
+		},
+		{
+			name:           "empty operations",
+			body:           `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[]}}}`,
+			wantInvalidErr: true,
+		},
+		{
+			name:           "invalid target_name",
+			body:           `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[{"operation_id":"op-1","action":"OPERATION_ACTION_DELETE","kind":"RESOURCE_KIND_VIRTUAL_MACHINE","target_name":"bad target!"}]}}}`,
+			wantInvalidErr: true,
+		},
+		{
+			name:           "malformed json",
+			body:           `{bad-json`,
+			wantInvalidErr: false,
+		},
+	}
+	for _, tc := range rpcCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			_, err := NewClient(srv.URL).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0")
+			if err == nil {
+				t.Fatalf("%s: expected error without fallback", tc.name)
+			}
+			if tc.wantInvalidErr && !errors.Is(err, ErrInvalidIntent) {
+				t.Fatalf("%s: expected ErrInvalidIntent, got %v", tc.name, err)
+			}
+		})
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	srvWait := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unreachable", http.StatusServiceUnavailable)
+	}))
+	defer srvWait.Close()
+	if _, err := NewClient(srvWait.URL).Compile(canceledCtx, store, "prod-core", "create vm qa-cancel in subnet subnet-app"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled without deterministic fallback, got %v", err)
+	}
+
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+	res503, err := NewClient(srv503.URL).Compile(ctx, store, "prod-core", "create vm qa-503-vm in subnet subnet-app")
+	if err != nil || res503.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK {
+		t.Fatalf("expected HTTP 503 deterministic fallback, got res=%+v err=%v", res503, err)
+	}
+
+	srvDead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := srvDead.URL
+	srvDead.Close()
+	resDead, err := NewClient(deadURL).Compile(ctx, store, "prod-core", "create vm qa-dead-vm in subnet subnet-app")
+	if err != nil || resDead.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK {
+		t.Fatalf("expected transport failure deterministic fallback, got res=%+v err=%v", resDead, err)
+	}
+}

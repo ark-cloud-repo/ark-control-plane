@@ -1681,3 +1681,126 @@ func TestGhostDraftStorePrunesExpiredRecordsAndDigestsAfterRetention(t *testing.
 		t.Fatalf("expected consumed draft pruned after retention window, got (%d, %d)", drafts, digests)
 	}
 }
+
+func TestPhase5CompileIntentRejectsMCPFailuresWithoutDraftFallback(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantCode  connect.Code
+		wantDraft bool
+		wantSrc   arkv1.DecisionEngineSource
+	}{
+		{
+			name:     "http 401",
+			status:   http.StatusUnauthorized,
+			body:     "unauthorized",
+			wantCode: connect.CodeInternal,
+		},
+		{
+			name:     "http 413",
+			status:   http.StatusRequestEntityTooLarge,
+			body:     "payload too large",
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "rpc -32602",
+			status:   http.StatusOK,
+			body:     `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}`,
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "empty operations",
+			status:   http.StatusOK,
+			body:     `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[]}}}`,
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "isError true",
+			status:   http.StatusOK,
+			body:     `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"ambiguous delete intent"}]}}`,
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "invalid target_name",
+			status:   http.StatusOK,
+			body:     `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[{"operation_id":"op-1","action":"OPERATION_ACTION_DELETE","kind":"RESOURCE_KIND_VIRTUAL_MACHINE","target_name":"bad target!"}]}}}`,
+			wantCode: connect.CodeInvalidArgument,
+		},
+		{
+			name:     "malformed json",
+			status:   http.StatusOK,
+			body:     `{bad-json`,
+			wantCode: connect.CodeInternal,
+		},
+		{
+			name:      "http 503 fallback",
+			status:    http.StatusServiceUnavailable,
+			body:      "unavailable",
+			wantDraft: true,
+			wantSrc:   arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.status != http.StatusOK {
+					http.Error(w, tc.body, tc.status)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer mcpSrv.Close()
+
+			srv, ts, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+				o.JevBridge = jevbridge.NewClient(mcpSrv.URL)
+			})
+			intentClient := arkv1connect.NewIntentServiceClient(ts.Client(), ts.URL)
+			resp, err := intentClient.CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+				TenantId: "prod-core",
+				Prompt:   "delete vm api-gateway-01",
+			}))
+			if tc.wantDraft {
+				if err != nil {
+					t.Fatalf("%s: expected fallback success, got %v", tc.name, err)
+				}
+				if resp.Msg.EngineSource != tc.wantSrc || !resp.Msg.GetValidation().GetValid() || resp.Msg.GetGhostPreview().GetGhostDraftId() == "" {
+					t.Fatalf("%s: unexpected fallback response: %+v", tc.name, resp.Msg)
+				}
+				if drafts, _ := srv.ghostDrafts.Stats(); drafts != 1 {
+					t.Fatalf("%s: expected 1 registered ghost draft, got %d", tc.name, drafts)
+				}
+				return
+			}
+			if err == nil || connect.CodeOf(err) != tc.wantCode || resp != nil {
+				t.Fatalf("%s: expected error code %v with nil response, got resp=%+v err=%v", tc.name, tc.wantCode, resp, err)
+			}
+			if drafts, digests := srv.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+				t.Fatalf("%s: expected 0 ghost drafts after rejection, got (%d, %d)", tc.name, drafts, digests)
+			}
+		})
+	}
+
+	mcpSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer mcpSlow.Close()
+	srvCancel, tsCancel, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient(mcpSlow.URL)
+	})
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	respCancel, errCancel := arkv1connect.NewIntentServiceClient(tsCancel.Client(), tsCancel.URL).CompileIntent(canceledCtx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errCancel == nil || connect.CodeOf(errCancel) != connect.CodeCanceled || respCancel != nil {
+		t.Fatalf("canceled CompileIntent: expected CodeCanceled and nil response, got resp=%+v err=%v", respCancel, errCancel)
+	}
+	if drafts, digests := srvCancel.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("canceled CompileIntent registered unexpected ghost drafts (%d, %d)", drafts, digests)
+	}
+}

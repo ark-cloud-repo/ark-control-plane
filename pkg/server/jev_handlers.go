@@ -39,6 +39,12 @@ func (s *services) CompileIntent(
 
 	compiled, err := bridge.Compile(ctx, s.store, tenant, prompt)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, connect.NewError(connect.CodeCanceled, err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, err)
+		}
 		if errors.Is(err, jevbridge.ErrEmptyPrompt) ||
 			errors.Is(err, jevbridge.ErrBlockedResource) ||
 			errors.Is(err, jevbridge.ErrTooManyOperations) ||
