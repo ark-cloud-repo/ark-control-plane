@@ -110,3 +110,158 @@ func TestPreflightSubnetRejectsLeadingDigitName(t *testing.T) {
 		t.Fatalf("expected INVALID_NAME for leading digit subnet name, got ok=%v results=%+v", ok, results)
 	}
 }
+
+func TestClusterCapacityPreservesMillicoresFractionalPods(t *testing.T) {
+	checkForPods := func(name string, podMillis []int64) {
+		t.Run(name, func(t *testing.T) {
+			store := cache.NewStore(true)
+			store.UpsertNode(&arkv1.Node{
+				Name: "node-4c", CpuCores: 4, MemoryTotalMib: 16384, Ready: true,
+			})
+			for i, m := range podMillis {
+				id := "pod-" + string(rune('a'+i))
+				store.UpsertWorkloadWithMilliCPU(&arkv1.Workload{
+					Id:       "prod-core/" + id,
+					TenantId: "prod-core",
+					Name:     id,
+					Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_POD,
+					Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+					Spec:     &arkv1.WorkloadSpec{Vcpu: uint32(m / 1000), MemoryMib: 256},
+				}, m)
+			}
+			val := NewValidator(store, StandaloneDryRunner{})
+			spec3, _ := structpb.NewStruct(map[string]any{"vcpu": 3, "memory_mib": 1024})
+			ok3, _, res3 := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+				OperationId: "op-3c",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-3c",
+				Spec:        spec3,
+			}})
+			if ok3 || len(res3) != 1 || res3[0].ErrorCode != "CAPACITY_EXCEEDED" {
+				t.Fatalf("expected CAPACITY_EXCEEDED for 3 vCPU VM with %v used, got ok=%v res=%+v", podMillis, ok3, res3)
+			}
+			spec2, _ := structpb.NewStruct(map[string]any{"vcpu": 2, "memory_mib": 1024})
+			ok2, _, res2 := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+				OperationId: "op-2c",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-2c",
+				Spec:        spec2,
+			}})
+			if !ok2 || len(res2) != 1 || !res2[0].Passed {
+				t.Fatalf("expected 2 vCPU VM allowed with %v used, got ok=%v res=%+v", podMillis, ok2, res2)
+			}
+		})
+	}
+	checkForPods("two_750m_pods", []int64{750, 750})
+	checkForPods("single_1500m_pod", []int64{1500})
+}
+
+func TestClusterScopedVpcAndSubnetOwnershipAndReservedNames(t *testing.T) {
+	store := cache.NewStore(true)
+	store.UpsertVpc(&arkv1.Vpc{
+		Id: "shared-net", TenantId: "tenant-a", Name: "shared-net", CidrBlock: "10.30.0.0/16",
+	})
+	store.UpsertSubnet(&arkv1.Subnet{
+		Id: "shared-sub", TenantId: "tenant-a", VpcId: "shared-net", Name: "shared-sub", CidrBlock: "10.30.1.0/24",
+	})
+	val := NewValidator(store, StandaloneDryRunner{})
+
+	vpcSpecB, _ := structpb.NewStruct(map[string]any{"cidr_block": "10.31.0.0/16"})
+	for _, action := range []arkv1.OperationAction{
+		arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		arkv1.OperationAction_OPERATION_ACTION_DELETE,
+	} {
+		ok, _, res := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+			OperationId: "op-vpc-cross",
+			Action:      action,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VPC,
+			TenantId:    "tenant-b",
+			TargetName:  "shared-net",
+			Spec:        vpcSpecB,
+		}})
+		if ok || len(res) != 1 || res[0].ErrorCode != "OWNER_CONFLICT" {
+			t.Fatalf("expected OWNER_CONFLICT for tenant-b %v Vpc/shared-net, got ok=%v res=%+v", action, ok, res)
+		}
+	}
+
+	subSpecB, _ := structpb.NewStruct(map[string]any{"vpc_id": "ovn-cluster", "cidr_block": "10.32.1.0/24"})
+	for _, action := range []arkv1.OperationAction{
+		arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		arkv1.OperationAction_OPERATION_ACTION_DELETE,
+	} {
+		ok, _, res := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+			OperationId: "op-sub-cross",
+			Action:      action,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_SUBNET,
+			TenantId:    "tenant-b",
+			TargetName:  "shared-sub",
+			Spec:        subSpecB,
+		}})
+		if ok || len(res) != 1 || res[0].ErrorCode != "OWNER_CONFLICT" {
+			t.Fatalf("expected OWNER_CONFLICT for tenant-b %v Subnet/shared-sub, got ok=%v res=%+v", action, ok, res)
+		}
+	}
+
+	vpcBatchA, _ := structpb.NewStruct(map[string]any{"cidr_block": "10.40.0.0/16"})
+	vpcBatchB, _ := structpb.NewStruct(map[string]any{"cidr_block": "10.41.0.0/16"})
+	okBatchVpc, _, resBatchVpc := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-a", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, TenantId: "tenant-a", TargetName: "batch-net", Spec: vpcBatchA},
+		{OperationId: "op-b", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, TenantId: "tenant-b", TargetName: "batch-net", Spec: vpcBatchB},
+	})
+	if okBatchVpc || resBatchVpc[1].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for same-batch Vpc/batch-net across tenants, got ok=%v res=%+v", okBatchVpc, resBatchVpc)
+	}
+
+	subCrossRef, _ := structpb.NewStruct(map[string]any{"vpc_id": "batch-net", "cidr_block": "10.40.1.0/24"})
+	okCrossRef, _, resCrossRef := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-a", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, TenantId: "tenant-a", TargetName: "batch-net", Spec: vpcBatchA},
+		{OperationId: "op-b", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_SUBNET, TenantId: "tenant-b", TargetName: "sub-b", Spec: subCrossRef},
+	})
+	if okCrossRef || resCrossRef[1].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for cross-tenant staged VPC reference, got ok=%v res=%+v", okCrossRef, resCrossRef)
+	}
+
+	subBatchA, _ := structpb.NewStruct(map[string]any{"vpc_id": "ovn-cluster", "cidr_block": "10.42.1.0/24"})
+	subBatchB, _ := structpb.NewStruct(map[string]any{"vpc_id": "ovn-cluster", "cidr_block": "10.43.1.0/24"})
+	okBatchSub, _, resBatchSub := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{
+		{OperationId: "op-a", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_SUBNET, TenantId: "tenant-a", TargetName: "batch-sub", Spec: subBatchA},
+		{OperationId: "op-b", Action: arkv1.OperationAction_OPERATION_ACTION_CREATE, Kind: arkv1.ResourceKind_RESOURCE_KIND_SUBNET, TenantId: "tenant-b", TargetName: "batch-sub", Spec: subBatchB},
+	})
+	if okBatchSub || resBatchSub[1].ErrorCode != "OWNER_CONFLICT" {
+		t.Fatalf("expected OWNER_CONFLICT for same-batch Subnet/batch-sub across tenants, got ok=%v res=%+v", okBatchSub, resBatchSub)
+	}
+
+	for _, tc := range []struct {
+		kind arkv1.ResourceKind
+		name string
+		spec *structpb.Struct
+	}{
+		{arkv1.ResourceKind_RESOURCE_KIND_VPC, "ovn-cluster", vpcBatchA},
+		{arkv1.ResourceKind_RESOURCE_KIND_SUBNET, "ovn-default", subBatchA},
+		{arkv1.ResourceKind_RESOURCE_KIND_SUBNET, "join", subBatchA},
+	} {
+		for _, action := range []arkv1.OperationAction{
+			arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+			arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		} {
+			okResv, _, resResv := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+				OperationId: "op-reserved",
+				Action:      action,
+				Kind:        tc.kind,
+				TenantId:    "prod-core",
+				TargetName:  tc.name,
+				Spec:        tc.spec,
+			}})
+			if okResv || len(resResv) != 1 || resResv[0].ErrorCode != "RESERVED_NAME" {
+				t.Fatalf("expected RESERVED_NAME for %v %s (%v), got ok=%v res=%+v", tc.kind, tc.name, action, okResv, resResv)
+			}
+		}
+	}
+}

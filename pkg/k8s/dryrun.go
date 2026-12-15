@@ -26,11 +26,11 @@ type DynamicClientFactory func(cfg *rest.Config) (dynamic.Interface, error)
 
 var gvrNamespace = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
 
-func WithStagedVPCs(ctx context.Context, vpcs map[string]bool) context.Context {
+func WithStagedVPCs(ctx context.Context, vpcs map[string]string) context.Context {
 	return validator.WithStagedVPCs(ctx, vpcs)
 }
 
-func StagedVPCsFromContext(ctx context.Context) map[string]bool {
+func StagedVPCsFromContext(ctx context.Context) map[string]string {
 	return validator.StagedVPCsFromContext(ctx)
 }
 
@@ -126,6 +126,64 @@ func targetForKind(kind arkv1.ResourceKind) (gvrTarget, bool) {
 	}
 }
 
+func (r *ServerSideDryRunner) impersonatedClient(ctx context.Context) (dynamic.Interface, error) {
+	if r.baseConfig == nil {
+		return nil, fmt.Errorf("kubernetes rest config is required")
+	}
+	id := auth.FromContext(ctx)
+	cfgCopy := rest.CopyConfig(r.baseConfig)
+	cfgCopy.Impersonate = rest.ImpersonationConfig{
+		UserName: id.Actor,
+		Groups:   append([]string(nil), id.Groups...),
+	}
+	dynClient, err := r.newClient(cfgCopy)
+	if err != nil {
+		return nil, fmt.Errorf("create dynamic client: %w", err)
+	}
+	return dynClient, nil
+}
+
+func (r *ServerSideDryRunner) ValidateTenantNamespace(ctx context.Context, tenant string, manifest []byte) (bool, error) {
+	ns := adapters.NormalizeTenant(tenant)
+	if adapters.IsAutoManagedNamespaceExcluded(ns) {
+		return false, nil
+	}
+	dynClient, err := r.impersonatedClient(ctx)
+	if err != nil {
+		return false, err
+	}
+	opts := metav1.PatchOptions{
+		FieldManager: "ark-control-plane",
+		DryRun:       []string{metav1.DryRunAll},
+	}
+	existing, getErr := dynClient.Resource(gvrNamespace).Get(ctx, ns, metav1.GetOptions{})
+	if getErr == nil {
+		labels := existing.GetLabels()
+		if labels["app.kubernetes.io/managed-by"] != "ark-control-plane" || labels["ark.cloud/tenant"] != ns {
+			return false, nil
+		}
+		nsJSON, convErr := utilyaml.ToJSON(manifest)
+		if convErr != nil {
+			return false, fmt.Errorf("convert namespace dry-run manifest: %w", convErr)
+		}
+		if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); patchErr != nil {
+			return false, patchErr
+		}
+		return true, nil
+	}
+	if !apierrors.IsNotFound(getErr) {
+		return false, getErr
+	}
+	nsJSON, convErr := utilyaml.ToJSON(manifest)
+	if convErr != nil {
+		return false, fmt.Errorf("convert namespace dry-run manifest: %w", convErr)
+	}
+	if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); patchErr != nil {
+		return false, patchErr
+	}
+	return true, nil
+}
+
 func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKind, manifest []byte) error {
 	if kind == arkv1.ResourceKind_RESOURCE_KIND_PLUGIN {
 		return nil
@@ -133,9 +191,6 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 	target, ok := targetForKind(kind)
 	if !ok {
 		return fmt.Errorf("unsupported resource kind for dry-run: %v", kind)
-	}
-	if r.baseConfig == nil {
-		return fmt.Errorf("kubernetes rest config is required")
 	}
 
 	var rawMap map[string]any
@@ -162,16 +217,9 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		return fmt.Errorf("marshal dry-run payload: %w", err)
 	}
 
-	id := auth.FromContext(ctx)
-	cfgCopy := rest.CopyConfig(r.baseConfig)
-	cfgCopy.Impersonate = rest.ImpersonationConfig{
-		UserName: id.Actor,
-		Groups:   append([]string(nil), id.Groups...),
-	}
-
-	dynClient, err := r.newClient(cfgCopy)
+	dynClient, err := r.impersonatedClient(ctx)
 	if err != nil {
-		return fmt.Errorf("create dynamic client: %w", err)
+		return err
 	}
 
 	var ns string
@@ -191,7 +239,7 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		DryRun:       []string{metav1.DryRunAll},
 	}
 	_, err = resClient.Patch(ctx, name, types.ApplyPatchType, payload, opts)
-	if err != nil && target.namespaced && ns != "default" && isMissingNamespaceError(err, ns) {
+	if err != nil && target.namespaced && !adapters.IsAutoManagedNamespaceExcluded(ns) && isMissingNamespaceError(err, ns) {
 		nsManifest, nsBuildErr := adapters.BuildNamespaceYAML(ns)
 		if nsBuildErr != nil {
 			return nsBuildErr
@@ -214,7 +262,10 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 	}
 	if err != nil && kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
 		vpcName, _, _ := unstructured.NestedString(obj.Object, "spec", "vpc")
-		if vpcName != "" && vpcName != "ovn-cluster" && validator.StagedVPCsFromContext(ctx)[vpcName] && isMissingSubnetVPCError(err) {
+		subnetTenant := adapters.NormalizeTenant(obj.GetAnnotations()["ark.cloud/tenant"])
+		stagedOwner, stagedOK := validator.StagedVPCsFromContext(ctx)[vpcName]
+		if vpcName != "" && !adapters.IsBuiltInVpcName(vpcName) && stagedOK && stagedOwner != "" &&
+			adapters.NormalizeTenant(stagedOwner) == subnetTenant && isMissingSubnetVPCError(err, vpcName) {
 			copyObj := obj.DeepCopy()
 			if setErr := unstructured.SetNestedField(copyObj.Object, "ovn-cluster", "spec", "vpc"); setErr == nil {
 				if fallbackPayload, mErr := json.Marshal(copyObj.Object); mErr == nil {
@@ -243,10 +294,18 @@ func isMissingNamespaceError(err error, ns string) bool {
 	return false
 }
 
-func isMissingSubnetVPCError(err error) bool {
-	if err == nil {
+func isMissingSubnetVPCError(err error, vpcName string) bool {
+	trimmedVPC := strings.TrimSpace(vpcName)
+	if err == nil || trimmedVPC == "" {
+		return false
+	}
+	if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) {
 		return false
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "vpc") && (strings.Contains(low, "not found") || strings.Contains(low, "not exist") || strings.Contains(low, "failed to get vpc"))
+	return strings.Contains(low, "vpc") &&
+		strings.Contains(low, strings.ToLower(trimmedVPC)) &&
+		(strings.Contains(low, "not found") || strings.Contains(low, "does not exist") || strings.Contains(low, "not exist"))
 }

@@ -165,6 +165,20 @@ func IsSystemNamespace(ns string) bool {
 	}
 }
 
+func IsAutoManagedNamespaceExcluded(ns string) bool {
+	trimmed := strings.TrimSpace(ns)
+	return trimmed == "default" || IsSystemNamespace(trimmed)
+}
+
+func IsBuiltInVpcName(name string) bool {
+	return strings.TrimSpace(name) == "ovn-cluster"
+}
+
+func IsBuiltInSubnetName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return trimmed == "ovn-default" || trimmed == "join"
+}
+
 func IsNamespacedResourceKind(kind arkv1.ResourceKind) bool {
 	switch kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
@@ -266,8 +280,6 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	nodeName := strings.TrimSpace(stringVal(spec, "node_name"))
 	vpcID := strings.TrimSpace(stringVal(spec, "vpc_id"))
 	subnetID := strings.TrimSpace(stringVal(spec, "subnet_id"))
-	restartAt := strings.TrimSpace(stringVal(spec, "restart_requested_at"))
-	paused := boolValAny(spec["paused"])
 	nics := normalizeSpecMapSlice(spec["nics"])
 	if subnetID == "" && len(nics) > 0 {
 		subnetID = strings.TrimSpace(stringVal(nics[0], "subnet_id"))
@@ -296,12 +308,6 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	if subnetID != "" {
 		annotations["ark.cloud/subnet-id"] = subnetID
 	}
-	if paused {
-		annotations["ark.cloud/paused"] = "true"
-	}
-	if restartAt != "" {
-		annotations["ark.cloud/restart-requested-at"] = restartAt
-	}
 	if len(nics) > 0 {
 		if encoded, err := marshalCompactJSON(nics); err == nil {
 			annotations["ark.cloud/nics"] = encoded
@@ -315,9 +321,6 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 
 	templateAnns := map[string]string{
 		"kubevirt.io/allow-pod-bridge-network-live-migration": "true",
-	}
-	if restartAt != "" {
-		templateAnns["ark.cloud/restart-requested-at"] = restartAt
 	}
 	if len(nics) > 0 {
 		if ls := strings.TrimSpace(stringVal(nics[0], "subnet_id")); ls != "" {
@@ -340,6 +343,45 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	if len(nics) > 0 {
 		if mac := strings.TrimSpace(stringVal(nics[0], "mac_address")); mac != "" {
 			iface["macAddress"] = mac
+		}
+	}
+	interfaces := []any{iface}
+	networks := []any{
+		map[string]any{
+			"name": "default",
+			"pod":  map[string]any{},
+		},
+	}
+	for i := 1; i < len(nics); i++ {
+		sub := strings.TrimSpace(stringVal(nics[i], "subnet_id"))
+		netName := clampDNS1123Label(sanitizeDNS1123Label(firstNonEmpty(stringVal(nics[i], "nic_name"), fmt.Sprintf("net%d", i))), 63)
+		if netName == "" || netName == "default" {
+			netName = fmt.Sprintf("net%d", i)
+		}
+		secIface := map[string]any{
+			"bridge": map[string]any{},
+			"name":   netName,
+		}
+		if mac := strings.TrimSpace(stringVal(nics[i], "mac_address")); mac != "" {
+			secIface["macAddress"] = mac
+		}
+		interfaces = append(interfaces, secIface)
+		multusNet := firstNonEmpty(sub, netName)
+		networks = append(networks, map[string]any{
+			"name": netName,
+			"multus": map[string]any{
+				"networkName": ns + "/" + multusNet,
+			},
+		})
+		provider := fmt.Sprintf("%s.%s.ovn.kubernetes.io", multusNet, ns)
+		if sub != "" {
+			templateAnns[provider+"/logical_switch"] = sub
+		}
+		if ip := strings.TrimSpace(stringVal(nics[i], "ip_address")); ip != "" {
+			templateAnns[provider+"/ip_address"] = ip
+		}
+		if mac := strings.TrimSpace(stringVal(nics[i], "mac_address")); mac != "" {
+			templateAnns[provider+"/mac_address"] = mac
 		}
 	}
 
@@ -402,7 +444,7 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			},
 			"devices": map[string]any{
 				"disks":      disks,
-				"interfaces": []any{iface},
+				"interfaces": interfaces,
 			},
 			"memory": map[string]any{
 				"guest": memStr,
@@ -413,13 +455,8 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 				},
 			},
 		},
-		"networks": []any{
-			map[string]any{
-				"name": "default",
-				"pod":  map[string]any{},
-			},
-		},
-		"volumes": vmVolumes,
+		"networks": networks,
+		"volumes":  vmVolumes,
 	}
 	if nodeName != "" {
 		templateSpec["nodeSelector"] = map[string]any{
@@ -476,13 +513,10 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	if containerImg == "" {
 		containerImg = "nginx:1.27-alpine"
 	}
-	runStrategy := resolveRunStrategy(spec)
 	gpuProfile := strings.TrimSpace(stringVal(spec, "gpu_profile"))
 	nodeName := strings.TrimSpace(stringVal(spec, "node_name"))
 	vpcID := strings.TrimSpace(stringVal(spec, "vpc_id"))
 	subnetID := strings.TrimSpace(stringVal(spec, "subnet_id"))
-	restartAt := strings.TrimSpace(stringVal(spec, "restart_requested_at"))
-	paused := boolValAny(spec["paused"])
 	nics := normalizeSpecMapSlice(spec["nics"])
 	if subnetID == "" && len(nics) > 0 {
 		subnetID = strings.TrimSpace(stringVal(nics[0], "subnet_id"))
@@ -490,11 +524,10 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	vols := normalizeSpecMapSlice(spec["volumes"])
 
 	annotations := map[string]string{
-		"ark.cloud/memory-mib":   strconv.Itoa(memMiB),
-		"ark.cloud/resource-id":  id,
-		"ark.cloud/run-strategy": runStrategy,
-		"ark.cloud/tenant":       ns,
-		"ark.cloud/vcpu":         strconv.Itoa(vcpu),
+		"ark.cloud/memory-mib":  strconv.Itoa(memMiB),
+		"ark.cloud/resource-id": id,
+		"ark.cloud/tenant":      ns,
+		"ark.cloud/vcpu":        strconv.Itoa(vcpu),
 	}
 	if imgRef != "" {
 		annotations["ark.cloud/image-ref"] = imgRef
@@ -511,12 +544,6 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	if subnetID != "" {
 		annotations["ark.cloud/subnet-id"] = subnetID
 	}
-	if paused {
-		annotations["ark.cloud/paused"] = "true"
-	}
-	if restartAt != "" {
-		annotations["ark.cloud/restart-requested-at"] = restartAt
-	}
 	if len(nics) > 0 {
 		if encoded, err := marshalCompactJSON(nics); err == nil {
 			annotations["ark.cloud/nics"] = encoded
@@ -529,6 +556,31 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 		}
 		if mac := strings.TrimSpace(stringVal(nics[0], "mac_address")); mac != "" {
 			annotations["ovn.kubernetes.io/mac_address"] = mac
+		}
+		if len(nics) > 1 {
+			var multusRefs []string
+			for i := 1; i < len(nics); i++ {
+				sub := strings.TrimSpace(stringVal(nics[i], "subnet_id"))
+				netName := clampDNS1123Label(sanitizeDNS1123Label(firstNonEmpty(stringVal(nics[i], "nic_name"), fmt.Sprintf("net%d", i))), 63)
+				if netName == "" || netName == "default" {
+					netName = fmt.Sprintf("net%d", i)
+				}
+				multusNet := firstNonEmpty(sub, netName)
+				multusRefs = append(multusRefs, ns+"/"+multusNet)
+				provider := fmt.Sprintf("%s.%s.ovn.kubernetes.io", multusNet, ns)
+				if sub != "" {
+					annotations[provider+"/logical_switch"] = sub
+				}
+				if ip := strings.TrimSpace(stringVal(nics[i], "ip_address")); ip != "" {
+					annotations[provider+"/ip_address"] = ip
+				}
+				if mac := strings.TrimSpace(stringVal(nics[i], "mac_address")); mac != "" {
+					annotations[provider+"/mac_address"] = mac
+				}
+			}
+			if len(multusRefs) > 0 {
+				annotations["k8s.v1.cni.cncf.io/networks"] = strings.Join(multusRefs, ",")
+			}
 		}
 	} else if subnetID != "" {
 		annotations["ovn.kubernetes.io/logical_switch"] = subnetID

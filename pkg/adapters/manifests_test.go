@@ -85,6 +85,15 @@ func TestOfficialK8sManifestBuildersAndRoundTrip(t *testing.T) {
 	if _, hasSel := tmplSpec["nodeSelector"]; hasSel {
 		t.Fatalf("nodeSelector must be omitted when node_name is empty")
 	}
+	ifaces := tmplSpec["domain"].(map[string]any)["devices"].(map[string]any)["interfaces"].([]any)
+	nets := tmplSpec["networks"].([]any)
+	if len(ifaces) != 2 || len(nets) != 2 {
+		t.Fatalf("expected 2 KubeVirt interfaces and 2 networks for multi-NIC VM, got ifaces=%+v nets=%+v", ifaces, nets)
+	}
+	if tmplAnns["db-sub.prod-core.ovn.kubernetes.io/logical_switch"] != "db-sub" ||
+		tmplAnns["db-sub.prod-core.ovn.kubernetes.io/ip_address"] != "10.40.2.10" {
+		t.Fatalf("missing secondary Kube-OVN multus annotations: %+v", tmplAnns)
+	}
 	parsedVM, err := ParseManifest(vmYAML)
 	if err != nil {
 		t.Fatalf("ParseManifest(VM): %v", err)

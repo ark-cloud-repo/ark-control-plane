@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,8 +12,13 @@ import (
 	"testing"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -63,7 +69,7 @@ func TestServerSideDryRunnerMissingNamespaceAndStagedVPC(t *testing.T) {
 			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"namespaces \"prod-core\" not found","details":{"name":"prod-core","kind":"namespaces"},"code":404}`))
 			return
 		}
-		if r.URL.Path == "/apis/kubeovn.io/v1/subnets/app-sub" && strings.Contains(string(rawBody), `"vpc":"staged-vpc"`) {
+		if strings.HasPrefix(r.URL.Path, "/apis/kubeovn.io/v1/subnets/") && strings.Contains(string(rawBody), `"vpc":"staged-vpc"`) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"failed to get vpc \"staged-vpc\": Vpc.kubeovn.io \"staged-vpc\" not found","code":422}`))
 			return
@@ -107,7 +113,7 @@ func TestServerSideDryRunnerMissingNamespaceAndStagedVPC(t *testing.T) {
 	subYAML, _ := adapters.BuildSubnetYAML("prod-core", "app-sub", map[string]any{
 		"vpc_id": "staged-vpc", "cidr_block": "10.40.1.0/24",
 	})
-	stagedCtx := validator.WithStagedVPCs(context.Background(), map[string]bool{"staged-vpc": true})
+	stagedCtx := validator.WithStagedVPCs(context.Background(), map[string]string{"staged-vpc": "prod-core"})
 	if err := runner.DryRun(stagedCtx, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subYAML); err != nil {
 		t.Fatalf("DryRun staged VPC fallback failed: %v", err)
 	}
@@ -118,6 +124,13 @@ func TestServerSideDryRunnerMissingNamespaceAndStagedVPC(t *testing.T) {
 	calls = nil
 	mu.Unlock()
 
+	subOtherTenantYAML, _ := adapters.BuildSubnetYAML("tenant-b", "app-sub-b", map[string]any{
+		"vpc_id": "staged-vpc", "cidr_block": "10.40.2.0/24",
+	})
+	if err := runner.DryRun(stagedCtx, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subOtherTenantYAML); err == nil {
+		t.Fatalf("expected error when staged VPC belongs to prod-core but subnet belongs to tenant-b")
+	}
+
 	if err := runner.DryRun(context.Background(), arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subYAML); err == nil {
 		t.Fatalf("expected error when VPC is NOT in StagedVPCs context")
 	}
@@ -125,6 +138,199 @@ func TestServerSideDryRunnerMissingNamespaceAndStagedVPC(t *testing.T) {
 	nodeYAML, _ := adapters.BuildNodeRolesYAML("system", "missing-node", map[string]any{"roles": []string{"COMPUTE"}})
 	if err := runner.DryRun(context.Background(), arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, nodeYAML); err == nil {
 		t.Fatalf("non-namespace 404 must not be swallowed")
+	}
+}
+
+func TestDryRunStagedVPCFallbackPreservesAuthTimeoutAndOtherVPCErrors(t *testing.T) {
+	var errMode string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch errMode {
+		case "forbidden":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"failed to get vpc \"staged-vpc\": forbidden","code":403}`))
+		case "timeout":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Timeout","message":"failed to get vpc \"staged-vpc\": timeout","code":504}`))
+		case "other-vpc":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"Vpc.kubeovn.io \"other-vpc\" not found","code":422}`))
+		case "generic-failed-get-vpc":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"failed to get vpc","code":422}`))
+		}
+	}))
+	defer ts.Close()
+
+	runner := NewServerSideDryRunner(&rest.Config{Host: ts.URL})
+	subYAML, _ := adapters.BuildSubnetYAML("prod-core", "app-sub", map[string]any{
+		"vpc_id": "staged-vpc", "cidr_block": "10.40.1.0/24",
+	})
+	stagedCtx := validator.WithStagedVPCs(context.Background(), map[string]string{"staged-vpc": "prod-core"})
+
+	for _, mode := range []string{"forbidden", "timeout", "other-vpc", "generic-failed-get-vpc"} {
+		errMode = mode
+		if err := runner.DryRun(stagedCtx, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subYAML); err == nil {
+			t.Fatalf("mode %s: expected error preserved without ovn-cluster fallback", mode)
+		}
+	}
+}
+
+func TestClusterSyncerFractionalPodCPUMillicoresEndToEnd(t *testing.T) {
+	runCase := func(name string, cpuRequests []string) {
+		t.Run(name, func(t *testing.T) {
+			store := cache.NewStore(true)
+			syncer := NewClusterSyncer(nil, store, "")
+			syncer.onNodeUpsert(&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Node",
+				"metadata":   map[string]any{"name": "node-4c"},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+					"capacity":   map[string]any{"cpu": "4", "memory": "16Gi"},
+				},
+			}})
+			for i, cpuReq := range cpuRequests {
+				podName := "frac-pod-" + string(rune('a'+i))
+				syncer.HandlePodUpsert(&unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Pod",
+					"metadata":   map[string]any{"name": podName, "namespace": "prod-core"},
+					"spec": map[string]any{
+						"nodeName": "node-4c",
+						"containers": []any{map[string]any{
+							"name":      "app",
+							"image":     "nginx:1.27",
+							"resources": map[string]any{"requests": map[string]any{"cpu": cpuReq, "memory": "128Mi"}},
+						}},
+					},
+					"status": map[string]any{"phase": "Running"},
+				}})
+			}
+			val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+			spec3, _ := structpb.NewStruct(map[string]any{"vcpu": 3, "memory_mib": 1024})
+			ok3, _, res3 := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+				OperationId: "op-vm-3",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-3",
+				Spec:        spec3,
+			}})
+			if ok3 || len(res3) != 1 || res3[0].ErrorCode != "CAPACITY_EXCEEDED" {
+				t.Fatalf("expected 3 vCPU VM rejected with %v pods, got ok=%v res=%+v", cpuRequests, ok3, res3)
+			}
+			spec2, _ := structpb.NewStruct(map[string]any{"vcpu": 2, "memory_mib": 1024})
+			ok2, _, res2 := val.ValidateOperations(context.Background(), []*arkv1.TransactionOperation{{
+				OperationId: "op-vm-2",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				TenantId:    "prod-core",
+				TargetName:  "vm-2",
+				Spec:        spec2,
+			}})
+			if !ok2 || len(res2) != 1 || !res2[0].Passed {
+				t.Fatalf("expected 2 vCPU VM allowed with %v pods, got ok=%v res=%+v", cpuRequests, ok2, res2)
+			}
+		})
+	}
+	runCase("two_750m_pods", []string{"750m", "750m"})
+	runCase("single_1500m_pod", []string{"1500m"})
+}
+
+func TestServerSideDryRunnerValidateTenantNamespaceCases(t *testing.T) {
+	type nsCall struct {
+		method string
+		path   string
+		dryRun string
+		user   string
+	}
+	var mu sync.Mutex
+	var calls []nsCall
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, nsCall{
+			method: r.Method,
+			path:   r.URL.Path,
+			dryRun: r.URL.Query().Get("dryRun"),
+			user:   r.Header.Get("Impersonate-User"),
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Impersonate-User") == "unpriv@ark.io" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"forbidden","code":403}`))
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/existing-baseline" {
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"existing-baseline","labels":{"pod-security.kubernetes.io/enforce":"baseline"}}}`))
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/prod-core" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","message":"namespaces \"prod-core\" not found","code":404}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"prod-core"}}`))
+	}))
+	defer ts.Close()
+
+	runner := NewServerSideDryRunner(&rest.Config{Host: ts.URL})
+	adminCtx := auth.WithIdentity(context.Background(), auth.Identity{Actor: "admin@ark.io", Groups: []string{"system:masters"}})
+
+	nsBaseline, _ := adapters.BuildNamespaceYAML("existing-baseline")
+	emitBase, err := runner.ValidateTenantNamespace(adminCtx, "existing-baseline", nsBaseline)
+	if err != nil || emitBase {
+		t.Fatalf("existing baseline namespace must skip emission without error, got emit=%v err=%v", emitBase, err)
+	}
+	mu.Lock()
+	for _, c := range calls {
+		if c.method == http.MethodPatch {
+			t.Fatalf("must not PATCH external baseline namespace, got %+v", calls)
+		}
+	}
+	calls = nil
+	mu.Unlock()
+
+	nsManaged, _ := adapters.BuildNamespaceYAML("prod-core")
+	emitManaged, err := runner.ValidateTenantNamespace(adminCtx, "prod-core", nsManaged)
+	if err != nil || !emitManaged {
+		t.Fatalf("new managed namespace must pass impersonated SSA dryRun and emit, got emit=%v err=%v", emitManaged, err)
+	}
+	mu.Lock()
+	if len(calls) != 2 || calls[1].method != http.MethodPatch || calls[1].dryRun != "All" || calls[1].user != "admin@ark.io" {
+		t.Fatalf("expected GET + impersonated dryRun PATCH on prod-core, got %+v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+
+	unprivCtx := auth.WithIdentity(context.Background(), auth.Identity{Actor: "unpriv@ark.io", Groups: []string{"viewers"}})
+	if emitUnpriv, uErr := runner.ValidateTenantNamespace(unprivCtx, "prod-core", nsManaged); uErr == nil || emitUnpriv {
+		t.Fatalf("expected 403 rejection for unprivileged caller, got emit=%v err=%v", emitUnpriv, uErr)
+	}
+}
+
+func TestExtractVMDesiredIPsIncludesSecondaryMultiNICAnnotations(t *testing.T) {
+	vmYAML, err := adapters.BuildVirtualMachineYAML("prod-core", "vm-multi-nic", map[string]any{
+		"vcpu":       2,
+		"memory_mib": 2048,
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "app-sub", "ip_address": "10.40.1.10"},
+			map[string]any{"nic_name": "eth1", "subnet_id": "db-sub", "ip_address": "10.40.2.10"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML: %v", err)
+	}
+	var rawMap map[string]any
+	if err := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(vmYAML), 4096).Decode(&rawMap); err != nil {
+		t.Fatalf("decode VM YAML: %v", err)
+	}
+	ips := extractVMDesiredIPs(&unstructured.Unstructured{Object: rawMap})
+	joined := strings.Join(ips, ",")
+	if !strings.Contains(joined, "10.40.1.10") || !strings.Contains(joined, "10.40.2.10") {
+		t.Fatalf("expected both NIC IPs in extractVMDesiredIPs, got %v", ips)
 	}
 }
 

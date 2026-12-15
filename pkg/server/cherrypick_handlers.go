@@ -76,6 +76,18 @@ func (s *services) ExecuteCherryPickRestore(
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	var preGitFiles map[string][]byte
+	if s.engine != nil {
+		var fErr error
+		preGitFiles, fErr = s.engine.CurrentTreeFiles()
+		if fErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, fErr)
+		}
+	}
+	approvedNS, nsFail := s.validator.ValidateTenantNamespaces(ctx, []*arkv1.TransactionOperation{op}, preGitFiles)
+	if nsFail != nil {
+		return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage))
+	}
 	if _, uErr := s.findUnsettledTargetConflict([]*arkv1.TransactionOperation{op}); uErr != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, uErr)
 	}
@@ -193,7 +205,7 @@ func (s *services) ExecuteCherryPickRestore(
 			committedPaths = []string{manifestPath}
 			if op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE && adapters.IsNamespacedResourceKind(resKind) {
 				emittedNS := make(map[string]bool)
-				if nsErr := maybePrependNamespaceOp(tenant, currentFiles, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+				if nsErr := maybePrependNamespaceOp(tenant, currentFiles, approvedNS, s.store, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
 					return nil, nsErr
 				}
 			}

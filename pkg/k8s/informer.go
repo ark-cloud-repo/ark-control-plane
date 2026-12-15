@@ -168,6 +168,7 @@ func (s *ClusterSyncer) registerCore(factory dynamicinformer.DynamicSharedInform
 	s.register(factory, gvrPVC, s.onPVCUpsert, s.onPVCDelete)
 	s.register(factory, gvrNode, s.onNodeUpsert, s.onNodeDelete)
 	s.register(factory, gvrStorageClass, s.onStorageClassUpsert, s.onStorageClassDelete)
+	s.register(factory, gvrNamespace, s.onNamespaceUpsert, s.onNamespaceDelete)
 }
 
 func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
@@ -773,6 +774,7 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if vcpu == 0 {
 		vcpu = annUint32(u, "ark.cloud/vcpu")
 	}
+	milliCPU := int64(vcpu) * 1000
 	memMib := nestedUint64(u.Object, "spec", "memory_mib")
 	if memMib == 0 {
 		memMib = annUint64(u, "ark.cloud/memory-mib")
@@ -810,6 +812,7 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 			}
 		}
 		if vcpu == 0 && totalMilliCPU > 0 {
+			milliCPU = totalMilliCPU
 			vcpu = uint32(totalMilliCPU / 1000)
 		}
 		if memMib == 0 {
@@ -839,7 +842,10 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
 	}
 	preserveWorkloadFields(s.store, w, false, false)
-	s.store.UpsertWorkload(w)
+	if w.Spec != nil && w.Spec.Vcpu != vcpu {
+		milliCPU = int64(w.Spec.Vcpu) * 1000
+	}
+	s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
@@ -880,6 +886,18 @@ func (s *ClusterSyncer) HandlePodDelete(u *unstructured.Unstructured) {
 func (s *ClusterSyncer) HandleFluxKustomizationUpsert(u *unstructured.Unstructured) {
 	if u != nil {
 		s.onFluxKustomizationUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleNamespaceUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onNamespaceUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleNamespaceDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onNamespaceDelete(u)
 	}
 }
 
@@ -1225,7 +1243,8 @@ func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 		activeSlot = anns["ark.cloud/active-slot"]
 	}
 
-	s.store.UpsertNode(&arkv1.Node{
+	nodeMilli := parseCPUMilli(cpuStr)
+	s.store.UpsertNodeWithMilliCPU(&arkv1.Node{
 		Name:           u.GetName(),
 		InternalIp:     internalIP,
 		TalosVersion:   talosVer,
@@ -1234,15 +1253,29 @@ func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 		Roles:          extractNodeRoles(u.GetLabels()),
 		Ready:          ready,
 		Cordoned:       cordoned,
-		CpuCores:       parseCPUCores(cpuStr),
+		CpuCores:       uint32(nodeMilli / 1000),
 		MemoryTotalMib: parseMemoryMiB(memStr),
-	})
+	}, nodeMilli)
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
 }
 
 func (s *ClusterSyncer) onNodeDelete(u *unstructured.Unstructured) {
 	s.store.DeleteNode(u.GetName())
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
+}
+
+func (s *ClusterSyncer) onNamespaceUpsert(u *unstructured.Unstructured) {
+	if s.store == nil || u == nil {
+		return
+	}
+	s.store.UpsertNamespace(u.GetName(), u.GetLabels(), u.GetAnnotations())
+}
+
+func (s *ClusterSyncer) onNamespaceDelete(u *unstructured.Unstructured) {
+	if s.store == nil || u == nil {
+		return
+	}
+	s.store.DeleteNamespace(u.GetName())
 }
 
 func (s *ClusterSyncer) onStorageClassUpsert(u *unstructured.Unstructured) {
@@ -1605,7 +1638,7 @@ func asString(v any) string {
 	return ""
 }
 
-func parseCPUCores(raw string) uint32 {
+func parseCPUMilli(raw string) int64 {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0
@@ -1618,7 +1651,11 @@ func parseCPUCores(raw string) uint32 {
 	if milli <= 0 {
 		return 0
 	}
-	return uint32(milli / 1000)
+	return milli
+}
+
+func parseCPUCores(raw string) uint32 {
+	return uint32(parseCPUMilli(raw) / 1000)
 }
 
 func parseMemoryMiB(raw string) uint64 {
