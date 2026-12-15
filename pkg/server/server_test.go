@@ -645,3 +645,98 @@ func TestGitHTTPBasicAndBearerAuth(t *testing.T) {
 		t.Fatalf("expected 200 for Bearer auth git request, got %d", bearerResp.StatusCode)
 	}
 }
+
+func TestConsoleWebSocketTicketOnlyAuthUnderRequireAuth(t *testing.T) {
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(context.Background(), eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	upg := upgrade.NewManager(store, eng, nil)
+	proxy := consoleproxy.NewProxy([]byte("test-secret-key-for-ark-console"), store, nil)
+
+	tm, err := auth.EnsureTokenManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("EnsureTokenManager: %v", err)
+	}
+	validJWT, _, err := tm.Sign("admin", auth.DefaultGroups, auth.DefaultTokenTTL)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	srv := NewServerWithOptions(store, eng, val, upg, proxy, ServerOptions{
+		TokenManager: tm,
+		RequireAuth:  true,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wlClient := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
+	unauthRes, unauthErr := wlClient.OpenConsoleTicket(context.Background(), connect.NewRequest(&arkv1.OpenConsoleTicketRequest{
+		TenantId:   "prod-core",
+		WorkloadId: "api-gateway-01",
+		Kind:       arkv1.ConsoleKind_CONSOLE_KIND_SERIAL,
+	}))
+	if unauthErr == nil || connect.CodeOf(unauthErr) != connect.CodeUnauthenticated {
+		t.Fatalf("expected CodeUnauthenticated for OpenConsoleTicket, got res=%+v err=%v", unauthRes, unauthErr)
+	}
+
+	for _, path := range []string{"/ws/console", "/ws/console?ticket=bad", "/ws/console?token=" + validJWT} {
+		resp, getErr := http.Get(ts.URL + path)
+		if getErr != nil {
+			t.Fatalf("GET %s: %v", path, getErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on %s, got %d", path, resp.StatusCode)
+		}
+	}
+
+	authReq := connect.NewRequest(&arkv1.OpenConsoleTicketRequest{
+		TenantId:   "prod-core",
+		WorkloadId: "api-gateway-01",
+		Kind:       arkv1.ConsoleKind_CONSOLE_KIND_SERIAL,
+	})
+	authReq.Header().Set("Authorization", "Bearer "+validJWT)
+	ticketResp, err := wlClient.OpenConsoleTicket(context.Background(), authReq)
+	if err != nil {
+		t.Fatalf("authenticated OpenConsoleTicket: %v", err)
+	}
+	if ticketResp.Msg.Ticket == "" || ticketResp.Msg.WsPath != "/ws/console?ticket="+ticketResp.Msg.Ticket {
+		t.Fatalf("unexpected OpenConsoleTicket response: %+v", ticketResp.Msg)
+	}
+	if strings.Contains(ticketResp.Msg.WsPath, "token=") {
+		t.Fatalf("WsPath must not contain bearer token query param: %s", ticketResp.Msg.WsPath)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + ticketResp.Msg.WsPath
+	conn, upgradeResp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		status := 0
+		if upgradeResp != nil {
+			status = upgradeResp.StatusCode
+		}
+		t.Fatalf("WebSocket dial with single-use ticket only: %v (status=%d)", err, status)
+	}
+	_, banner, readErr := conn.ReadMessage()
+	_ = conn.Close()
+	if readErr != nil {
+		t.Fatalf("ReadMessage banner: %v", readErr)
+	}
+	if !strings.Contains(string(banner), "Connected to Ark Serial console") {
+		t.Fatalf("unexpected console banner: %q", string(banner))
+	}
+
+	_, replayResp, replayErr := websocket.DefaultDialer.Dial(wsURL, nil)
+	if replayErr == nil || replayResp == nil || replayResp.StatusCode != http.StatusUnauthorized {
+		status := 0
+		if replayResp != nil {
+			status = replayResp.StatusCode
+		}
+		t.Fatalf("expected 401 on ticket replay, got err=%v status=%d", replayErr, status)
+	}
+}

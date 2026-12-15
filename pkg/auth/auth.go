@@ -176,8 +176,6 @@ func ExtractIdentityWithVerifier(r *http.Request, tm *TokenManager) Identity {
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(header) >= 8 && strings.EqualFold(header[:7], "Bearer ") {
 		token = strings.TrimSpace(header[7:])
-	} else if r.URL != nil && r.URL.Path == "/ws/console" {
-		token = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if token == "" {
 		return unauth
@@ -242,6 +240,8 @@ func isPublicOrSeparateAuthPath(p string) bool {
 	case p == "/api/v1/auth/login":
 		return true
 	case p == "/api/v1/cluster/join":
+		return true
+	case p == "/ws/console":
 		return true
 	case p == "/internal/git/state.git", strings.HasPrefix(p, "/internal/git/state.git/"):
 		return true
