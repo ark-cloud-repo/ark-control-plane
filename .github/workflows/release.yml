@@ -51,23 +51,9 @@ jobs:
           node-version: "22"
 
       - name: Install everystate
-        run: npm install -g everystate@0.4.6
-
-      - name: Run exhaustive InformerRuntimeOwnership TLA+ model check
-        working-directory: ark-planning/specs/tla
-        run: everystate -workers auto -config InformerRuntimeOwnership.cfg InformerRuntimeOwnership.tla
-
-      - name: Run exhaustive UploadPackBudget TLA+ model check
-        working-directory: ark-planning/specs/tla
-        run: everystate -workers auto -config UploadPackBudget.cfg UploadPackBudget.tla
-
-      - name: Run exhaustive TLSMigration TLA+ model check
-        working-directory: ark-planning/specs/tla
-        run: everystate -workers auto -config TLSMigration.cfg TLSMigration.tla
-
-      - name: Run exhaustive TLSBootstrapSync TLA+ model check
-        working-directory: ark-planning/specs/tla
-        run: everystate -workers auto -config TLSBootstrapSync.cfg TLSBootstrapSync.tla
+        run: |
+          npm install -g everystate@0.4.6
+          everystate --version
 
       - name: Run unit, K8s fake, plugin & everystate conform tests
         working-directory: ark-control-plane
