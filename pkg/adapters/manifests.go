@@ -325,7 +325,24 @@ func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error)
 	return doc, tenant, nil
 }
 
-func ValidateTreeTenantOwnership(files map[string][]byte) error {
+type ValidatedTreeManifest struct {
+	Path       string
+	Doc        *ManifestDocument
+	Tenant     string
+	ResourceID string
+}
+
+func (d *ManifestDocument) ResourceID() string {
+	if d == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/resource-id"]); id != "" {
+		return id
+	}
+	return strings.TrimSpace(d.Metadata.Name)
+}
+
+func ParseValidatedTreeManifests(files map[string][]byte) ([]ValidatedTreeManifest, error) {
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		if IsManagedTenantManifestPath(p) {
@@ -333,12 +350,57 @@ func ValidateTreeTenantOwnership(files map[string][]byte) error {
 		}
 	}
 	sort.Strings(paths)
+
+	seenWorkloads := make(map[string]string)
+	seenVpcs := make(map[string]string)
+	seenSubnets := make(map[string]string)
+	seenVolumes := make(map[string]string)
+	out := make([]ValidatedTreeManifest, 0, len(paths))
+
 	for _, p := range paths {
-		if _, _, err := ParseOwnedManifest(p, files[p]); err != nil {
-			return err
+		doc, tenant, err := ParseOwnedManifest(p, files[p])
+		if err != nil {
+			return nil, err
 		}
+		if !strings.HasSuffix(p, "/manifest.yaml") {
+			continue
+		}
+		id := doc.ResourceID()
+		switch doc.CanonicalArkKind() {
+		case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+			if prev, dup := seenWorkloads[id]; dup {
+				return nil, fmt.Errorf("%s: duplicate workload id %q (already defined in %s)", p, id, prev)
+			}
+			seenWorkloads[id] = p
+		case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+			if prev, dup := seenVpcs[id]; dup {
+				return nil, fmt.Errorf("%s: duplicate vpc id %q (already defined in %s)", p, id, prev)
+			}
+			seenVpcs[id] = p
+		case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+			if prev, dup := seenSubnets[id]; dup {
+				return nil, fmt.Errorf("%s: duplicate subnet id %q (already defined in %s)", p, id, prev)
+			}
+			seenSubnets[id] = p
+		case arkv1.ResourceKind_RESOURCE_KIND_VOLUME:
+			if prev, dup := seenVolumes[id]; dup {
+				return nil, fmt.Errorf("%s: duplicate volume id %q (already defined in %s)", p, id, prev)
+			}
+			seenVolumes[id] = p
+		}
+		out = append(out, ValidatedTreeManifest{
+			Path:       p,
+			Doc:        doc,
+			Tenant:     NormalizeTenant(tenant),
+			ResourceID: id,
+		})
 	}
-	return nil
+	return out, nil
+}
+
+func ValidateTreeTenantOwnership(files map[string][]byte) error {
+	_, err := ParseValidatedTreeManifests(files)
+	return err
 }
 
 func ParseVolumeAccessMode(raw string) arkv1.VolumeAccessMode {

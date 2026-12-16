@@ -23,6 +23,10 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 	if err != nil {
 		t.Fatalf("BuildPodYAML: %v", err)
 	}
+	goodVMYAML, err := adapters.BuildVirtualMachineYAML("prod-core", "priv", map[string]any{"vcpu": 1, "memory_mib": 512, "image_ref": "ubuntu:24.04"})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML: %v", err)
+	}
 	goodPluginPriorYAML, err := adapters.BuildPluginYAML("prod-core", "ext-dns-dhcp", map[string]any{"status": "ACTIVE"})
 	if err != nil {
 		t.Fatalf("BuildPluginYAML prior: %v", err)
@@ -36,6 +40,12 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 	badTrailingDoc := append(append([]byte{}, goodOwnerYAML...), []byte("---\n: [broken\n")...)
 	badNamespaceYAML := []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenant-b\n")
 	badPluginPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n")
+	dupVpcProdYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	dupVpcTenantBYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  cidr_block: 10.91.0.0/16\n")
+	dupPodTenantBYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  vcpu: 1\n  memory_mib: 512\n  image_ref: nginx:1.25\n")
+	vmPath := "tenants/prod-core/virtual-machine/priv/manifest.yaml"
+	vpcTenantBPath := "tenants/tenant-b/vpc/priv/manifest.yaml"
+	podTenantBPath := "tenants/tenant-b/pod/priv/manifest.yaml"
 
 	for _, tc := range []struct {
 		name         string
@@ -43,6 +53,8 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 		goodYAML     []byte
 		kind         arkv1.ResourceKind
 		priorYAML    []byte
+		priorOps     []gitengine.BundleOp
+		deletePath   string
 	}{
 		{name: "single-doc tenant mismatch", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badSingleDoc},
 		{name: "second-doc tenant-b configmap", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badMultiDoc},
@@ -50,6 +62,18 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 		{name: "namespace kind contradicting vpc path", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badNamespaceYAML},
 		{name: "pod with plugin annotation at vpc path", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badPluginPodYAML},
 		{name: "pod with plugin annotation at pod path", manifestPath: podPath, goodYAML: goodPodYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_POD, priorYAML: badPluginPodYAML},
+		{
+			name:       "duplicate vpc id via name fallback across tenants",
+			kind:       arkv1.ResourceKind_RESOURCE_KIND_VPC,
+			priorOps:   []gitengine.BundleOp{{Path: vpcPath, Content: dupVpcProdYAML}, {Path: vpcTenantBPath, Content: dupVpcTenantBYAML}},
+			deletePath: vpcTenantBPath,
+		},
+		{
+			name:       "duplicate workload id vm and pod across tenants",
+			kind:       arkv1.ResourceKind_RESOURCE_KIND_POD,
+			priorOps:   []gitengine.BundleOp{{Path: vmPath, Content: goodVMYAML}, {Path: podTenantBPath, Content: dupPodTenantBYAML}},
+			deletePath: podTenantBPath,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
@@ -59,6 +83,10 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			store := cache.NewStore(false)
 			wd := NewWatchdog(store, eng, nil, nil)
 
+			commit1Ops := tc.priorOps
+			if len(commit1Ops) == 0 {
+				commit1Ops = []gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.priorYAML}}
+			}
 			_, prevRev, err := eng.CommitBundle(
 				ctx,
 				"admin@ark",
@@ -69,7 +97,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				"",
 				&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
 				nil,
-				[]gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.priorYAML}},
+				commit1Ops,
 			)
 			if err != nil {
 				t.Fatalf("CommitBundle: %v", err)
@@ -87,8 +115,12 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
 				nil,
 				func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+					ops := []gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.goodYAML}}
+					if tc.deletePath != "" {
+						ops = []gitengine.BundleOp{{Path: tc.deletePath, Delete: true}}
+					}
 					return &gitengine.LeaseCommitResult{
-						Ops:            []gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.goodYAML}},
+						Ops:            ops,
 						PendingBatchID: "batch-pending-wd",
 						PendingBatch:   json.RawMessage(`{"batch_id":"batch-pending-wd"}`),
 					}, nil
@@ -113,6 +145,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			if err != nil || len(pendingBefore) != 1 {
 				t.Fatalf("ListUnsettledPendingBatches before = %+v, err=%v", pendingBefore, err)
 			}
+			actsBefore := store.ListActivities("", "", 0, 100)
 
 			wd.entries["priv"] = &fsmEntry{
 				RequestState:  "Applying",
@@ -173,6 +206,9 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				if _, leaked := store.GetVpc("tenant-b", "priv"); leaked {
 					t.Fatal("rejected rollback leaked tenant-b VPC into cache")
 				}
+			}
+			if actsAfter := store.ListActivities("", "", 0, 100); len(actsAfter) != len(actsBefore) {
+				t.Fatalf("CompleteSafeRollback recorded activity on rejected rollback: before=%d after=%d", len(actsBefore), len(actsAfter))
 			}
 		})
 	}

@@ -1508,6 +1508,11 @@ func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
 }
 
 func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) error {
+	manifests, err := adapters.ParseValidatedTreeManifests(files)
+	if err != nil {
+		return err
+	}
+
 	newWorkloads := make(map[string]*arkv1.Workload)
 	newVpcs := make(map[string]*arkv1.Vpc)
 	newSubnets := make(map[string]*arkv1.Subnet)
@@ -1520,32 +1525,12 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	oldVolumes := s.volumes
 	s.mu.RUnlock()
 
-	paths := make([]string, 0, len(files))
-	for p := range files {
-		if adapters.IsManagedTenantManifestPath(p) {
-			paths = append(paths, p)
-		}
-	}
-	sort.Strings(paths)
-
-	for _, p := range paths {
-		doc, tenant, err := adapters.ParseOwnedManifest(p, files[p])
-		if err != nil {
-			return err
-		}
-		if !strings.HasSuffix(p, "/manifest.yaml") {
-			continue
-		}
-		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
-		if id == "" {
-			id = doc.Metadata.Name
-		}
-		normTenant := adapters.NormalizeTenant(tenant)
+	for _, m := range manifests {
+		doc := m.Doc
+		id := m.ResourceID
+		normTenant := m.Tenant
 		switch doc.Kind {
 		case "VirtualMachine", "Pod":
-			if _, dup := newWorkloads[id]; dup {
-				return fmt.Errorf("%s: duplicate workload id %q", p, id)
-			}
 			w := workloadFromDoc(doc, id, normTenant, oldWorkloads[id], rev)
 			newWorkloads[w.Id] = w
 			if w.Spec != nil {
@@ -1559,9 +1544,6 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				}
 			}
 		case "Vpc":
-			if _, dup := newVpcs[id]; dup {
-				return fmt.Errorf("%s: duplicate vpc id %q", p, id)
-			}
 			newVpcs[id] = &arkv1.Vpc{
 				Id:         id,
 				TenantId:   normTenant,
@@ -1573,9 +1555,6 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				Synced:     true,
 			}
 		case "Subnet":
-			if _, dup := newSubnets[id]; dup {
-				return fmt.Errorf("%s: duplicate subnet id %q", p, id)
-			}
 			vpcID := asString(doc.Spec["vpc_id"])
 			rel := adapters.ExtractRelations(doc)
 			if rel == nil {
@@ -1611,9 +1590,6 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			}
 			newSubnets[id] = sub
 		case "Volume", "PersistentVolumeClaim":
-			if _, dup := newVolumes[id]; dup {
-				return fmt.Errorf("%s: duplicate volume id %q", p, id)
-			}
 			accessMode := adapters.ParseVolumeAccessMode(asString(doc.Spec["access_mode"]))
 			poolName := asString(doc.Spec["pool_name"])
 			vol := &arkv1.Volume{

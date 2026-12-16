@@ -328,3 +328,102 @@ func TestSyncFromGitTreeRebuildsDesiredStateAndIsolatesTenants(t *testing.T) {
 		t.Fatalf("rejected ambiguous sync mutated tenant-b Vpc: ok=%v curB=%+v", ok, curB)
 	}
 }
+
+func TestSyncFromGitTreeDuplicateIdentityParity(t *testing.T) {
+	vpcProdPriv := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	vpcTenantBPriv := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  cidr_block: 10.91.0.0/16\n")
+	vpcProdExpID := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: vpc-a\n  namespace: prod-core\n  annotations:\n    ark.cloud/resource-id: shared-vpc\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	vpcTenantBExpID := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: vpc-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: shared-vpc\nspec:\n  cidr_block: 10.91.0.0/16\n")
+	subProd := []byte("apiVersion: kubeovn.io/v1\nkind: Subnet\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  vpc_id: priv\n  cidr_block: 10.90.1.0/24\n")
+	subTenantB := []byte("apiVersion: kubeovn.io/v1\nkind: Subnet\nmetadata:\n  name: sub-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: priv\nspec:\n  vpc_id: priv\n  cidr_block: 10.91.1.0/24\n")
+	volProd := []byte("apiVersion: ark.cloud/v1\nkind: Volume\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  pool_name: fast\n  size_gib: 10\n")
+	pvcTenantB := []byte("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: pvc-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: priv\nspec:\n  pool_name: fast\n  size_gib: 20\n")
+	vmProd := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  vcpu: 2\n  memory_mib: 2048\n  image_ref: ubuntu:24.04\n")
+	podTenantB := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  vcpu: 1\n  memory_mib: 512\n  image_ref: nginx:1.25\n")
+	vmProdExp := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm-a\n  namespace: prod-core\n  annotations:\n    ark.cloud/resource-id: shared-wl\nspec:\n  vcpu: 2\n  memory_mib: 2048\n  image_ref: ubuntu:24.04\n")
+	podTenantBExp := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: shared-wl\nspec:\n  vcpu: 1\n  memory_mib: 512\n  image_ref: nginx:1.25\n")
+
+	for _, tc := range []struct {
+		name    string
+		wantErr bool
+		files   map[string][]byte
+	}{
+		{
+			name:    "duplicate vpc name fallback",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/vpc/priv/manifest.yaml": vpcProdPriv,
+				"tenants/tenant-b/vpc/priv/manifest.yaml":  vpcTenantBPriv,
+			},
+		},
+		{
+			name:    "duplicate vpc explicit resource-id",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/vpc/vpc-a/manifest.yaml": vpcProdExpID,
+				"tenants/tenant-b/vpc/vpc-b/manifest.yaml":  vpcTenantBExpID,
+			},
+		},
+		{
+			name:    "duplicate subnet",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/subnet/priv/manifest.yaml": subProd,
+				"tenants/tenant-b/subnet/sub-b/manifest.yaml": subTenantB,
+			},
+		},
+		{
+			name:    "duplicate volume across Volume and PVC",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/volume/priv/manifest.yaml": volProd,
+				"tenants/tenant-b/volume/pvc-b/manifest.yaml": pvcTenantB,
+			},
+		},
+		{
+			name:    "duplicate workload VM and Pod name fallback",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/virtual-machine/priv/manifest.yaml": vmProd,
+				"tenants/tenant-b/pod/priv/manifest.yaml":              podTenantB,
+			},
+		},
+		{
+			name:    "duplicate workload VM and Pod explicit resource-id",
+			wantErr: true,
+			files: map[string][]byte{
+				"tenants/prod-core/virtual-machine/vm-a/manifest.yaml": vmProdExp,
+				"tenants/tenant-b/pod/pod-b/manifest.yaml":             podTenantBExp,
+			},
+		},
+		{
+			name:    "cross-kind distinct sets allowed",
+			wantErr: false,
+			files: map[string][]byte{
+				"tenants/prod-core/vpc/priv/manifest.yaml":             vpcProdPriv,
+				"tenants/prod-core/subnet/priv/manifest.yaml":          subProd,
+				"tenants/prod-core/volume/priv/manifest.yaml":          volProd,
+				"tenants/prod-core/virtual-machine/priv/manifest.yaml": vmProd,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(false)
+			if err := store.SyncFromGitTree(map[string][]byte{
+				"tenants/prod-core/vpc/priv/manifest.yaml": vpcProdPriv,
+			}, &arkv1.RevisionRef{Id: "rev-seed"}); err != nil {
+				t.Fatalf("seed SyncFromGitTree: %v", err)
+			}
+			valErr := adapters.ValidateTreeTenantOwnership(tc.files)
+			syncErr := store.SyncFromGitTree(tc.files, &arkv1.RevisionRef{Id: "rev-test"})
+			if (valErr != nil) != tc.wantErr || (syncErr != nil) != tc.wantErr {
+				t.Fatalf("%s: parity mismatch wantErr=%v valErr=%v syncErr=%v", tc.name, tc.wantErr, valErr, syncErr)
+			}
+			if tc.wantErr {
+				if v, ok := store.GetVpc("prod-core", "priv"); !ok || v.CidrBlock != "10.90.0.0/16" {
+					t.Fatalf("%s: rejected sync mutated store", tc.name)
+				}
+			}
+		})
+	}
+}

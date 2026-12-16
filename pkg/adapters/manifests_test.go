@@ -662,3 +662,82 @@ func TestParseManifestAndOwnedManifestSingleDocEnforcement(t *testing.T) {
 		t.Fatalf("ValidateTreeTenantOwnership valid controls: %v", err)
 	}
 }
+
+func TestValidateTreeTenantOwnershipDuplicateIdentityParity(t *testing.T) {
+	vpcProdPriv := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	vpcTenantBPriv := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  cidr_block: 10.91.0.0/16\n")
+	vpcProdExpID := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: vpc-a\n  namespace: prod-core\n  annotations:\n    ark.cloud/resource-id: shared-vpc\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	vpcTenantBExpID := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: vpc-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: shared-vpc\nspec:\n  cidr_block: 10.91.0.0/16\n")
+	subProd := []byte("apiVersion: kubeovn.io/v1\nkind: Subnet\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  vpc_id: priv\n  cidr_block: 10.90.1.0/24\n")
+	subTenantB := []byte("apiVersion: kubeovn.io/v1\nkind: Subnet\nmetadata:\n  name: sub-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: priv\nspec:\n  vpc_id: priv\n  cidr_block: 10.91.1.0/24\n")
+	volProd := []byte("apiVersion: ark.cloud/v1\nkind: Volume\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  pool_name: fast\n  size_gib: 10\n")
+	pvcTenantB := []byte("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: pvc-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: priv\nspec:\n  pool_name: fast\n  size_gib: 20\n")
+	vmProd := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: priv\n  namespace: prod-core\nspec:\n  vcpu: 2\n  memory_mib: 2048\n  image_ref: ubuntu:24.04\n")
+	podTenantB := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: tenant-b\nspec:\n  vcpu: 1\n  memory_mib: 512\n  image_ref: nginx:1.25\n")
+	vmProdExp := []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm-a\n  namespace: prod-core\n  annotations:\n    ark.cloud/resource-id: shared-wl\nspec:\n  vcpu: 2\n  memory_mib: 2048\n  image_ref: ubuntu:24.04\n")
+	podTenantBExp := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-b\n  namespace: tenant-b\n  annotations:\n    ark.cloud/resource-id: shared-wl\nspec:\n  vcpu: 1\n  memory_mib: 512\n  image_ref: nginx:1.25\n")
+
+	for _, tc := range []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{
+			name: "duplicate vpc name fallback across tenants",
+			files: map[string][]byte{
+				"tenants/prod-core/vpc/priv/manifest.yaml": vpcProdPriv,
+				"tenants/tenant-b/vpc/priv/manifest.yaml":  vpcTenantBPriv,
+			},
+		},
+		{
+			name: "duplicate vpc explicit resource-id",
+			files: map[string][]byte{
+				"tenants/prod-core/vpc/vpc-a/manifest.yaml": vpcProdExpID,
+				"tenants/tenant-b/vpc/vpc-b/manifest.yaml":  vpcTenantBExpID,
+			},
+		},
+		{
+			name: "duplicate subnet name and explicit resource-id",
+			files: map[string][]byte{
+				"tenants/prod-core/subnet/priv/manifest.yaml": subProd,
+				"tenants/tenant-b/subnet/sub-b/manifest.yaml": subTenantB,
+			},
+		},
+		{
+			name: "duplicate volume across Volume and PVC",
+			files: map[string][]byte{
+				"tenants/prod-core/volume/priv/manifest.yaml": volProd,
+				"tenants/tenant-b/volume/pvc-b/manifest.yaml": pvcTenantB,
+			},
+		},
+		{
+			name: "duplicate workload across VM and Pod name fallback",
+			files: map[string][]byte{
+				"tenants/prod-core/virtual-machine/priv/manifest.yaml": vmProd,
+				"tenants/tenant-b/pod/priv/manifest.yaml":              podTenantB,
+			},
+		},
+		{
+			name: "duplicate workload across VM and Pod explicit resource-id",
+			files: map[string][]byte{
+				"tenants/prod-core/virtual-machine/vm-a/manifest.yaml": vmProdExp,
+				"tenants/tenant-b/pod/pod-b/manifest.yaml":             podTenantBExp,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateTreeTenantOwnership(tc.files)
+			if err == nil || !strings.Contains(err.Error(), "duplicate") {
+				t.Fatalf("%s: expected duplicate error, got %v", tc.name, err)
+			}
+		})
+	}
+
+	if err := ValidateTreeTenantOwnership(map[string][]byte{
+		"tenants/prod-core/vpc/priv/manifest.yaml":             vpcProdPriv,
+		"tenants/prod-core/subnet/priv/manifest.yaml":          subProd,
+		"tenants/prod-core/volume/priv/manifest.yaml":          volProd,
+		"tenants/prod-core/virtual-machine/priv/manifest.yaml": vmProd,
+	}); err != nil {
+		t.Fatalf("expected same id across distinct resource sets allowed, got %v", err)
+	}
+}
