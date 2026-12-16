@@ -209,4 +209,75 @@ func TestHandlePodUpsertAggregatesContainerRequestsOverArkAnnotations(t *testing
 	if wNative.Spec.MemoryMib != 320 {
 		t.Fatalf("native sidecar MemoryMib = %d, want 320", wNative.Spec.MemoryMib)
 	}
+
+	buildOrderedSidecarPod := func(name string, sidecarFirst bool) *unstructured.Unstructured {
+		sidecarInit := map[string]any{
+			"name":          "envoy-sidecar",
+			"image":         "envoy:1.30",
+			"restartPolicy": "Always",
+			"resources": map[string]any{
+				"requests": map[string]any{"cpu": "250m", "memory": "64Mi"},
+			},
+		}
+		bigInit := map[string]any{
+			"name":          "init-big",
+			"image":         "busybox:1.36",
+			"restartPolicy": "OnFailure",
+			"resources": map[string]any{
+				"requests": map[string]any{"cpu": "2000m", "memory": "512Mi"},
+			},
+		}
+		inits := []any{bigInit, sidecarInit}
+		if sidecarFirst {
+			inits = []any{sidecarInit, bigInit}
+		}
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": "prod-core",
+			},
+			"spec": map[string]any{
+				"initContainers": inits,
+				"containers": []any{
+					map[string]any{
+						"name":  "app",
+						"image": "nginx:1.27",
+						"resources": map[string]any{
+							"requests": map[string]any{"cpu": "1000m", "memory": "256Mi"},
+						},
+					},
+				},
+			},
+		}}
+	}
+
+	storeSidecarBeforeInit := cache.NewStore(false)
+	syncerSidecarBeforeInit := NewClusterSyncer(nil, storeSidecarBeforeInit, "")
+	syncerSidecarBeforeInit.HandlePodUpsert(buildOrderedSidecarPod("pod-sidecar-before-init", true))
+	wBefore, ok := storeSidecarBeforeInit.GetWorkload("prod-core", "pod-sidecar-before-init")
+	if !ok || wBefore.Spec == nil {
+		t.Fatalf("expected pod-sidecar-before-init in store, got ok=%v", ok)
+	}
+	if gotMilli := storeSidecarBeforeInit.WorkloadCPUMilli(wBefore); gotMilli != 2250 {
+		t.Fatalf("sidecar before regular init WorkloadCPUMilli = %d, want 2250", gotMilli)
+	}
+	if wBefore.Spec.MemoryMib != 576 {
+		t.Fatalf("sidecar before regular init MemoryMib = %d, want 576", wBefore.Spec.MemoryMib)
+	}
+
+	storeInitBeforeSidecar := cache.NewStore(false)
+	syncerInitBeforeSidecar := NewClusterSyncer(nil, storeInitBeforeSidecar, "")
+	syncerInitBeforeSidecar.HandlePodUpsert(buildOrderedSidecarPod("pod-init-before-sidecar", false))
+	wAfter, ok := storeInitBeforeSidecar.GetWorkload("prod-core", "pod-init-before-sidecar")
+	if !ok || wAfter.Spec == nil {
+		t.Fatalf("expected pod-init-before-sidecar in store, got ok=%v", ok)
+	}
+	if gotMilli := storeInitBeforeSidecar.WorkloadCPUMilli(wAfter); gotMilli != 2000 {
+		t.Fatalf("regular init before sidecar WorkloadCPUMilli = %d, want 2000", gotMilli)
+	}
+	if wAfter.Spec.MemoryMib != 512 {
+		t.Fatalf("regular init before sidecar MemoryMib = %d, want 512", wAfter.Spec.MemoryMib)
+	}
 }

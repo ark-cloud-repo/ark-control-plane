@@ -484,6 +484,56 @@ func TestVirtualMachineBootOrderAndMultiNICProviderValidation(t *testing.T) {
 		t.Fatal("expected error when multiple bootable PVCs are specified")
 	}
 
+	vmNoImageDataPVC, err := BuildVirtualMachineYAML("prod-core", "vm-noimg-data", map[string]any{
+		"volumes": []any{
+			map[string]any{"volume_id": "data", "bootable": false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML omitted image + data PVC: %v", err)
+	}
+	var rawNoImgData map[string]any
+	if err := yaml.Unmarshal(vmNoImageDataPVC, &rawNoImgData); err != nil {
+		t.Fatalf("unmarshal vmNoImageDataPVC: %v", err)
+	}
+	tmplSpecNoImgData := rawNoImgData["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	disksNoImgData := tmplSpecNoImgData["domain"].(map[string]any)["devices"].(map[string]any)["disks"].([]any)
+	volsNoImgData := tmplSpecNoImgData["volumes"].([]any)
+	if len(disksNoImgData) != 2 || len(volsNoImgData) != 2 {
+		t.Fatalf("expected containerdisk + data PVC when image_ref omitted, got disks=%+v vols=%+v", disksNoImgData, volsNoImgData)
+	}
+	if disksNoImgData[0].(map[string]any)["name"] != "containerdisk" ||
+		disksNoImgData[0].(map[string]any)["bootOrder"] != 1 ||
+		disksNoImgData[1].(map[string]any)["bootOrder"] != 2 ||
+		volsNoImgData[0].(map[string]any)["containerDisk"].(map[string]any)["image"] != DefaultVMContainerDiskImage {
+		t.Fatalf("unexpected disks/vols for omitted image + data PVC: disks=%+v vols=%+v", disksNoImgData, volsNoImgData)
+	}
+
+	vmNoImageBootPVC, err := BuildVirtualMachineYAML("prod-core", "vm-noimg-boot", map[string]any{
+		"volumes": []any{
+			map[string]any{"volume_id": "os-only", "bootable": true},
+			map[string]any{"volume_id": "data-only", "bootable": false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML omitted image + boot PVC: %v", err)
+	}
+	var rawNoImgBoot map[string]any
+	if err := yaml.Unmarshal(vmNoImageBootPVC, &rawNoImgBoot); err != nil {
+		t.Fatalf("unmarshal vmNoImageBootPVC: %v", err)
+	}
+	tmplSpecNoImgBoot := rawNoImgBoot["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	disksNoImgBoot := tmplSpecNoImgBoot["domain"].(map[string]any)["devices"].(map[string]any)["disks"].([]any)
+	volsNoImgBoot := tmplSpecNoImgBoot["volumes"].([]any)
+	if len(disksNoImgBoot) != 2 || len(volsNoImgBoot) != 2 {
+		t.Fatalf("expected only PVCs without containerdisk when image_ref omitted and bootable PVC present, got disks=%+v vols=%+v", disksNoImgBoot, volsNoImgBoot)
+	}
+	if disksNoImgBoot[0].(map[string]any)["name"] == "containerdisk" ||
+		disksNoImgBoot[0].(map[string]any)["bootOrder"] != 1 ||
+		disksNoImgBoot[1].(map[string]any)["bootOrder"] != 2 {
+		t.Fatalf("expected boot PVC=1 and data PVC=2 without containerdisk, got disks=%+v", disksNoImgBoot)
+	}
+
 	dupProviderNICs := map[string]any{
 		"nics": []any{
 			map[string]any{"nic_name": "eth0", "subnet_id": "a", "ip_address": "10.0.1.2"},

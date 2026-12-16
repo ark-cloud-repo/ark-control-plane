@@ -204,6 +204,27 @@ func TenantFromManifestPath(p string) (string, bool) {
 	return "", false
 }
 
+func ValidateTreeTenantOwnership(files map[string][]byte) error {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		if strings.HasSuffix(p, "/manifest.yaml") {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		doc, err := ParseManifest(files[p])
+		if err != nil {
+			continue
+		}
+		pathTenant, _ := TenantFromManifestPath(p)
+		if _, err := doc.ResolveOwnedTenant(pathTenant); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	return nil
+}
+
 func ParseVolumeAccessMode(raw string) arkv1.VolumeAccessMode {
 	norm, _ := normalizeAccessMode(raw)
 	if norm == "RWX" {
@@ -576,11 +597,9 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 
 	var disks []any
 	var vmVolumes []any
-	hasPVC := false
 	bootableCount := 0
 	for _, v := range vols {
 		if strings.TrimSpace(stringVal(v, "volume_id")) != "" {
-			hasPVC = true
 			if boolValAny(v["bootable"]) {
 				bootableCount++
 			}
@@ -589,7 +608,7 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	if bootableCount > 1 {
 		return nil, fmt.Errorf("at most one bootable volume is allowed, got %d", bootableCount)
 	}
-	hasContainerDisk := imgRef != "" || !hasPVC
+	hasContainerDisk := imgRef != "" || bootableCount == 0
 	nextBootOrder := 1
 	if hasContainerDisk && bootableCount > 0 {
 		nextBootOrder = 3

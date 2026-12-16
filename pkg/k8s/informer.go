@@ -801,6 +801,8 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		}
 	}
 	if initContainers, ok, _ := unstructured.NestedSlice(u.Object, "spec", "initContainers"); ok && len(initContainers) > 0 {
+		var restartableInitCPU int64
+		var restartableInitMem uint64
 		var maxInitCPU int64
 		var maxInitMem uint64
 		for _, item := range initContainers {
@@ -810,22 +812,29 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 			}
 			restartPolicy, _, _ := unstructured.NestedString(c, "restartPolicy")
 			isSidecar := strings.EqualFold(strings.TrimSpace(restartPolicy), "Always")
+			var cCPU int64
 			if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
 				if q, err := resource.ParseQuantity(strings.TrimSpace(cpuStr)); err == nil && q.MilliValue() > 0 {
-					if isSidecar {
-						observedMilliCPU += q.MilliValue()
-					} else if q.MilliValue() > maxInitCPU {
-						maxInitCPU = q.MilliValue()
-					}
+					cCPU = q.MilliValue()
 				}
 			}
+			var cMem uint64
 			if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok && strings.TrimSpace(memStr) != "" {
-				if m := parseMemoryMiB(memStr); m > 0 {
-					if isSidecar {
-						observedMemMiB += m
-					} else if m > maxInitMem {
-						maxInitMem = m
-					}
+				cMem = parseMemoryMiB(memStr)
+			}
+			if isSidecar {
+				observedMilliCPU += cCPU
+				observedMemMiB += cMem
+				restartableInitCPU += cCPU
+				restartableInitMem += cMem
+			} else {
+				stageCPU := cCPU + restartableInitCPU
+				if stageCPU > maxInitCPU {
+					maxInitCPU = stageCPU
+				}
+				stageMem := cMem + restartableInitMem
+				if stageMem > maxInitMem {
+					maxInitMem = stageMem
 				}
 			}
 		}

@@ -169,6 +169,128 @@ func TestServerTransactionsAndRollback(t *testing.T) {
 	}
 }
 
+func TestExecuteRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(false)
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	upg := upgrade.NewManager(store, eng, nil)
+	proxy := consoleproxy.NewProxy([]byte("test-secret-key-for-ark-console"), store, nil)
+	srv := NewServer(store, eng, val, upg, proxy)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	manifestPath := "tenants/prod-core/vpc/priv/manifest.yaml"
+	badOwnerYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: tenant-b\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	goodOwnerYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+
+	ev1, rev1, err := eng.CommitBundle(
+		ctx,
+		"admin@ark",
+		"127.0.0.1",
+		"prod-core",
+		"Create priv with mismatched tenant",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+		nil,
+		[]gitengine.BundleOp{{Path: manifestPath, Content: badOwnerYAML}},
+	)
+	if err != nil {
+		t.Fatalf("CommitBundle 1: %v", err)
+	}
+	store.RecordActivity(ev1)
+	if rev1 == nil || rev1.Id == "" {
+		t.Fatalf("expected rev1 from CommitBundle")
+	}
+
+	ev2, rev2, _, err := eng.CommitWithLeaseCheck(
+		ctx,
+		"admin@ark",
+		"127.0.0.1",
+		"prod-core",
+		rev1.Id,
+		"Fix priv tenant ownership",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+		nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{
+				Ops:            []gitengine.BundleOp{{Path: manifestPath, Content: goodOwnerYAML}},
+				PendingBatchID: "batch-pending-1",
+				PendingBatch:   json.RawMessage(`{"batch_id":"batch-pending-1"}`),
+			}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("CommitWithLeaseCheck 2: %v", err)
+	}
+	treeBefore, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles before: %v", err)
+	}
+	if err := store.SyncFromGitTree(treeBefore, rev2); err != nil {
+		t.Fatalf("SyncFromGitTree: %v", err)
+	}
+	store.RecordActivity(ev2)
+
+	headBefore, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision before: %v", err)
+	}
+	pendingBefore, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(pendingBefore) != 1 {
+		t.Fatalf("ListUnsettledPendingBatches before = %+v, err=%v", pendingBefore, err)
+	}
+	actsBefore := store.ListActivities("", "", 0, 100)
+
+	actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+	_, rbErr := actClient.ExecuteRollback(ctx, connect.NewRequest(&arkv1.ExecuteRollbackRequest{
+		TenantId:   "prod-core",
+		ActivityId: ev2.Id,
+	}))
+	if rbErr == nil || connect.CodeOf(rbErr) != connect.CodeInternal {
+		t.Fatalf("expected CodeInternal on ownership-mismatched rollback, got %v", rbErr)
+	}
+
+	headAfter, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision after: %v", err)
+	}
+	if headAfter != headBefore {
+		t.Fatalf("ExecuteRollback moved Git HEAD on rejected rollback: before=%s after=%s", headBefore, headAfter)
+	}
+	treeAfter, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatalf("CurrentTreeFiles after: %v", err)
+	}
+	if len(treeAfter) != len(treeBefore) {
+		t.Fatalf("ExecuteRollback mutated Git tree file count: before=%d after=%d", len(treeBefore), len(treeAfter))
+	}
+	for k, v := range treeBefore {
+		if afterV, ok := treeAfter[k]; !ok || !bytes.Equal(v, afterV) {
+			t.Fatalf("ExecuteRollback mutated Git tree entry %q", k)
+		}
+	}
+	pendingAfter, err := eng.ListUnsettledPendingBatches()
+	if err != nil || len(pendingAfter) != 1 || pendingAfter[0].BatchID != "batch-pending-1" {
+		t.Fatalf("ExecuteRollback altered pending batches on rejected rollback: %+v, err=%v", pendingAfter, err)
+	}
+	if vpc, ok := store.GetVpc("prod-core", "priv"); !ok || vpc.TenantId != "prod-core" {
+		t.Fatalf("expected prod-core priv VPC preserved in cache, got ok=%v vpc=%+v", ok, vpc)
+	}
+	if _, leaked := store.GetVpc("tenant-b", "priv"); leaked {
+		t.Fatal("rejected rollback leaked tenant-b VPC into cache")
+	}
+	if actsAfter := store.ListActivities("", "", 0, 100); len(actsAfter) != len(actsBefore) {
+		t.Fatalf("ExecuteRollback recorded activity on rejected rollback: before=%d after=%d", len(actsBefore), len(actsAfter))
+	}
+}
+
 func TestServerNodeUpgradeGate(t *testing.T) {
 	ts, _, upg := newTestHarness(t)
 	ctx := context.Background()

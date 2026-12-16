@@ -1653,13 +1653,10 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		if err != nil {
 			continue
 		}
-		tenant := doc.EffectiveTenant()
-		if pathTenant, ok := adapters.TenantFromManifestPath(p); ok {
-			resolved, err := doc.ResolveOwnedTenant(pathTenant)
-			if err != nil {
-				return err
-			}
-			tenant = resolved
+		pathTenant, _ := adapters.TenantFromManifestPath(p)
+		tenant, err := doc.ResolveOwnedTenant(pathTenant)
+		if err != nil {
+			return err
 		}
 		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
 		if id == "" {

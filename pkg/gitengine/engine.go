@@ -774,6 +774,9 @@ func (e *Engine) RollbackToBefore(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := adapters.ValidateTreeTenantOwnership(dstFiles); err != nil {
+		return nil, nil, nil, err
+	}
 
 	teardown, restore := describeTreeEffects(curFiles, dstFiles, parentHash.String())
 	var deltas []*arkv1.FieldDelta
@@ -839,6 +842,9 @@ func (e *Engine) RestoreToRevision(
 	}
 	dstFiles, err := readTreeFiles(targetCommit)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := adapters.ValidateTreeTenantOwnership(dstFiles); err != nil {
 		return nil, nil, nil, err
 	}
 	if len(actions) == 0 {
