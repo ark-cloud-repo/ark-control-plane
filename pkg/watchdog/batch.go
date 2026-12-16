@@ -338,9 +338,9 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 	}
 
 	type batchCommitRef struct {
-		batchID   string
-		revID     string
-		preRevID  string
+		batchID  string
+		revID    string
+		preRevID string
 	}
 	descendantOfRec := make(map[string]bool)
 	for {
@@ -998,6 +998,13 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 		if len(m.PriorYAML) == 0 {
 			return "", fmt.Errorf("missing prior manifest snapshot for %s/%s", adapters.KindDisplayName(m.Kind), m.Name)
 		}
+		priorDoc, parseErr := adapters.ParseManifest(m.PriorYAML)
+		if parseErr != nil {
+			return "", parseErr
+		}
+		if _, ownerErr := priorDoc.ResolveOwnedTenantForKind(tenant, m.Kind); ownerErr != nil {
+			return "", ownerErr
+		}
 		bundleOps = append(bundleOps, gitengine.BundleOp{Path: p, Content: m.PriorYAML})
 		actions = append(actions, &arkv1.ActionItem{
 			ActionType: arkv1.ActionType_ACTION_TYPE_AUTO_REVERT,
@@ -1062,7 +1069,9 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 		}
 		rollbackRev = rev.Id
 		if b.store != nil {
-			b.applyRollbackMembersToStore(rec, rev)
+			if storeErr := b.applyRollbackMembersToStore(rec, rev); storeErr != nil {
+				return "", storeErr
+			}
 			b.store.RecordActivity(ev)
 		}
 	}
@@ -1305,12 +1314,47 @@ func (b *BatchWatchdog) releaseMemberUnusedNewIPsLocked(m BatchMember) {
 	}
 }
 
-func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev *arkv1.RevisionRef) {
+func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev *arkv1.RevisionRef) error {
 	if b.store == nil {
-		return
+		return nil
 	}
+	type preparedRollbackMember struct {
+		member          BatchMember
+		tenant          string
+		effectiveTenant string
+		doc             *adapters.ManifestDocument
+	}
+	prepared := make([]preparedRollbackMember, 0, len(rec.Members))
 	for _, m := range rec.Members {
 		tenant := adapters.NormalizeTenant(m.TenantID)
+		if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+			prepared = append(prepared, preparedRollbackMember{member: m, tenant: tenant})
+			continue
+		}
+		if len(m.PriorYAML) == 0 {
+			continue
+		}
+		if m.Kind == arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED {
+			return fmt.Errorf("rollback member %q has unspecified resource kind", m.Name)
+		}
+		doc, err := adapters.ParseManifest(m.PriorYAML)
+		if err != nil {
+			return err
+		}
+		effectiveTenant, err := doc.ResolveOwnedTenantForKind(tenant, m.Kind)
+		if err != nil {
+			return err
+		}
+		prepared = append(prepared, preparedRollbackMember{
+			member:          m,
+			tenant:          tenant,
+			effectiveTenant: effectiveTenant,
+			doc:             doc,
+		})
+	}
+	for _, item := range prepared {
+		m := item.member
+		tenant := item.tenant
 		if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
 			switch m.Kind {
 			case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
@@ -1332,25 +1376,20 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 			}
 			continue
 		}
-		if len(m.PriorYAML) == 0 {
-			continue
-		}
-		doc, err := adapters.ParseManifest(m.PriorYAML)
-		if err != nil {
-			continue
-		}
+		doc := item.doc
+		effectiveTenant := item.effectiveTenant
 		switch doc.Kind {
 		case "VirtualMachine", "Pod":
 			var prev *arkv1.Workload
-			if cur, ok := b.store.GetWorkload(tenant, m.Name); ok {
+			if cur, ok := b.store.GetWorkload(effectiveTenant, m.Name); ok {
 				prev = cur
 			}
-			w := cache.WorkloadFromDocument(doc, m.Name, prev, rev)
+			w := cache.WorkloadFromDocumentWithTenant(doc, m.Name, effectiveTenant, prev, rev)
 			b.store.UpsertWorkload(w)
 		case "Vpc":
 			b.store.UpsertVpc(&arkv1.Vpc{
 				Id:         m.Name,
-				TenantId:   tenant,
+				TenantId:   effectiveTenant,
 				Name:       m.Name,
 				CidrBlock:  strSpecVal(doc.Spec["cidr_block"]),
 				RouterName: strSpecVal(doc.Spec["router_name"]),
@@ -1363,7 +1402,7 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 			vpcID := strSpecVal(doc.Spec["vpc_id"])
 			b.store.UpsertSubnet(&arkv1.Subnet{
 				Id:          m.Name,
-				TenantId:    tenant,
+				TenantId:    effectiveTenant,
 				VpcId:       vpcID,
 				Name:        m.Name,
 				CidrBlock:   strSpecVal(doc.Spec["cidr_block"]),
@@ -1375,14 +1414,11 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 				Synced:      true,
 				Relations:   &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: m.Name},
 			})
-		case "Volume":
-			accessMode := arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO
-			if strings.EqualFold(strSpecVal(doc.Spec["access_mode"]), "RWX") || strings.EqualFold(strSpecVal(doc.Spec["access_mode"]), "VOLUME_ACCESS_MODE_RWX") {
-				accessMode = arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
-			}
+		case "Volume", "PersistentVolumeClaim":
+			accessMode := adapters.ParseVolumeAccessMode(strSpecVal(doc.Spec["access_mode"]))
 			b.store.UpsertVolume(&arkv1.Volume{
 				Id:                m.Name,
-				TenantId:          tenant,
+				TenantId:          effectiveTenant,
 				Name:              m.Name,
 				PoolName:          strSpecVal(doc.Spec["pool_name"]),
 				SizeGib:           uint64(intSpecVal(doc.Spec["size_gib"])),
@@ -1390,8 +1426,17 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 				Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
 				ImportProgressPct: 100,
 			})
+		case "FloatingIP", "IP":
+			if fip := strSpecVal(doc.Spec["floating_ip"]); fip != "" {
+				owner := strSpecVal(doc.Spec["workload_id"])
+				if owner == "" {
+					owner = m.Name
+				}
+				_ = b.store.ReserveIP(fip, owner)
+			}
 		}
 	}
+	return nil
 }
 
 func memberNewIPs(m BatchMember) []string {

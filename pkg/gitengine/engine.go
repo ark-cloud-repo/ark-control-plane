@@ -774,6 +774,9 @@ func (e *Engine) RollbackToBefore(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := adapters.ValidateTreeTenantOwnership(dstFiles); err != nil {
+		return nil, nil, nil, err
+	}
 
 	teardown, restore := describeTreeEffects(curFiles, dstFiles, parentHash.String())
 	var deltas []*arkv1.FieldDelta
@@ -839,6 +842,9 @@ func (e *Engine) RestoreToRevision(
 	}
 	dstFiles, err := readTreeFiles(targetCommit)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := adapters.ValidateTreeTenantOwnership(dstFiles); err != nil {
 		return nil, nil, nil, err
 	}
 	if len(actions) == 0 {
@@ -911,7 +917,7 @@ func (e *Engine) GetRevisionSnapshot(tenant, revID string) (string, []*arkv1.Res
 			id = doc.Metadata.Name
 		}
 		entries = append(entries, &arkv1.ResourceStateEntry{
-			Kind:      doc.Kind,
+			Kind:      adapters.KindDisplayName(adapters.KindFromDir(parts[2])),
 			Id:        id,
 			Name:      doc.Metadata.Name,
 			Relations: adapters.ExtractRelations(doc),
@@ -1296,6 +1302,9 @@ func describeTreeEffects(curFiles, dstFiles map[string][]byte, targetRev string)
 	}
 	sort.Strings(sorted)
 	for _, p := range sorted {
+		if strings.HasSuffix(p, "/.gitkeep") || p == "tenants/.gitkeep" || strings.HasSuffix(p, "/namespace.yaml") {
+			continue
+		}
 		curBytes, inCur := curFiles[p]
 		dstBytes, inDst := dstFiles[p]
 		label := resourceLabelFromPath(p, curBytes, dstBytes)
