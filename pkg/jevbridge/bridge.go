@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,6 +29,7 @@ var (
 	ErrBlockedResource   = errors.New("resource kind is blocked from AI intent compilation")
 	ErrTooManyOperations = errors.New("intent exceeds max 16 operations")
 	ErrInvalidIntent     = errors.New("invalid intent reference or update target")
+	errMCPFallback       = errors.New("ai-jev-mcp unavailable")
 	reDNS1123            = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	reNamed              = regexp.MustCompile(`(?i)\b(?:named|called|name)\s+([a-z0-9][a-z0-9-]{0,62})`)
 	reTarget             = regexp.MustCompile(`(?i)\b(?:vm|virtual\s*machine|pod|vpc|subnet|volume|disk|floating\s*ip|fip)\s+([a-z0-9][a-z0-9-]{0,62})`)
@@ -224,10 +228,73 @@ func NewClientWithToken(endpoint, token string) *Client {
 		trimmed = strings.TrimRight(trimmed, "/") + "/mcp"
 	}
 	return &Client{
-		endpoint:   trimmed,
-		authToken:  strings.TrimSpace(token),
-		httpClient: &http.Client{Timeout: defaultTimeout},
+		endpoint:  trimmed,
+		authToken: strings.TrimSpace(token),
+		httpClient: &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
+}
+
+func validateMCPEndpoint(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid ai-jev-mcp endpoint: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid ai-jev-mcp endpoint scheme %q", parsed.Scheme)
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("invalid ai-jev-mcp endpoint: missing host")
+	}
+	if port := parsed.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid ai-jev-mcp endpoint port %q", port)
+		}
+	}
+	return nil
+}
+
+func isMCPTransportOutage(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func decodeStrictSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return fmt.Errorf("unexpected trailing data: %w", err)
+	}
+	return nil
 }
 
 func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
@@ -328,6 +395,11 @@ func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
 }
 
 func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt string) (*CompileResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	trimmed := strings.TrimSpace(prompt)
 	if trimmed == "" {
 		return nil, ErrEmptyPrompt
@@ -339,14 +411,24 @@ func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt
 	if c != nil && c.endpoint != "" {
 		res, err := c.callMCP(ctx, store, normTenant, trimmed, tctx)
 		if err == nil {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+			}
 			return res, nil
 		}
-		if errors.Is(err, ErrBlockedResource) || errors.Is(err, ErrTooManyOperations) {
+		if !errors.Is(err, errMCPFallback) || (ctx != nil && ctx.Err() != nil) {
 			return nil, err
 		}
 		fallbackReason = err.Error()
 	}
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return compileDeterministic(store, normTenant, trimmed, tctx, fallbackReason)
 }
 
@@ -357,6 +439,9 @@ func (c *Client) callMCP(
 	prompt string,
 	tctx *TenantContext,
 ) (*CompileResult, error) {
+	if err := validateMCPEndpoint(c.endpoint); err != nil {
+		return nil, err
+	}
 	rpcBody := mcpRPCRequest{
 		JSONRPC: "2.0",
 		ID:      1,
@@ -383,21 +468,47 @@ func (c *Client) callMCP(
 		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
 
-	httpResp, err := c.httpClient.Do(httpReq)
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
+		if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		if isMCPTransportOutage(err) {
+			return nil, fmt.Errorf("%w: %v", errMCPFallback, err)
+		}
 		return nil, err
 	}
 	defer httpResp.Body.Close()
 
+	if httpResp.StatusCode >= 500 && httpResp.StatusCode <= 599 {
+		return nil, fmt.Errorf("%w: ai-jev-mcp returned HTTP %d", errMCPFallback, httpResp.StatusCode)
+	}
+	if httpResp.StatusCode == http.StatusBadRequest ||
+		httpResp.StatusCode == http.StatusRequestEntityTooLarge ||
+		httpResp.StatusCode == http.StatusUnprocessableEntity {
+		return nil, fmt.Errorf("%w: ai-jev-mcp returned HTTP %d", ErrInvalidIntent, httpResp.StatusCode)
+	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		return nil, fmt.Errorf("ai-jev-mcp returned HTTP %d", httpResp.StatusCode)
 	}
 
 	var rpcResp mcpRPCResponse
-	if err := json.NewDecoder(httpResp.Body).Decode(&rpcResp); err != nil {
+	if err := decodeStrictSingleJSON(httpResp.Body, &rpcResp); err != nil {
 		return nil, fmt.Errorf("decode ai-jev-mcp rpc: %w", err)
 	}
 	if rpcResp.Error != nil {
+		if rpcResp.Error.Code == -32602 {
+			return nil, fmt.Errorf("%w: ai-jev-mcp rpc error %d: %s", ErrInvalidIntent, rpcResp.Error.Code, rpcResp.Error.Message)
+		}
 		return nil, fmt.Errorf("ai-jev-mcp rpc error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 	if rpcResp.Result == nil {
@@ -408,7 +519,7 @@ func (c *Client) callMCP(
 		if len(rpcResp.Result.Content) > 0 && rpcResp.Result.Content[0].Text != "" {
 			msg = rpcResp.Result.Content[0].Text
 		}
-		return nil, errors.New(msg)
+		return nil, fmt.Errorf("%w: %s", ErrInvalidIntent, msg)
 	}
 
 	rawPayload := rpcResp.Result.StructuredContent
@@ -420,7 +531,7 @@ func (c *Client) callMCP(
 		return nil, fmt.Errorf("decode structured blueprint: %w", err)
 	}
 	if len(payload.Operations) == 0 {
-		return nil, errors.New("ai-jev-mcp produced zero operations")
+		return nil, fmt.Errorf("%w: ai-jev-mcp produced zero operations", ErrInvalidIntent)
 	}
 	if len(payload.Operations) > maxIntentOps {
 		return nil, ErrTooManyOperations
@@ -437,15 +548,15 @@ func (c *Client) callMCP(
 	for i, item := range payload.Operations {
 		action, err := parseAction(item.Action)
 		if err != nil {
-			return nil, fmt.Errorf("operation[%d]: %w", i, err)
+			return nil, fmt.Errorf("%w: operation[%d]: %v", ErrInvalidIntent, i, err)
 		}
 		kind, err := parseAllowedKind(item.Kind)
 		if err != nil {
-			return nil, fmt.Errorf("operation[%d]: %w", i, err)
+			return nil, fmt.Errorf("%w: operation[%d]: %v", ErrInvalidIntent, i, err)
 		}
 		target := strings.ToLower(strings.TrimSpace(item.TargetName))
 		if !reDNS1123.MatchString(target) {
-			return nil, fmt.Errorf("operation[%d]: invalid target_name %q", i, item.TargetName)
+			return nil, fmt.Errorf("%w: operation[%d]: invalid target_name %q", ErrInvalidIntent, i, item.TargetName)
 		}
 		opID := strings.TrimSpace(item.OperationID)
 		if opID == "" {
@@ -1004,7 +1115,6 @@ func compileClause(
 			spec["vcpu"] = vcpu
 			spec["memory_mib"] = memMiB
 			spec["image_ref"] = imageRef
-			spec["node_name"] = "ark-node-01"
 			spec["nics"] = []any{
 				map[string]any{
 					"nic_name":   "eth0",
@@ -1208,9 +1318,6 @@ func buildUpdateSpec(
 
 func workloadContextToMap(wl *WorkloadContext) map[string]any {
 	nodeName := wl.NodeName
-	if nodeName == "" {
-		nodeName = "ark-node-01"
-	}
 	nics := make([]any, 0, len(wl.NICs))
 	for _, n := range wl.NICs {
 		entry := map[string]any{
@@ -1236,8 +1343,10 @@ func workloadContextToMap(wl *WorkloadContext) map[string]any {
 		"vcpu":       int64(wl.VCPU),
 		"memory_mib": int64(wl.MemoryMiB),
 		"image_ref":  wl.ImageRef,
-		"node_name":  nodeName,
 		"nics":       nics,
+	}
+	if nodeName != "" {
+		out["node_name"] = nodeName
 	}
 	if wl.GPUProfile != "" {
 		out["gpu_profile"] = wl.GPUProfile

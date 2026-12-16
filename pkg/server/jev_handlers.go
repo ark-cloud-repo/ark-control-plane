@@ -13,10 +13,20 @@ import (
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 )
 
+func contextConnectError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return connect.NewError(connect.CodeDeadlineExceeded, err)
+	}
+	return connect.NewError(connect.CodeCanceled, err)
+}
+
 func (s *services) CompileIntent(
 	ctx context.Context,
 	req *connect.Request[arkv1.CompileIntentRequest],
 ) (*connect.Response[arkv1.CompileIntentResponse], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, contextConnectError(err)
+	}
 	prompt := strings.TrimSpace(req.Msg.Prompt)
 	if prompt == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, jevbridge.ErrEmptyPrompt)
@@ -39,6 +49,12 @@ func (s *services) CompileIntent(
 
 	compiled, err := bridge.Compile(ctx, s.store, tenant, prompt)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, connect.NewError(connect.CodeCanceled, err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, err)
+		}
 		if errors.Is(err, jevbridge.ErrEmptyPrompt) ||
 			errors.Is(err, jevbridge.ErrBlockedResource) ||
 			errors.Is(err, jevbridge.ErrTooManyOperations) ||
@@ -94,6 +110,10 @@ func (s *services) CompileIntent(
 	preview.AutoCommit = false
 	preview.RequiresConfirmation = true
 	preview.HeadRevisionId = headBeforeRead
+
+	if err := ctx.Err(); err != nil {
+		return nil, contextConnectError(err)
+	}
 
 	id := auth.FromContext(ctx)
 	if s.ghostDrafts != nil {
