@@ -1804,3 +1804,173 @@ func TestPhase5CompileIntentRejectsMCPFailuresWithoutDraftFallback(t *testing.T)
 		t.Fatalf("canceled CompileIntent registered unexpected ghost drafts (%d, %d)", drafts, digests)
 	}
 }
+
+func TestPhase5CompileIntentRejectsRedirectInvalidEndpointCorruptedBodyAndDirectCancel(t *testing.T) {
+	ctx := context.Background()
+
+	var redirectHits atomic.Int32
+	srvRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		w.Header().Set("Location", "/mcp")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer srvRedirect.Close()
+	srvR, tsR, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient(srvRedirect.URL)
+	})
+	respR, errR := arkv1connect.NewIntentServiceClient(tsR.Client(), tsR.URL).CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errR == nil || connect.CodeOf(errR) != connect.CodeInternal || respR != nil {
+		t.Fatalf("307 redirect: expected CodeInternal and nil resp, got resp=%+v err=%v", respR, errR)
+	}
+	if redirectHits.Load() != 1 {
+		t.Fatalf("307 redirect: expected 1 hit, got %d", redirectHits.Load())
+	}
+	if drafts, digests := srvR.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("307 redirect registered unexpected ghost drafts (%d, %d)", drafts, digests)
+	}
+
+	srvBadURL, tsBadURL, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient("htps://jev.local")
+	})
+	respBadURL, errBadURL := arkv1connect.NewIntentServiceClient(tsBadURL.Client(), tsBadURL.URL).CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errBadURL == nil || connect.CodeOf(errBadURL) != connect.CodeInternal || respBadURL != nil {
+		t.Fatalf("typo scheme: expected CodeInternal and nil resp, got resp=%+v err=%v", respBadURL, errBadURL)
+	}
+	if drafts, digests := srvBadURL.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("typo scheme registered unexpected ghost drafts (%d, %d)", drafts, digests)
+	}
+
+	const validDeleteBody = `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[{"operation_id":"op-1","action":"OPERATION_ACTION_DELETE","kind":"RESOURCE_KIND_VIRTUAL_MACHINE","target_name":"api-gateway-01"}]}}}`
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "valid json + broken", body: validDeleteBody + "broken"},
+		{name: "valid json + extra object", body: validDeleteBody + `{"extra":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer mcpSrv.Close()
+			srv, ts, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+				o.JevBridge = jevbridge.NewClient(mcpSrv.URL)
+			})
+			resp, err := arkv1connect.NewIntentServiceClient(ts.Client(), ts.URL).CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+				TenantId: "prod-core",
+				Prompt:   "delete vm api-gateway-01",
+			}))
+			if err == nil || connect.CodeOf(err) != connect.CodeInternal || resp != nil {
+				t.Fatalf("%s: expected CodeInternal and nil resp, got resp=%+v err=%v", tc.name, resp, err)
+			}
+			if drafts, digests := srv.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+				t.Fatalf("%s: expected 0 ghost drafts, got (%d, %d)", tc.name, drafts, digests)
+			}
+		})
+	}
+
+	mcpWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(validDeleteBody + "\n  "))
+	}))
+	defer mcpWS.Close()
+	srvWS, tsWS, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient(mcpWS.URL)
+	})
+	respWS, errWS := arkv1connect.NewIntentServiceClient(tsWS.Client(), tsWS.URL).CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errWS != nil || respWS.Msg.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_GEMINI || !respWS.Msg.GetValidation().GetValid() {
+		t.Fatalf("trailing whitespace: expected GEMINI valid, got resp=%+v err=%v", respWS, errWS)
+	}
+	if drafts, digests := srvWS.ghostDrafts.Stats(); drafts != 1 || digests != 1 {
+		t.Fatalf("trailing whitespace: expected (1, 1) drafts/digests, got (%d, %d)", drafts, digests)
+	}
+
+	srvDirect, _, storeDirect, engDirect := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient("")
+	})
+	directSvc := &services{
+		store:       storeDirect,
+		engine:      engDirect,
+		validator:   srvDirect.validator,
+		jevBridge:   jevbridge.NewClient(""),
+		ghostDrafts: srvDirect.ghostDrafts,
+	}
+	canceledDirect, cancelDirect := context.WithCancel(ctx)
+	cancelDirect()
+	respDirectCancel, errDirectCancel := directSvc.CompileIntent(canceledDirect, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errDirectCancel == nil || connect.CodeOf(errDirectCancel) != connect.CodeCanceled || respDirectCancel != nil {
+		t.Fatalf("direct canceled empty endpoint: expected CodeCanceled, got resp=%+v err=%v", respDirectCancel, errDirectCancel)
+	}
+	if drafts, digests := srvDirect.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("direct canceled empty endpoint registered drafts (%d, %d)", drafts, digests)
+	}
+
+	expiredDirect, expireDirect := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expireDirect()
+	respDirectDeadline, errDirectDeadline := directSvc.CompileIntent(expiredDirect, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errDirectDeadline == nil || connect.CodeOf(errDirectDeadline) != connect.CodeDeadlineExceeded || respDirectDeadline != nil {
+		t.Fatalf("direct deadline empty endpoint: expected CodeDeadlineExceeded, got resp=%+v err=%v", respDirectDeadline, errDirectDeadline)
+	}
+	if drafts, digests := srvDirect.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("direct deadline empty endpoint registered drafts (%d, %d)", drafts, digests)
+	}
+
+	midCtx, midCancel := context.WithCancel(ctx)
+	mcpMidCancel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(validDeleteBody))
+		midCancel()
+	}))
+	defer mcpMidCancel.Close()
+	srvMid, _, storeMid, engMid := newPhase5HarnessWithServer(t)
+	midSvc := &services{
+		store:       storeMid,
+		engine:      engMid,
+		validator:   srvMid.validator,
+		jevBridge:   jevbridge.NewClient(mcpMidCancel.URL),
+		ghostDrafts: srvMid.ghostDrafts,
+	}
+	respMid, errMid := midSvc.CompileIntent(midCtx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errMid == nil || connect.CodeOf(errMid) != connect.CodeCanceled || respMid != nil {
+		t.Fatalf("mid-flight cancel: expected CodeCanceled, got resp=%+v err=%v", respMid, errMid)
+	}
+	if drafts, digests := srvMid.ghostDrafts.Stats(); drafts != 0 || digests != 0 {
+		t.Fatalf("mid-flight cancel registered drafts (%d, %d)", drafts, digests)
+	}
+
+	mcpDead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := mcpDead.URL
+	mcpDead.Close()
+	srvDead, tsDead, _, _ := newPhase5HarnessWithServer(t, func(o *ServerOptions) {
+		o.JevBridge = jevbridge.NewClient(deadURL)
+	})
+	respDead, errDead := arkv1connect.NewIntentServiceClient(tsDead.Client(), tsDead.URL).CompileIntent(ctx, connect.NewRequest(&arkv1.CompileIntentRequest{
+		TenantId: "prod-core",
+		Prompt:   "delete vm api-gateway-01",
+	}))
+	if errDead != nil || respDead.Msg.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK || !respDead.Msg.GetValidation().GetValid() {
+		t.Fatalf("connection refused fallback: expected DETERMINISTIC_FALLBACK valid, got resp=%+v err=%v", respDead, errDead)
+	}
+	if drafts, digests := srvDead.ghostDrafts.Stats(); drafts != 1 || digests != 1 {
+		t.Fatalf("connection refused fallback: expected (1, 1) drafts/digests, got (%d, %d)", drafts, digests)
+	}
+}

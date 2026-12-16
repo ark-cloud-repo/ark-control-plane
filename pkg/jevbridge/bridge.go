@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -225,10 +228,73 @@ func NewClientWithToken(endpoint, token string) *Client {
 		trimmed = strings.TrimRight(trimmed, "/") + "/mcp"
 	}
 	return &Client{
-		endpoint:   trimmed,
-		authToken:  strings.TrimSpace(token),
-		httpClient: &http.Client{Timeout: defaultTimeout},
+		endpoint:  trimmed,
+		authToken: strings.TrimSpace(token),
+		httpClient: &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
+}
+
+func validateMCPEndpoint(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid ai-jev-mcp endpoint: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid ai-jev-mcp endpoint scheme %q", parsed.Scheme)
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
+		return errors.New("invalid ai-jev-mcp endpoint: missing host")
+	}
+	if port := parsed.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid ai-jev-mcp endpoint port %q", port)
+		}
+	}
+	return nil
+}
+
+func isMCPTransportOutage(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var addrErr *net.AddrError
+	if errors.As(err, &addrErr) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func decodeStrictSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON value")
+		}
+		return fmt.Errorf("unexpected trailing data: %w", err)
+	}
+	return nil
 }
 
 func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
@@ -329,6 +395,11 @@ func BuildTenantContext(store *cache.Store, tenant string) *TenantContext {
 }
 
 func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt string) (*CompileResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	trimmed := strings.TrimSpace(prompt)
 	if trimmed == "" {
 		return nil, ErrEmptyPrompt
@@ -340,14 +411,24 @@ func (c *Client) Compile(ctx context.Context, store *cache.Store, tenant, prompt
 	if c != nil && c.endpoint != "" {
 		res, err := c.callMCP(ctx, store, normTenant, trimmed, tctx)
 		if err == nil {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+			}
 			return res, nil
 		}
-		if !errors.Is(err, errMCPFallback) || ctx.Err() != nil {
+		if !errors.Is(err, errMCPFallback) || (ctx != nil && ctx.Err() != nil) {
 			return nil, err
 		}
 		fallbackReason = err.Error()
 	}
 
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return compileDeterministic(store, normTenant, trimmed, tctx, fallbackReason)
 }
 
@@ -358,6 +439,9 @@ func (c *Client) callMCP(
 	prompt string,
 	tctx *TenantContext,
 ) (*CompileResult, error) {
+	if err := validateMCPEndpoint(c.endpoint); err != nil {
+		return nil, err
+	}
 	rpcBody := mcpRPCRequest{
 		JSONRPC: "2.0",
 		ID:      1,
@@ -384,12 +468,24 @@ func (c *Client) callMCP(
 		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
 
-	httpResp, err := c.httpClient.Do(httpReq)
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if (ctx != nil && ctx.Err() != nil) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %v", errMCPFallback, err)
+		if isMCPTransportOutage(err) {
+			return nil, fmt.Errorf("%w: %v", errMCPFallback, err)
+		}
+		return nil, err
 	}
 	defer httpResp.Body.Close()
 
@@ -406,7 +502,7 @@ func (c *Client) callMCP(
 	}
 
 	var rpcResp mcpRPCResponse
-	if err := json.NewDecoder(httpResp.Body).Decode(&rpcResp); err != nil {
+	if err := decodeStrictSingleJSON(httpResp.Body, &rpcResp); err != nil {
 		return nil, fmt.Errorf("decode ai-jev-mcp rpc: %w", err)
 	}
 	if rpcResp.Error != nil {

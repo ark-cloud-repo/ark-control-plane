@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -355,5 +357,71 @@ func TestBridgeRejectsMCPHTTP4xxRPCAndEmptyOpsWithoutFallback(t *testing.T) {
 	resDead, err := NewClient(deadURL).Compile(ctx, store, "prod-core", "create vm qa-dead-vm in subnet subnet-app")
 	if err != nil || resDead.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_DETERMINISTIC_FALLBACK {
 		t.Fatalf("expected transport failure deterministic fallback, got res=%+v err=%v", resDead, err)
+	}
+}
+
+func TestBridgeRejectsRedirectInvalidEndpointTrailingJSONAndCanceledEmptyEndpoint(t *testing.T) {
+	ctx := context.Background()
+	store := seedMultiNICTestStore(t)
+
+	var hits atomic.Int32
+	srvRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Location", "/mcp")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer srvRedirect.Close()
+	if res, err := NewClient(srvRedirect.URL).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0"); err == nil || res != nil {
+		t.Fatalf("expected 307 redirect rejected without fallback, got res=%+v err=%v", res, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected redirect not followed (1 hit), got %d", hits.Load())
+	}
+
+	for _, badEndpoint := range []string{"htps://jev.local", "http:///mcp", "http://jev.local:99999"} {
+		if res, err := NewClient(badEndpoint).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0"); err == nil || res != nil {
+			t.Fatalf("endpoint %q: expected rejection without fallback, got res=%+v err=%v", badEndpoint, res, err)
+		}
+	}
+
+	const validDeleteBody = `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"structuredContent":{"mode":"TRANSACTION_MODE_STAGED","engine_source":"DECISION_ENGINE_SOURCE_GEMINI","operations":[{"operation_id":"op-1","action":"OPERATION_ACTION_DELETE","kind":"RESOURCE_KIND_VIRTUAL_MACHINE","target_name":"vm-custom-net0"}]}}}`
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "trailing non-json", body: validDeleteBody + "broken"},
+		{name: "trailing second json object", body: validDeleteBody + `{"extra":1}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		res, err := NewClient(srv.URL).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0")
+		srv.Close()
+		if err == nil || res != nil {
+			t.Fatalf("%s: expected error without fallback, got res=%+v err=%v", tc.name, res, err)
+		}
+	}
+
+	srvWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(validDeleteBody + " \n\t "))
+	}))
+	defer srvWS.Close()
+	resWS, err := NewClient(srvWS.URL).Compile(ctx, store, "prod-core", "delete vm vm-custom-net0")
+	if err != nil || resWS.EngineSource != arkv1.DecisionEngineSource_DECISION_ENGINE_SOURCE_GEMINI || len(resWS.Operations) != 1 {
+		t.Fatalf("expected valid JSON + trailing whitespace accepted as GEMINI, got res=%+v err=%v", resWS, err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if res, err := NewClient("").Compile(canceledCtx, store, "prod-core", "delete vm vm-custom-net0"); !errors.Is(err, context.Canceled) || res != nil {
+		t.Fatalf("expected context.Canceled on empty endpoint, got res=%+v err=%v", res, err)
+	}
+
+	expiredCtx, expireCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expireCancel()
+	if res, err := NewClient("").Compile(expiredCtx, store, "prod-core", "delete vm vm-custom-net0"); !errors.Is(err, context.DeadlineExceeded) || res != nil {
+		t.Fatalf("expected context.DeadlineExceeded on empty endpoint, got res=%+v err=%v", res, err)
 	}
 }
