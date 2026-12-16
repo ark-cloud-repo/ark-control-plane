@@ -610,12 +610,55 @@ func TestParseManifestAndOwnedManifestSingleDocEnforcement(t *testing.T) {
 		{name: "malformed trailing document", path: "tenants/prod-core/vpc/priv/manifest.yaml", raw: malformedTrail},
 		{name: "broken yaml", path: "tenants/prod-core/vpc/priv/manifest.yaml", raw: brokenYAML},
 		{name: "namespace tenant mismatch", path: "tenants/tenant-a/namespace.yaml", raw: nsYAML},
+		{
+			name: "namespace kind at vpc path",
+			path: "tenants/prod-core/vpc/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenant-b\n"),
+		},
+		{
+			name: "pod with plugin annotation at vpc path",
+			path: "tenants/prod-core/vpc/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n"),
+		},
+		{
+			name: "pod with plugin annotation at pod path",
+			path: "tenants/prod-core/pod/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n"),
+		},
+		{
+			name: "plain configmap without plugin annotation",
+			path: "tenants/prod-core/plugin/rogue/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rogue\n  namespace: ark-system\n  annotations:\n    ark.cloud/tenant: prod-core\ndata:\n  status: ACTIVE\n"),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := ParseOwnedManifest(tc.path, tc.raw); err == nil || !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("%s: expected ParseOwnedManifest error containing %q, got %v", tc.name, tc.path, err)
+			}
 			err := ValidateTreeTenantOwnership(map[string][]byte{tc.path: tc.raw})
 			if err == nil || !strings.Contains(err.Error(), tc.path) {
 				t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.path, err)
 			}
 		})
+	}
+
+	sysPluginYAML, err := BuildPluginYAML("system", "ext-dns-dhcp", map[string]any{"status": "ACTIVE"})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML system: %v", err)
+	}
+	tenantPluginYAML, err := BuildPluginYAML("prod-core", "p1", map[string]any{"status": "ACTIVE"})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML prod-core: %v", err)
+	}
+	validControls := map[string][]byte{
+		"tenants/system/plugin/ext-dns-dhcp/manifest.yaml":  sysPluginYAML,
+		"tenants/prod-core/plugin/p1/manifest.yaml":         tenantPluginYAML,
+		"tenants/prod-core/plugin/legacy-plg/manifest.yaml": []byte("apiVersion: ark.cloud/v1\nkind: Plugin\nmetadata:\n  name: legacy-plg\n  namespace: prod-core\n"),
+		"tenants/prod-core/floating-ip/fip-1/manifest.yaml": []byte("apiVersion: kubeovn.io/v1\nkind: IP\nmetadata:\n  name: fip-1\n  namespace: prod-core\nspec:\n  ipAddress: 203.0.113.10\n"),
+		"tenants/prod-core/volume/vol-1/manifest.yaml":      []byte("apiVersion: ark.cloud/v1\nkind: Volume\nmetadata:\n  name: vol-1\n  namespace: prod-core\nspec:\n  size_gib: 10\n"),
+		"tenants/system/node-roles/node-1/manifest.yaml":    []byte("apiVersion: ark.cloud/v1\nkind: NodeRoles\nmetadata:\n  name: node-1\n  annotations:\n    ark.cloud/tenant: system\n"),
+	}
+	if err := ValidateTreeTenantOwnership(validControls); err != nil {
+		t.Fatalf("ValidateTreeTenantOwnership valid controls: %v", err)
 	}
 }

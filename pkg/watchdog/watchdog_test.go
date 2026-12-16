@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -14,19 +15,41 @@ import (
 
 func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *testing.T) {
 	ctx := context.Background()
-	manifestPath := "tenants/prod-core/vpc/priv/manifest.yaml"
+	vpcPath := "tenants/prod-core/vpc/priv/manifest.yaml"
+	podPath := "tenants/prod-core/pod/priv/manifest.yaml"
+	pluginPath := "tenants/prod-core/plugin/ext-dns-dhcp/manifest.yaml"
 	goodOwnerYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	goodPodYAML, err := adapters.BuildPodYAML("prod-core", "priv", map[string]any{"vcpu": 1, "memory_mib": 512, "image_ref": "nginx:1.25"})
+	if err != nil {
+		t.Fatalf("BuildPodYAML: %v", err)
+	}
+	goodPluginPriorYAML, err := adapters.BuildPluginYAML("prod-core", "ext-dns-dhcp", map[string]any{"status": "ACTIVE"})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML prior: %v", err)
+	}
+	goodPluginCurYAML, err := adapters.BuildPluginYAML("prod-core", "ext-dns-dhcp", map[string]any{"status": "DISABLED"})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML cur: %v", err)
+	}
 	badSingleDoc := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: tenant-b\nspec:\n  cidr_block: 10.90.0.0/16\n")
 	badMultiDoc := append(append([]byte{}, goodOwnerYAML...), []byte("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rogue\n  namespace: tenant-b\n")...)
 	badTrailingDoc := append(append([]byte{}, goodOwnerYAML...), []byte("---\n: [broken\n")...)
+	badNamespaceYAML := []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenant-b\n")
+	badPluginPodYAML := []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n")
 
 	for _, tc := range []struct {
-		name      string
-		priorYAML []byte
+		name         string
+		manifestPath string
+		goodYAML     []byte
+		kind         arkv1.ResourceKind
+		priorYAML    []byte
 	}{
-		{name: "single-doc tenant mismatch", priorYAML: badSingleDoc},
-		{name: "second-doc tenant-b configmap", priorYAML: badMultiDoc},
-		{name: "malformed trailing document", priorYAML: badTrailingDoc},
+		{name: "single-doc tenant mismatch", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badSingleDoc},
+		{name: "second-doc tenant-b configmap", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badMultiDoc},
+		{name: "malformed trailing document", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badTrailingDoc},
+		{name: "namespace kind contradicting vpc path", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badNamespaceYAML},
+		{name: "pod with plugin annotation at vpc path", manifestPath: vpcPath, goodYAML: goodOwnerYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_VPC, priorYAML: badPluginPodYAML},
+		{name: "pod with plugin annotation at pod path", manifestPath: podPath, goodYAML: goodPodYAML, kind: arkv1.ResourceKind_RESOURCE_KIND_POD, priorYAML: badPluginPodYAML},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
@@ -46,7 +69,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				"",
 				&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
 				nil,
-				[]gitengine.BundleOp{{Path: manifestPath, Content: tc.priorYAML}},
+				[]gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.priorYAML}},
 			)
 			if err != nil {
 				t.Fatalf("CommitBundle: %v", err)
@@ -65,7 +88,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				nil,
 				func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 					return &gitengine.LeaseCommitResult{
-						Ops:            []gitengine.BundleOp{{Path: manifestPath, Content: goodOwnerYAML}},
+						Ops:            []gitengine.BundleOp{{Path: tc.manifestPath, Content: tc.goodYAML}},
 						PendingBatchID: "batch-pending-wd",
 						PendingBatch:   json.RawMessage(`{"batch_id":"batch-pending-wd"}`),
 					}, nil
@@ -100,7 +123,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 				TraceID:       "r1",
 				Op: TrackedOp{
 					TenantID:  "prod-core",
-					Kind:      arkv1.ResourceKind_RESOURCE_KIND_VPC,
+					Kind:      tc.kind,
 					Name:      "priv",
 					Actor:     "admin@ark",
 					SourceIP:  "127.0.0.1",
@@ -136,11 +159,20 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			if err != nil || len(pendingAfter) != 1 || pendingAfter[0].BatchID != "batch-pending-wd" {
 				t.Fatalf("CompleteSafeRollback altered pending batches on rejected rollback: %+v, err=%v", pendingAfter, err)
 			}
-			if vpc, ok := store.GetVpc("prod-core", "priv"); !ok || vpc.TenantId != "prod-core" {
-				t.Fatalf("expected prod-core priv VPC preserved in cache, got ok=%v vpc=%+v", ok, vpc)
-			}
-			if _, leaked := store.GetVpc("tenant-b", "priv"); leaked {
-				t.Fatal("rejected rollback leaked tenant-b VPC into cache")
+			if tc.kind == arkv1.ResourceKind_RESOURCE_KIND_POD {
+				if wl, ok := store.GetWorkload("prod-core", "priv"); !ok || wl.TenantId != "prod-core" {
+					t.Fatalf("expected prod-core priv workload preserved in cache, got ok=%v wl=%+v", ok, wl)
+				}
+				if _, leaked := store.GetWorkload("tenant-b", "priv"); leaked {
+					t.Fatal("rejected rollback leaked tenant-b workload into cache")
+				}
+			} else {
+				if vpc, ok := store.GetVpc("prod-core", "priv"); !ok || vpc.TenantId != "prod-core" {
+					t.Fatalf("expected prod-core priv VPC preserved in cache, got ok=%v vpc=%+v", ok, vpc)
+				}
+				if _, leaked := store.GetVpc("tenant-b", "priv"); leaked {
+					t.Fatal("rejected rollback leaked tenant-b VPC into cache")
+				}
 			}
 		})
 	}
@@ -164,7 +196,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			"",
 			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
 			nil,
-			[]gitengine.BundleOp{{Path: manifestPath, Content: priorWithEndMarker}},
+			[]gitengine.BundleOp{{Path: vpcPath, Content: priorWithEndMarker}},
 		)
 		if err != nil {
 			t.Fatalf("CommitBundle: %v", err)
@@ -179,7 +211,7 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			"",
 			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
 			nil,
-			[]gitengine.BundleOp{{Path: manifestPath, Content: goodOwnerYAML}},
+			[]gitengine.BundleOp{{Path: vpcPath, Content: goodOwnerYAML}},
 		)
 		if err != nil {
 			t.Fatalf("CommitBundle 2: %v", err)
@@ -212,8 +244,76 @@ func TestCompleteSafeRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *te
 			t.Fatalf("expected prod-core priv VPC after end marker rollback, got ok=%v vpc=%+v", ok, vpc)
 		}
 		treeAfter, _ := eng.CurrentTreeFiles()
-		if !bytes.Equal(treeAfter[manifestPath], priorWithEndMarker) {
+		if !bytes.Equal(treeAfter[vpcPath], priorWithEndMarker) {
 			t.Fatalf("expected restored tree to preserve priorWithEndMarker")
+		}
+	})
+
+	t.Run("valid plugin configmap control allowed", func(t *testing.T) {
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(false)
+		wd := NewWatchdog(store, eng, nil, nil)
+
+		_, prevRev, err := eng.CommitBundle(
+			ctx,
+			"admin@ark",
+			"127.0.0.1",
+			"prod-core",
+			"Prior plugin",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+			"",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+			nil,
+			[]gitengine.BundleOp{{Path: pluginPath, Content: goodPluginPriorYAML}},
+		)
+		if err != nil {
+			t.Fatalf("CommitBundle: %v", err)
+		}
+		_, curRev, err := eng.CommitBundle(
+			ctx,
+			"admin@ark",
+			"127.0.0.1",
+			"prod-core",
+			"Disable plugin",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+			"",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+			nil,
+			[]gitengine.BundleOp{{Path: pluginPath, Content: goodPluginCurYAML}},
+		)
+		if err != nil {
+			t.Fatalf("CommitBundle 2: %v", err)
+		}
+		treeBefore, _ := eng.CurrentTreeFiles()
+		if err := store.SyncFromGitTree(treeBefore, curRev); err != nil {
+			t.Fatalf("SyncFromGitTree: %v", err)
+		}
+		wd.entries["ext-dns-dhcp"] = &fsmEntry{
+			RequestState:  "Applying",
+			CommittedOp:   "Update",
+			CommittedSpec: 1,
+			ClusterState:  "Running",
+			WatchdogState: "Restoring",
+			TraceID:       "r1",
+			Op: TrackedOp{
+				TenantID:  "prod-core",
+				Kind:      arkv1.ResourceKind_RESOURCE_KIND_PLUGIN,
+				Name:      "ext-dns-dhcp",
+				Actor:     "admin@ark",
+				SourceIP:  "127.0.0.1",
+				PrevRevID: prevRev.Id,
+				CommitRev: curRev.Id,
+			},
+		}
+		if _, rev, rbErr := wd.CompleteSafeRollback(ctx, "ext-dns-dhcp"); rbErr != nil || rev == nil || rev.Id == "" {
+			t.Fatalf("expected CompleteSafeRollback for BuildPluginYAML control to succeed, got rev=%+v err=%v", rev, rbErr)
+		}
+		treeAfter, _ := eng.CurrentTreeFiles()
+		if !bytes.Equal(treeAfter[pluginPath], goodPluginPriorYAML) {
+			t.Fatalf("expected restored tree to preserve goodPluginPriorYAML")
 		}
 	})
 }

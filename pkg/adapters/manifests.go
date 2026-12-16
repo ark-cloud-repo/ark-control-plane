@@ -164,18 +164,88 @@ func (d *ManifestDocument) EffectiveTenant() string {
 	return NormalizeTenant("")
 }
 
+func (d *ManifestDocument) isRealPluginConfigMap() bool {
+	if d == nil || d.Kind != "ConfigMap" || d.Metadata.Annotations == nil {
+		return false
+	}
+	return strings.TrimSpace(d.Metadata.Annotations["ark.cloud/kind"]) == "Plugin"
+}
+
+func (d *ManifestDocument) ValidateKindAnnotation() error {
+	if d == nil || d.Metadata.Annotations == nil {
+		return nil
+	}
+	rawAnn := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/kind"])
+	if rawAnn == "" {
+		return nil
+	}
+	var annKind arkv1.ResourceKind
+	switch rawAnn {
+	case "VirtualMachine":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	case "Pod":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	case "Vpc":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_VPC
+	case "Subnet":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_SUBNET
+	case "FloatingIP":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP
+	case "Volume":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_VOLUME
+	case "NodeRoles":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES
+	case "Plugin":
+		annKind = arkv1.ResourceKind_RESOURCE_KIND_PLUGIN
+	default:
+		return fmt.Errorf("manifest has unsupported ark.cloud/kind annotation %q", rawAnn)
+	}
+	actualKind := d.CanonicalArkKind()
+	if actualKind != annKind {
+		return fmt.Errorf("manifest kind %q (%s) conflicts with ark.cloud/kind annotation %q", d.Kind, KindDisplayName(actualKind), rawAnn)
+	}
+	return nil
+}
+
 func (d *ManifestDocument) ResolveOwnedTenant(expectedTenant string) (string, error) {
-	var annTenant, nsTenant string
-	if d != nil {
-		if d.Metadata.Annotations != nil {
-			if t := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/tenant"]); t != "" {
-				annTenant = NormalizeTenant(t)
-			}
+	return d.ResolveOwnedTenantForKind(expectedTenant, arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED)
+}
+
+func (d *ManifestDocument) ResolveOwnedTenantForKind(expectedTenant string, expectedKind arkv1.ResourceKind) (string, error) {
+	if d == nil {
+		return "", fmt.Errorf("manifest document is nil")
+	}
+	if err := d.ValidateKindAnnotation(); err != nil {
+		return "", err
+	}
+	if expectedKind != arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED {
+		actualKind := d.CanonicalArkKind()
+		if actualKind != expectedKind {
+			return "", fmt.Errorf("manifest kind %q (%s) does not match expected kind %s", d.Kind, KindDisplayName(actualKind), KindDisplayName(expectedKind))
 		}
-		if ns := strings.TrimSpace(d.Metadata.Namespace); ns != "" {
-			if d.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_PLUGIN || NormalizeTenant(ns) != "ark-system" {
-				nsTenant = NormalizeTenant(ns)
-			}
+	}
+	var annTenant, nsTenant string
+	if d.Metadata.Annotations != nil {
+		if t := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/tenant"]); t != "" {
+			annTenant = NormalizeTenant(t)
+		}
+	}
+	if d.Kind == "Namespace" {
+		if strings.TrimSpace(d.Metadata.Namespace) != "" {
+			return "", fmt.Errorf("namespace manifest must not specify metadata.namespace %q", d.Metadata.Namespace)
+		}
+		nameTenant := NormalizeTenant(d.Metadata.Name)
+		if annTenant != "" && annTenant != nameTenant {
+			return "", fmt.Errorf("manifest tenant conflict between annotation %q and namespace name %q", annTenant, nameTenant)
+		}
+		nsTenant = nameTenant
+	} else if ns := strings.TrimSpace(d.Metadata.Namespace); ns != "" {
+		pluginSysException := expectedKind == arkv1.ResourceKind_RESOURCE_KIND_PLUGIN &&
+			d.isRealPluginConfigMap() &&
+			NormalizeTenant(ns) == "ark-system" &&
+			annTenant != ""
+		if !pluginSysException {
+			nsTenant = NormalizeTenant(ns)
 		}
 	}
 	if annTenant != "" && nsTenant != "" && annTenant != nsTenant {
@@ -183,7 +253,13 @@ func (d *ManifestDocument) ResolveOwnedTenant(expectedTenant string) (string, er
 	}
 	trimmedExpected := strings.TrimSpace(expectedTenant)
 	if trimmedExpected == "" {
-		return d.EffectiveTenant(), nil
+		if annTenant != "" {
+			return annTenant, nil
+		}
+		if nsTenant != "" {
+			return nsTenant, nil
+		}
+		return NormalizeTenant(""), nil
 	}
 	expected := NormalizeTenant(trimmedExpected)
 	if annTenant != "" && annTenant != expected {
@@ -204,6 +280,21 @@ func TenantFromManifestPath(p string) (string, bool) {
 	return "", false
 }
 
+func ParseManagedManifestPath(p string) (string, arkv1.ResourceKind, bool, bool) {
+	clean := path.Clean(strings.TrimPrefix(strings.TrimSpace(p), "/"))
+	parts := strings.Split(clean, "/")
+	if len(parts) == 3 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" && parts[2] == "namespace.yaml" {
+		return NormalizeTenant(parts[1]), arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED, true, true
+	}
+	if len(parts) == 5 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" && strings.TrimSpace(parts[3]) != "" && parts[4] == "manifest.yaml" {
+		kind := KindFromDir(parts[2])
+		if kind != arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED {
+			return NormalizeTenant(parts[1]), kind, false, true
+		}
+	}
+	return "", arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED, false, false
+}
+
 func IsManagedTenantManifestPath(p string) bool {
 	return strings.HasSuffix(p, "/manifest.yaml") || strings.HasSuffix(p, "/namespace.yaml")
 }
@@ -213,15 +304,23 @@ func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: %w", p, err)
 	}
-	pathTenant, hasPathTenant := TenantFromManifestPath(p)
-	tenant, err := doc.ResolveOwnedTenant(pathTenant)
-	if err != nil {
-		return nil, "", fmt.Errorf("%s: %w", p, err)
+	pathTenant, pathKind, isNamespace, ok := ParseManagedManifestPath(p)
+	if !ok {
+		return nil, "", fmt.Errorf("%s: invalid managed manifest path", p)
 	}
-	if strings.HasSuffix(p, "/namespace.yaml") && hasPathTenant {
+	if isNamespace {
 		if doc.Kind != "Namespace" || NormalizeTenant(doc.Metadata.Name) != pathTenant {
 			return nil, "", fmt.Errorf("%s: namespace manifest kind %q / name %q must match tenant %q", p, doc.Kind, doc.Metadata.Name, pathTenant)
 		}
+		tenant, err := doc.ResolveOwnedTenantForKind(pathTenant, arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s: %w", p, err)
+		}
+		return doc, tenant, nil
+	}
+	tenant, err := doc.ResolveOwnedTenantForKind(pathTenant, pathKind)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s: %w", p, err)
 	}
 	return doc, tenant, nil
 }
@@ -254,14 +353,6 @@ func (d *ManifestDocument) CanonicalArkKind() arkv1.ResourceKind {
 	if d == nil {
 		return arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED
 	}
-	if d.Metadata.Annotations != nil {
-		switch strings.TrimSpace(d.Metadata.Annotations["ark.cloud/kind"]) {
-		case "NodeRoles":
-			return arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES
-		case "Plugin":
-			return arkv1.ResourceKind_RESOURCE_KIND_PLUGIN
-		}
-	}
 	switch d.Kind {
 	case "VirtualMachine":
 		return arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
@@ -277,8 +368,13 @@ func (d *ManifestDocument) CanonicalArkKind() arkv1.ResourceKind {
 		return arkv1.ResourceKind_RESOURCE_KIND_VOLUME
 	case "NodeRoles", "Node":
 		return arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES
-	case "Plugin", "ConfigMap":
+	case "Plugin":
 		return arkv1.ResourceKind_RESOURCE_KIND_PLUGIN
+	case "ConfigMap":
+		if d.isRealPluginConfigMap() {
+			return arkv1.ResourceKind_RESOURCE_KIND_PLUGIN
+		}
+		return arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED
 	default:
 		return arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED
 	}

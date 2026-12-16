@@ -1002,7 +1002,7 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 		if parseErr != nil {
 			return "", parseErr
 		}
-		if _, ownerErr := priorDoc.ResolveOwnedTenant(tenant); ownerErr != nil {
+		if _, ownerErr := priorDoc.ResolveOwnedTenantForKind(tenant, m.Kind); ownerErr != nil {
 			return "", ownerErr
 		}
 		bundleOps = append(bundleOps, gitengine.BundleOp{Path: p, Content: m.PriorYAML})
@@ -1334,11 +1334,14 @@ func (b *BatchWatchdog) applyRollbackMembersToStore(rec PendingBatchRecord, rev 
 		if len(m.PriorYAML) == 0 {
 			continue
 		}
+		if m.Kind == arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED {
+			return fmt.Errorf("rollback member %q has unspecified resource kind", m.Name)
+		}
 		doc, err := adapters.ParseManifest(m.PriorYAML)
 		if err != nil {
 			return err
 		}
-		effectiveTenant, err := doc.ResolveOwnedTenant(tenant)
+		effectiveTenant, err := doc.ResolveOwnedTenantForKind(tenant, m.Kind)
 		if err != nil {
 			return err
 		}

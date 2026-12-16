@@ -1,11 +1,13 @@
 package cache
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSyncFromGitTreeTenantOwnershipAndPVCAccessMode(t *testing.T) {
@@ -86,30 +88,243 @@ spec:
 
 	for _, tc := range []struct {
 		name string
+		path string
 		raw  []byte
 	}{
 		{
 			name: "multi-doc manifest",
+			path: "tenants/tenant-a/vpc/priv/manifest.yaml",
 			raw:  append(append([]byte{}, unlabeledVpc...), []byte("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rogue\n  namespace: tenant-b\n")...),
 		},
 		{
 			name: "malformed trailing document",
+			path: "tenants/tenant-a/vpc/priv/manifest.yaml",
 			raw:  append(append([]byte{}, unlabeledVpc...), []byte("---\n: [broken\n")...),
 		},
 		{
 			name: "corrupted yaml",
+			path: "tenants/tenant-a/vpc/priv/manifest.yaml",
 			raw:  []byte("apiVersion: [\nbroken\n"),
+		},
+		{
+			name: "namespace kind at vpc path",
+			path: "tenants/prod-core/vpc/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenant-b\n"),
+		},
+		{
+			name: "pod with plugin annotation at vpc path",
+			path: "tenants/prod-core/vpc/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n"),
+		},
+		{
+			name: "pod with plugin annotation at pod path",
+			path: "tenants/prod-core/pod/priv/manifest.yaml",
+			raw:  []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: priv\n  namespace: ark-system\n  annotations:\n    ark.cloud/kind: Plugin\n"),
 		},
 	} {
 		err := store.SyncFromGitTree(map[string][]byte{
 			"tenants/tenant-a/volume/vol-rwx/manifest.yaml": pvcYAML,
-			"tenants/tenant-a/vpc/priv/manifest.yaml":       tc.raw,
+			tc.path: tc.raw,
 		}, &arkv1.RevisionRef{Id: "rev-reject"})
-		if err == nil || !strings.Contains(err.Error(), "tenants/tenant-a/vpc/priv/manifest.yaml") {
-			t.Fatalf("%s: expected SyncFromGitTree error containing path, got %v", tc.name, err)
+		if err == nil || !strings.Contains(err.Error(), tc.path) {
+			t.Fatalf("%s: expected SyncFromGitTree error containing path %q, got %v", tc.name, tc.path, err)
 		}
 		if _, stillVpc := store.GetVpc("tenant-a", "priv"); !stillVpc {
 			t.Fatalf("%s: rejected SyncFromGitTree wiped existing tenant-a Vpc", tc.name)
 		}
+	}
+
+	validPluginYAML, err := adapters.BuildPluginYAML("prod-core", "ext-dns-dhcp", map[string]any{"status": "ACTIVE"})
+	if err != nil {
+		t.Fatalf("BuildPluginYAML: %v", err)
+	}
+	if err := store.SyncFromGitTree(map[string][]byte{
+		"tenants/tenant-a/vpc/priv/manifest.yaml":             unlabeledVpc,
+		"tenants/prod-core/plugin/ext-dns-dhcp/manifest.yaml": validPluginYAML,
+	}, &arkv1.RevisionRef{Id: "rev-plugin-ok"}); err != nil {
+		t.Fatalf("SyncFromGitTree valid BuildPluginYAML control failed: %v", err)
+	}
+}
+
+func TestSyncFromGitTreeRebuildsDesiredStateAndIsolatesTenants(t *testing.T) {
+	buildTree := func(tenant, vpcCIDR, subCIDR string, nat bool, volPool string, volSize int, volMode string, wlKind string, vcpu int) map[string][]byte {
+		vpcYAML, err := adapters.BuildVpcYAML(tenant, "priv", map[string]any{
+			"cidr_block": vpcCIDR, "router_name": "lr-" + tenant, "vni": 1001, "mtu": 1400,
+		})
+		if err != nil {
+			t.Fatalf("BuildVpcYAML: %v", err)
+		}
+		subYAML, err := adapters.BuildSubnetYAML(tenant, "sub-1", map[string]any{
+			"vpc_id": "priv", "cidr_block": subCIDR, "gateway_ip": "10.0.0.1", "vlan_id": 10, "mtu": 1400, "nat_outgoing": nat,
+		})
+		if err != nil {
+			t.Fatalf("BuildSubnetYAML: %v", err)
+		}
+		volYAML, err := adapters.BuildVolumeYAML(tenant, "vol-1", map[string]any{
+			"pool_name": volPool, "size_gib": volSize, "access_mode": volMode,
+		})
+		if err != nil {
+			t.Fatalf("BuildVolumeYAML: %v", err)
+		}
+		var wlYAML []byte
+		var wlDir string
+		if wlKind == "Pod" {
+			wlDir = "pod"
+			wlYAML, err = adapters.BuildPodYAML(tenant, "wl-1", map[string]any{
+				"vcpu": vcpu, "memory_mib": 1024, "image_ref": "nginx:1.25",
+			})
+		} else {
+			wlDir = "virtual-machine"
+			wlYAML, err = adapters.BuildVirtualMachineYAML(tenant, "wl-1", map[string]any{
+				"vcpu": vcpu, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			})
+		}
+		if err != nil {
+			t.Fatalf("BuildWorkloadYAML: %v", err)
+		}
+		return map[string][]byte{
+			"tenants/" + tenant + "/vpc/priv/manifest.yaml":           vpcYAML,
+			"tenants/" + tenant + "/subnet/sub-1/manifest.yaml":       subYAML,
+			"tenants/" + tenant + "/volume/vol-1/manifest.yaml":       volYAML,
+			"tenants/" + tenant + "/" + wlDir + "/wl-1/manifest.yaml": wlYAML,
+		}
+	}
+
+	assertDesiredParity := func(label, tenant string, gotStore, emptyStore *Store) {
+		t.Helper()
+		gotVpc, ok1 := gotStore.GetVpc(tenant, "priv")
+		expVpc, ok2 := emptyStore.GetVpc(tenant, "priv")
+		if !ok1 || !ok2 || !proto.Equal(gotVpc, expVpc) {
+			t.Fatalf("%s: Vpc mismatch populated=%+v empty=%+v", label, gotVpc, expVpc)
+		}
+		gotSub, ok1 := gotStore.GetSubnet(tenant, "sub-1")
+		expSub, ok2 := emptyStore.GetSubnet(tenant, "sub-1")
+		if !ok1 || !ok2 ||
+			gotSub.TenantId != expSub.TenantId || gotSub.VpcId != expSub.VpcId ||
+			gotSub.CidrBlock != expSub.CidrBlock || gotSub.GatewayIp != expSub.GatewayIp ||
+			gotSub.VlanId != expSub.VlanId || gotSub.Mtu != expSub.Mtu || gotSub.NatOutgoing != expSub.NatOutgoing {
+			t.Fatalf("%s: Subnet desired mismatch populated=%+v empty=%+v", label, gotSub, expSub)
+		}
+		gotVol, ok1 := gotStore.GetVolume(tenant, "vol-1")
+		expVol, ok2 := emptyStore.GetVolume(tenant, "vol-1")
+		if !ok1 || !ok2 ||
+			gotVol.TenantId != expVol.TenantId || gotVol.PoolName != expVol.PoolName ||
+			gotVol.SizeGib != expVol.SizeGib || gotVol.AccessMode != expVol.AccessMode {
+			t.Fatalf("%s: Volume desired mismatch populated=%+v empty=%+v", label, gotVol, expVol)
+		}
+		gotWl, ok1 := gotStore.GetWorkload(tenant, "wl-1")
+		expWl, ok2 := emptyStore.GetWorkload(tenant, "wl-1")
+		if !ok1 || !ok2 ||
+			gotWl.TenantId != expWl.TenantId || gotWl.Kind != expWl.Kind ||
+			!proto.Equal(gotWl.Spec, expWl.Spec) {
+			t.Fatalf("%s: Workload desired mismatch populated=%+v empty=%+v", label, gotWl, expWl)
+		}
+	}
+
+	popStore := NewStore(false)
+	treeA1 := buildTree("tenant-a", "10.1.0.0/16", "10.1.1.0/24", true, "old-pool", 10, "RWO", "VirtualMachine", 2)
+	if err := popStore.SyncFromGitTree(treeA1, &arkv1.RevisionRef{Id: "rev-a1"}); err != nil {
+		t.Fatalf("SyncFromGitTree a1: %v", err)
+	}
+	subA, _ := popStore.GetSubnet("tenant-a", "sub-1")
+	subA.SecurityRules = []*arkv1.SecurityRule{{Id: "rule-a", Direction: arkv1.RuleDirection_RULE_DIRECTION_INGRESS, Protocol: "tcp", PortRange: "443"}}
+	popStore.UpsertSubnet(subA)
+	volA, _ := popStore.GetVolume("tenant-a", "vol-1")
+	volA.Status = arkv1.VolumeStatus_VOLUME_STATUS_IN_USE
+	volA.AttachedWorkloadId = "wl-1"
+	popStore.UpsertVolume(volA)
+	wlA, _ := popStore.GetWorkload("tenant-a", "wl-1")
+	wlA.Telemetry = &arkv1.WorkloadTelemetry{CpuPercent: 42.5}
+	popStore.UpsertWorkload(wlA)
+
+	treeA2 := buildTree("tenant-a", "10.2.0.0/16", "10.2.1.0/24", false, "fast", 20, "RWX", "VirtualMachine", 4)
+	if err := popStore.SyncFromGitTree(treeA2, &arkv1.RevisionRef{Id: "rev-a2"}); err != nil {
+		t.Fatalf("SyncFromGitTree a2: %v", err)
+	}
+	emptyA2 := NewStore(false)
+	if err := emptyA2.SyncFromGitTree(treeA2, &arkv1.RevisionRef{Id: "rev-a2"}); err != nil {
+		t.Fatalf("empty SyncFromGitTree a2: %v", err)
+	}
+	assertDesiredParity("same-owner rev change", "tenant-a", popStore, emptyA2)
+	subA2, _ := popStore.GetSubnet("tenant-a", "sub-1")
+	if len(subA2.SecurityRules) != 1 || subA2.SecurityRules[0].Id != "rule-a" {
+		t.Fatalf("same-owner subnet should preserve security rules, got %+v", subA2.SecurityRules)
+	}
+	volA2, _ := popStore.GetVolume("tenant-a", "vol-1")
+	if volA2.AttachedWorkloadId != "wl-1" || volA2.Status != arkv1.VolumeStatus_VOLUME_STATUS_IN_USE {
+		t.Fatalf("same-owner volume should preserve live attachment while workload exists, got %+v", volA2)
+	}
+	wlA2, _ := popStore.GetWorkload("tenant-a", "wl-1")
+	if wlA2.Telemetry == nil || wlA2.Telemetry.CpuPercent != 42.5 {
+		t.Fatalf("same-owner same-kind workload should preserve telemetry, got %+v", wlA2.Telemetry)
+	}
+
+	treeB1 := buildTree("tenant-b", "10.3.0.0/16", "10.3.1.0/24", false, "ceph", 30, "RWO", "VirtualMachine", 1)
+	if err := popStore.SyncFromGitTree(treeB1, &arkv1.RevisionRef{Id: "rev-b1"}); err != nil {
+		t.Fatalf("SyncFromGitTree b1: %v", err)
+	}
+	emptyB1 := NewStore(false)
+	if err := emptyB1.SyncFromGitTree(treeB1, &arkv1.RevisionRef{Id: "rev-b1"}); err != nil {
+		t.Fatalf("empty SyncFromGitTree b1: %v", err)
+	}
+	assertDesiredParity("different-owner reuse", "tenant-b", popStore, emptyB1)
+	subB1, _ := popStore.GetSubnet("tenant-b", "sub-1")
+	if len(subB1.SecurityRules) != 0 {
+		t.Fatalf("different-owner subnet leaked tenant-a SecurityRules: %+v", subB1.SecurityRules)
+	}
+	volB1, _ := popStore.GetVolume("tenant-b", "vol-1")
+	if volB1.AttachedWorkloadId != "" || volB1.Status != arkv1.VolumeStatus_VOLUME_STATUS_BOUND {
+		t.Fatalf("different-owner volume leaked attachment state: %+v", volB1)
+	}
+	wlB1, _ := popStore.GetWorkload("tenant-b", "wl-1")
+	if wlB1.Telemetry != nil {
+		t.Fatalf("different-owner workload leaked telemetry: %+v", wlB1.Telemetry)
+	}
+
+	wlB1.Telemetry = &arkv1.WorkloadTelemetry{CpuPercent: 88.0}
+	popStore.UpsertWorkload(wlB1)
+	treeB2 := buildTree("tenant-b", "10.3.0.0/16", "10.3.1.0/24", false, "ceph", 30, "RWO", "Pod", 1)
+	if err := popStore.SyncFromGitTree(treeB2, &arkv1.RevisionRef{Id: "rev-b2"}); err != nil {
+		t.Fatalf("SyncFromGitTree b2 pod kind switch: %v", err)
+	}
+	wlB2, _ := popStore.GetWorkload("tenant-b", "wl-1")
+	if wlB2.Kind != arkv1.WorkloadKind_WORKLOAD_KIND_POD || wlB2.Telemetry != nil {
+		t.Fatalf("same-tenant kind switch leaked VM telemetry to Pod: %+v", wlB2)
+	}
+
+	treeA3 := map[string][]byte{
+		"tenants/tenant-a/vpc/priv/manifest.yaml":     treeA2["tenants/tenant-a/vpc/priv/manifest.yaml"],
+		"tenants/tenant-a/volume/vol-1/manifest.yaml": treeA2["tenants/tenant-a/volume/vol-1/manifest.yaml"],
+	}
+	detStore := NewStore(false)
+	_ = detStore.SyncFromGitTree(treeA2, &arkv1.RevisionRef{Id: "rev-det1"})
+	volDet, _ := detStore.GetVolume("tenant-a", "vol-1")
+	volDet.AttachedWorkloadId = "wl-1"
+	volDet.Status = arkv1.VolumeStatus_VOLUME_STATUS_IN_USE
+	detStore.UpsertVolume(volDet)
+	if err := detStore.SyncFromGitTree(treeA3, &arkv1.RevisionRef{Id: "rev-det2"}); err != nil {
+		t.Fatalf("SyncFromGitTree det2: %v", err)
+	}
+	volDetAfter, _ := detStore.GetVolume("tenant-a", "vol-1")
+	if volDetAfter.AttachedWorkloadId != "" || volDetAfter.Status != arkv1.VolumeStatus_VOLUME_STATUS_BOUND {
+		t.Fatalf("expected stale AttachedWorkloadId cleared when workload removed, got %+v", volDetAfter)
+	}
+
+	vpcBYAML, err := adapters.BuildVpcYAML("tenant-b", "priv", map[string]any{"cidr_block": "10.4.0.0/16"})
+	if err != nil {
+		t.Fatalf("BuildVpcYAML tenant-b: %v", err)
+	}
+	ambigTree := map[string][]byte{
+		"tenants/tenant-a/vpc/priv/manifest.yaml": treeA2["tenants/tenant-a/vpc/priv/manifest.yaml"],
+		"tenants/tenant-b/vpc/priv/manifest.yaml": vpcBYAML,
+	}
+	if err := popStore.SyncFromGitTree(ambigTree, &arkv1.RevisionRef{Id: "rev-ambig"}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected simultaneous duplicate ID across tenants to fail, got %v", err)
+	}
+	if !reflect.DeepEqual(wlB2.Kind, arkv1.WorkloadKind_WORKLOAD_KIND_POD) {
+		t.Fatalf("rejected ambiguous sync mutated store")
+	}
+	if curB, ok := popStore.GetVpc("tenant-b", "priv"); !ok || curB.CidrBlock != "10.3.0.0/16" {
+		t.Fatalf("rejected ambiguous sync mutated tenant-b Vpc: ok=%v curB=%+v", ok, curB)
 	}
 }
