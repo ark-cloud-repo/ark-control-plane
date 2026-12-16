@@ -1507,7 +1507,7 @@ func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
 	}
 }
 
-func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) {
+func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) error {
 	newWorkloads := make(map[string]*arkv1.Workload)
 	newVpcs := make(map[string]*arkv1.Vpc)
 	newSubnets := make(map[string]*arkv1.Subnet)
@@ -1521,12 +1521,20 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	oldVolumes := s.volumes
 	s.mu.RUnlock()
 
-	for p, raw := range files {
-		if !strings.HasSuffix(p, "/manifest.yaml") {
-			continue
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		if adapters.IsManagedTenantManifestPath(p) {
+			paths = append(paths, p)
 		}
-		doc, err := adapters.ParseManifest(raw)
+	}
+	sort.Strings(paths)
+
+	for _, p := range paths {
+		doc, tenant, err := adapters.ParseOwnedManifest(p, files[p])
 		if err != nil {
+			return err
+		}
+		if !strings.HasSuffix(p, "/manifest.yaml") {
 			continue
 		}
 		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
@@ -1535,7 +1543,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		}
 		switch doc.Kind {
 		case "VirtualMachine", "Pod":
-			w := workloadFromDoc(doc, id, oldWorkloads[id], rev)
+			w := workloadFromDoc(doc, id, tenant, oldWorkloads[id], rev)
 			newWorkloads[w.Id] = w
 			if w.Spec != nil {
 				for _, nic := range w.Spec.Nics {
@@ -1549,10 +1557,12 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			}
 		case "Vpc":
 			if prev, ok := oldVpcs[id]; ok {
-				newVpcs[id] = proto.Clone(prev).(*arkv1.Vpc)
+				clone := proto.Clone(prev).(*arkv1.Vpc)
+				clone.TenantId = tenant
+				newVpcs[id] = clone
 			} else {
 				newVpcs[id] = &arkv1.Vpc{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), RouterName: asString(doc.Spec["router_name"]),
 					Vni: uint32(asUint64(doc.Spec["vni"])), Mtu: uint32(asUint64(doc.Spec["mtu"])), Synced: true,
 				}
@@ -1560,31 +1570,47 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		case "Subnet":
 			if prev, ok := oldSubnets[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Subnet)
+				clone.TenantId = tenant
 				if v, ok := doc.Spec["nat_outgoing"].(bool); ok {
 					clone.NatOutgoing = v
 				}
 				newSubnets[id] = clone
 			} else {
 				newSubnets[id] = &arkv1.Subnet{
-					Id: id, TenantId: doc.Metadata.Namespace, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
+					Id: id, TenantId: tenant, VpcId: asString(doc.Spec["vpc_id"]), Name: doc.Metadata.Name,
 					CidrBlock: asString(doc.Spec["cidr_block"]), GatewayIp: asString(doc.Spec["gateway_ip"]),
 					VlanId: uint32(asUint64(doc.Spec["vlan_id"])), Mtu: uint32(asUint64(doc.Spec["mtu"])),
 					NatOutgoing: asBool(doc.Spec["nat_outgoing"]), TotalIps: 253, Synced: true,
 				}
 			}
-		case "Volume":
+		case "Volume", "PersistentVolumeClaim":
+			accessMode := adapters.ParseVolumeAccessMode(asString(doc.Spec["access_mode"]))
+			poolName := asString(doc.Spec["pool_name"])
 			if prev, ok := oldVolumes[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Volume)
+				clone.TenantId = tenant
+				clone.AccessMode = accessMode
+				if poolName != "" {
+					clone.PoolName = poolName
+				}
 				if sz := asUint64(doc.Spec["size_gib"]); sz > 0 {
 					clone.SizeGib = sz
 				}
 				newVolumes[id] = clone
 			} else {
 				newVolumes[id] = &arkv1.Volume{
-					Id: id, TenantId: doc.Metadata.Namespace, Name: doc.Metadata.Name,
-					PoolName: asString(doc.Spec["pool_name"]), SizeGib: asUint64(doc.Spec["size_gib"]),
-					Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
+					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
+					PoolName: poolName, SizeGib: asUint64(doc.Spec["size_gib"]),
+					AccessMode: accessMode, Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
 				}
+			}
+		case "FloatingIP", "IP":
+			if fip := asString(doc.Spec["floating_ip"]); fip != "" {
+				owner := asString(doc.Spec["workload_id"])
+				if owner == "" {
+					owner = id
+				}
+				newIPLocks[fip] = owner
 			}
 		}
 	}
@@ -1611,13 +1637,18 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		}
 	}
 	s.PublishTopology(DefaultTenant, "")
+	return nil
 }
 
 func WorkloadFromDocument(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
-	return workloadFromDoc(doc, id, prev, rev)
+	return workloadFromDoc(doc, id, doc.EffectiveTenant(), prev, rev)
 }
 
-func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+func WorkloadFromDocumentWithTenant(doc *adapters.ManifestDocument, id, tenant string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+	return workloadFromDoc(doc, id, adapters.NormalizeTenant(tenant), prev, rev)
+}
+
+func workloadFromDoc(doc *adapters.ManifestDocument, id, tenant string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
 	kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
 	if doc.Kind == "Pod" {
 		kind = arkv1.WorkloadKind_WORKLOAD_KIND_POD
@@ -1658,16 +1689,22 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 		telemetry = prev.Telemetry
 	}
 	nodeName := asString(doc.Spec["node_name"])
-	if nodeName == "" {
-		nodeName = "ark-node-01"
+	status := arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+	statusDetail := "Healthy"
+	if strings.EqualFold(asString(doc.Spec["run_strategy"]), "Halted") {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		statusDetail = "Stopped"
+	} else if asBool(doc.Spec["paused"]) {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		statusDetail = "Paused"
 	}
 	return &arkv1.Workload{
 		Id:           id,
-		TenantId:     doc.Metadata.Namespace,
+		TenantId:     adapters.NormalizeTenant(tenant),
 		Name:         doc.Metadata.Name,
 		Kind:         kind,
-		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
-		StatusDetail: "Healthy",
+		Status:       status,
+		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
 			Vcpu:       uint32(asUint64(doc.Spec["vcpu"])),

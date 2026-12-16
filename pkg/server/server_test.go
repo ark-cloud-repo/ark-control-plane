@@ -738,3 +738,204 @@ func TestConsoleWebSocketTicketOnlyAuthUnderRequireAuth(t *testing.T) {
 		t.Fatalf("expected 401 on ticket replay, got err=%v status=%d", replayErr, status)
 	}
 }
+
+func TestExecuteRollbackRejectsTenantOwnershipMismatchBeforeGitCommit(t *testing.T) {
+	ctx := context.Background()
+	manifestPath := "tenants/prod-core/vpc/priv/manifest.yaml"
+	goodOwnerYAML := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: prod-core\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	badSingleDoc := []byte("apiVersion: kubeovn.io/v1\nkind: Vpc\nmetadata:\n  name: priv\n  annotations:\n    ark.cloud/tenant: tenant-b\nspec:\n  cidr_block: 10.90.0.0/16\n")
+	badMultiDoc := append(append([]byte{}, goodOwnerYAML...), []byte("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: rogue\n  namespace: tenant-b\n")...)
+	badTrailingDoc := append(append([]byte{}, goodOwnerYAML...), []byte("---\n: [broken\n")...)
+
+	for _, tc := range []struct {
+		name      string
+		priorYAML []byte
+	}{
+		{name: "single-doc tenant mismatch", priorYAML: badSingleDoc},
+		{name: "second-doc tenant-b configmap", priorYAML: badMultiDoc},
+		{name: "malformed trailing document", priorYAML: badTrailingDoc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("OpenBare: %v", err)
+			}
+			store := cache.NewStore(false)
+			val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+			upg := upgrade.NewManager(store, eng, nil)
+			proxy := consoleproxy.NewProxy([]byte("test-secret-key-for-ark-console"), store, nil)
+			srv := NewServer(store, eng, val, upg, proxy)
+			ts := httptest.NewServer(srv.Handler())
+			t.Cleanup(ts.Close)
+
+			ev1, rev1, err := eng.CommitBundle(
+				ctx,
+				"admin@ark",
+				"127.0.0.1",
+				"prod-core",
+				"Create priv prior state",
+				arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+				"",
+				&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+				nil,
+				[]gitengine.BundleOp{{Path: manifestPath, Content: tc.priorYAML}},
+			)
+			if err != nil {
+				t.Fatalf("CommitBundle 1: %v", err)
+			}
+			store.RecordActivity(ev1)
+
+			ev2, rev2, _, err := eng.CommitWithLeaseCheck(
+				ctx,
+				"admin@ark",
+				"127.0.0.1",
+				"prod-core",
+				rev1.Id,
+				"Fix priv tenant ownership",
+				arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+				"",
+				&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+				nil,
+				func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+					return &gitengine.LeaseCommitResult{
+						Ops:            []gitengine.BundleOp{{Path: manifestPath, Content: goodOwnerYAML}},
+						PendingBatchID: "batch-pending-1",
+						PendingBatch:   json.RawMessage(`{"batch_id":"batch-pending-1"}`),
+					}, nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("CommitWithLeaseCheck 2: %v", err)
+			}
+			treeBefore, err := eng.CurrentTreeFiles()
+			if err != nil {
+				t.Fatalf("CurrentTreeFiles before: %v", err)
+			}
+			if err := store.SyncFromGitTree(treeBefore, rev2); err != nil {
+				t.Fatalf("SyncFromGitTree: %v", err)
+			}
+			store.RecordActivity(ev2)
+
+			headBefore, err := eng.HeadRevision()
+			if err != nil {
+				t.Fatalf("HeadRevision before: %v", err)
+			}
+			pendingBefore, err := eng.ListUnsettledPendingBatches()
+			if err != nil || len(pendingBefore) != 1 {
+				t.Fatalf("ListUnsettledPendingBatches before = %+v, err=%v", pendingBefore, err)
+			}
+			actsBefore := store.ListActivities("", "", 0, 100)
+
+			actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+			_, rbErr := actClient.ExecuteRollback(ctx, connect.NewRequest(&arkv1.ExecuteRollbackRequest{
+				TenantId:   "prod-core",
+				ActivityId: ev2.Id,
+			}))
+			if rbErr == nil || connect.CodeOf(rbErr) != connect.CodeInternal {
+				t.Fatalf("expected CodeInternal on rejected rollback, got %v", rbErr)
+			}
+
+			headAfter, err := eng.HeadRevision()
+			if err != nil {
+				t.Fatalf("HeadRevision after: %v", err)
+			}
+			if headAfter != headBefore {
+				t.Fatalf("ExecuteRollback moved Git HEAD on rejected rollback: before=%s after=%s", headBefore, headAfter)
+			}
+			treeAfter, err := eng.CurrentTreeFiles()
+			if err != nil {
+				t.Fatalf("CurrentTreeFiles after: %v", err)
+			}
+			if len(treeAfter) != len(treeBefore) {
+				t.Fatalf("ExecuteRollback mutated Git tree file count: before=%d after=%d", len(treeBefore), len(treeAfter))
+			}
+			for k, v := range treeBefore {
+				if afterV, ok := treeAfter[k]; !ok || !bytes.Equal(v, afterV) {
+					t.Fatalf("ExecuteRollback mutated Git tree entry %q", k)
+				}
+			}
+			pendingAfter, err := eng.ListUnsettledPendingBatches()
+			if err != nil || len(pendingAfter) != 1 || pendingAfter[0].BatchID != "batch-pending-1" {
+				t.Fatalf("ExecuteRollback altered pending batches on rejected rollback: %+v, err=%v", pendingAfter, err)
+			}
+			if vpc, ok := store.GetVpc("prod-core", "priv"); !ok || vpc.TenantId != "prod-core" {
+				t.Fatalf("expected prod-core priv VPC preserved in cache, got ok=%v vpc=%+v", ok, vpc)
+			}
+			if _, leaked := store.GetVpc("tenant-b", "priv"); leaked {
+				t.Fatal("rejected rollback leaked tenant-b VPC into cache")
+			}
+			if actsAfter := store.ListActivities("", "", 0, 100); len(actsAfter) != len(actsBefore) {
+				t.Fatalf("ExecuteRollback recorded activity on rejected rollback: before=%d after=%d", len(actsBefore), len(actsAfter))
+			}
+		})
+	}
+
+	t.Run("single-doc with explicit end marker allowed", func(t *testing.T) {
+		eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		store := cache.NewStore(false)
+		val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+		upg := upgrade.NewManager(store, eng, nil)
+		proxy := consoleproxy.NewProxy([]byte("test-secret-key-for-ark-console"), store, nil)
+		srv := NewServer(store, eng, val, upg, proxy)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+
+		priorWithEndMarker := append(append([]byte{}, goodOwnerYAML...), []byte("...\n")...)
+		ev1, _, err := eng.CommitBundle(
+			ctx,
+			"admin@ark",
+			"127.0.0.1",
+			"prod-core",
+			"Create priv with end marker",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+			"",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+			nil,
+			[]gitengine.BundleOp{{Path: manifestPath, Content: priorWithEndMarker}},
+		)
+		if err != nil {
+			t.Fatalf("CommitBundle 1: %v", err)
+		}
+		store.RecordActivity(ev1)
+
+		ev2, rev2, err := eng.CommitBundle(
+			ctx,
+			"admin@ark",
+			"127.0.0.1",
+			"prod-core",
+			"Update priv",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+			"",
+			&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+			nil,
+			[]gitengine.BundleOp{{Path: manifestPath, Content: goodOwnerYAML}},
+		)
+		if err != nil {
+			t.Fatalf("CommitBundle 2: %v", err)
+		}
+		treeBefore, _ := eng.CurrentTreeFiles()
+		if err := store.SyncFromGitTree(treeBefore, rev2); err != nil {
+			t.Fatalf("SyncFromGitTree: %v", err)
+		}
+		store.RecordActivity(ev2)
+
+		actClient := arkv1connect.NewActivityServiceClient(ts.Client(), ts.URL)
+		rbResp, rbErr := actClient.ExecuteRollback(ctx, connect.NewRequest(&arkv1.ExecuteRollbackRequest{
+			TenantId:   "prod-core",
+			ActivityId: ev2.Id,
+		}))
+		if rbErr != nil || rbResp == nil || rbResp.Msg.Revision == nil || rbResp.Msg.Revision.Id == "" || rbResp.Msg.Revision.Id == rev2.Id {
+			t.Fatalf("expected single-doc with end marker rollback to succeed with new revision, got resp=%+v err=%v", rbResp, rbErr)
+		}
+		if vpc, ok := store.GetVpc("prod-core", "priv"); !ok || vpc.TenantId != "prod-core" {
+			t.Fatalf("expected prod-core priv VPC after end marker rollback, got ok=%v vpc=%+v", ok, vpc)
+		}
+		treeAfter, _ := eng.CurrentTreeFiles()
+		if !bytes.Equal(treeAfter[manifestPath], priorWithEndMarker) {
+			t.Fatalf("expected rollback tree to restore priorWithEndMarker")
+		}
+	})
+}

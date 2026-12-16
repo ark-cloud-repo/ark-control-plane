@@ -39,13 +39,13 @@ func ParseResourceKind(raw string) (arkv1.ResourceKind, error) {
 		return arkv1.ResourceKind_RESOURCE_KIND_VPC, nil
 	case "subnet", "resource_kind_subnet":
 		return arkv1.ResourceKind_RESOURCE_KIND_SUBNET, nil
-	case "floating-ip", "floatingip", "fip", "resource_kind_floating_ip":
+	case "floating-ip", "floatingip", "fip", "ip", "resource_kind_floating_ip":
 		return arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP, nil
-	case "volume", "pvc", "resource_kind_volume":
+	case "volume", "pvc", "persistentvolumeclaim", "persistent-volume-claim", "resource_kind_volume":
 		return arkv1.ResourceKind_RESOURCE_KIND_VOLUME, nil
-	case "node-roles", "noderoles", "resource_kind_node_roles":
+	case "node-roles", "noderoles", "node", "resource_kind_node_roles":
 		return arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, nil
-	case "plugin", "resource_kind_plugin":
+	case "plugin", "configmap", "resource_kind_plugin":
 		return arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, nil
 	default:
 		return arkv1.ResourceKind_RESOURCE_KIND_UNSPECIFIED, fmt.Errorf("unsupported resource kind %q", raw)
@@ -133,7 +133,7 @@ func (e *Engine) GetRevisionSnapshotDetailed(tenant, revID string) (*SnapshotMet
 		}
 
 		entries = append(entries, &arkv1.ResourceStateEntry{
-			Kind:         snapDoc.Kind,
+			Kind:         adapters.KindDisplayName(adapters.KindFromDir(parts[2])),
 			Id:           id,
 			Name:         snapDoc.Metadata.Name,
 			Relations:    adapters.ExtractRelations(snapDoc),

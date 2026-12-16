@@ -466,7 +466,9 @@ func (w *Watchdog) CompleteSafeRollback(ctx context.Context, resource string) (*
 				return nil, nil, err
 			}
 			if w.store != nil {
-				w.store.SyncFromGitTree(files, rev)
+				if syncErr := w.store.SyncFromGitTree(files, rev); syncErr != nil {
+					return nil, nil, syncErr
+				}
 				w.store.RecordActivity(ev)
 			}
 		}
@@ -564,7 +566,7 @@ func (w *Watchdog) syncWorkloadStatus(resource string, op TrackedOp, status arkv
 		Kind:         kind,
 		Status:       status,
 		StatusDetail: detail,
-		NodeName:     "ark-node-01",
+		NodeName:     strSpecVal(op.Spec["node_name"]),
 		Spec: &arkv1.WorkloadSpec{
 			Nics: nics,
 		},

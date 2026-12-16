@@ -353,6 +353,13 @@ func TestWatchdogOutOfOrderSupersededSettleReleasesRetiredIPs(t *testing.T) {
 			t.Fatalf("ReserveBatchIPs %s (%s->%s): %v", batchID, oldIP, newIP, err)
 		}
 		store.MarkBatchReservationCommitted(res)
+		priorYAML, buildErr := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", name, map[string]any{
+			"id": name, "vcpu": 2, "memory_mib": 2048, "image_ref": "ubuntu:24.04",
+			"nics": []any{map[string]any{"nic_name": "eth0", "subnet_id": "subnet-app", "ip_address": oldIP}},
+		})
+		if buildErr != nil {
+			t.Fatalf("BuildManifest %s: %v", name, buildErr)
+		}
 		rec := PendingBatchRecord{
 			BatchID:     batchID,
 			TenantID:    "prod-core",
@@ -367,7 +374,7 @@ func TestWatchdogOutOfOrderSupersededSettleReleasesRetiredIPs(t *testing.T) {
 					Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
 					IP:          newIP,
 					PriorIP:     oldIP,
-					PriorYAML:   []byte("name: " + name + "\n"),
+					PriorYAML:   priorYAML,
 				},
 			},
 		}
