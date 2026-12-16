@@ -771,15 +771,6 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if nodeName == "" {
 		nodeName, _, _ = unstructured.NestedString(u.Object, "spec", "node_name")
 	}
-	vcpu := nestedUint32(u.Object, "spec", "vcpu")
-	if vcpu == 0 {
-		vcpu = annUint32(u, "ark.cloud/vcpu")
-	}
-	milliCPU := int64(vcpu) * 1000
-	memMib := nestedUint64(u.Object, "spec", "memory_mib")
-	if memMib == 0 {
-		memMib = annUint64(u, "ark.cloud/memory-mib")
-	}
 	imgRef, _, _ := unstructured.NestedString(u.Object, "spec", "image_ref")
 	if imgRef == "" {
 		imgRef = annString(u, "ark.cloud/image-ref")
@@ -788,9 +779,9 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if gpuProfile == "" {
 		gpuProfile = annString(u, "ark.cloud/gpu-profile")
 	}
+	var observedMilliCPU int64
+	var observedMemMiB uint64
 	if containers, ok, _ := unstructured.NestedSlice(u.Object, "spec", "containers"); ok && len(containers) > 0 {
-		var totalMilliCPU int64
-		var totalMemMiB uint64
 		for i, item := range containers {
 			c, ok := item.(map[string]any)
 			if !ok {
@@ -799,25 +790,71 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 			if i == 0 && imgRef == "" {
 				imgRef, _ = c["image"].(string)
 			}
-			if vcpu == 0 {
-				if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
-					if q, err := resource.ParseQuantity(strings.TrimSpace(cpuStr)); err == nil && q.MilliValue() > 0 {
-						totalMilliCPU += q.MilliValue()
+			if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
+				if q, err := resource.ParseQuantity(strings.TrimSpace(cpuStr)); err == nil && q.MilliValue() > 0 {
+					observedMilliCPU += q.MilliValue()
+				}
+			}
+			if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok && strings.TrimSpace(memStr) != "" {
+				observedMemMiB += parseMemoryMiB(memStr)
+			}
+		}
+	}
+	if initContainers, ok, _ := unstructured.NestedSlice(u.Object, "spec", "initContainers"); ok && len(initContainers) > 0 {
+		var maxInitCPU int64
+		var maxInitMem uint64
+		for _, item := range initContainers {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			restartPolicy, _, _ := unstructured.NestedString(c, "restartPolicy")
+			isSidecar := strings.EqualFold(strings.TrimSpace(restartPolicy), "Always")
+			if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
+				if q, err := resource.ParseQuantity(strings.TrimSpace(cpuStr)); err == nil && q.MilliValue() > 0 {
+					if isSidecar {
+						observedMilliCPU += q.MilliValue()
+					} else if q.MilliValue() > maxInitCPU {
+						maxInitCPU = q.MilliValue()
 					}
 				}
 			}
-			if memMib == 0 {
-				if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok {
-					totalMemMiB += parseMemoryMiB(memStr)
+			if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok && strings.TrimSpace(memStr) != "" {
+				if m := parseMemoryMiB(memStr); m > 0 {
+					if isSidecar {
+						observedMemMiB += m
+					} else if m > maxInitMem {
+						maxInitMem = m
+					}
 				}
 			}
 		}
-		if vcpu == 0 && totalMilliCPU > 0 {
-			milliCPU = totalMilliCPU
-			vcpu = uint32(totalMilliCPU / 1000)
+		if maxInitCPU > observedMilliCPU {
+			observedMilliCPU = maxInitCPU
 		}
+		if maxInitMem > observedMemMiB {
+			observedMemMiB = maxInitMem
+		}
+	}
+	var vcpu uint32
+	var milliCPU int64
+	if observedMilliCPU > 0 {
+		milliCPU = observedMilliCPU
+		vcpu = uint32(observedMilliCPU / 1000)
+	} else {
+		vcpu = nestedUint32(u.Object, "spec", "vcpu")
+		if vcpu == 0 {
+			vcpu = annUint32(u, "ark.cloud/vcpu")
+		}
+		milliCPU = int64(vcpu) * 1000
+	}
+	var memMib uint64
+	if observedMemMiB > 0 {
+		memMib = observedMemMiB
+	} else {
+		memMib = nestedUint64(u.Object, "spec", "memory_mib")
 		if memMib == 0 {
-			memMib = totalMemMiB
+			memMib = annUint64(u, "ark.cloud/memory-mib")
 		}
 	}
 
@@ -843,8 +880,16 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
 	}
 	preserveWorkloadFields(s.store, w, false, false)
-	if w.Spec != nil && w.Spec.Vcpu != vcpu {
+	if observedMilliCPU > 0 {
+		milliCPU = observedMilliCPU
+		if w.Spec != nil {
+			w.Spec.Vcpu = uint32(observedMilliCPU / 1000)
+		}
+	} else if w.Spec != nil && w.Spec.Vcpu != vcpu {
 		milliCPU = int64(w.Spec.Vcpu) * 1000
+	}
+	if observedMemMiB > 0 && w.Spec != nil {
+		w.Spec.MemoryMib = observedMemMiB
 	}
 	s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
 	if obs := s.getBatchObserver(); obs != nil {

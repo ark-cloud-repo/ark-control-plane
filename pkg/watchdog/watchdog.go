@@ -466,7 +466,9 @@ func (w *Watchdog) CompleteSafeRollback(ctx context.Context, resource string) (*
 				return nil, nil, err
 			}
 			if w.store != nil {
-				w.store.SyncFromGitTree(files, rev)
+				if syncErr := w.store.SyncFromGitTree(files, rev); syncErr != nil {
+					return nil, nil, syncErr
+				}
 				w.store.RecordActivity(ev)
 			}
 		}

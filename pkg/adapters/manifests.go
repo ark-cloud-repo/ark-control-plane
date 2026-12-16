@@ -142,9 +142,9 @@ type ManifestDocument struct {
 	RawSpec    map[string]any    `yaml:"-"`
 }
 
-func (d *ManifestDocument) EffectiveTenant() string {
+func (d *ManifestDocument) ExplicitTenant() string {
 	if d == nil {
-		return NormalizeTenant("")
+		return ""
 	}
 	if d.Metadata.Annotations != nil {
 		if t := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/tenant"]); t != "" {
@@ -154,7 +154,62 @@ func (d *ManifestDocument) EffectiveTenant() string {
 	if strings.TrimSpace(d.Metadata.Namespace) != "" {
 		return NormalizeTenant(d.Metadata.Namespace)
 	}
+	return ""
+}
+
+func (d *ManifestDocument) EffectiveTenant() string {
+	if explicit := d.ExplicitTenant(); explicit != "" {
+		return explicit
+	}
 	return NormalizeTenant("")
+}
+
+func (d *ManifestDocument) ResolveOwnedTenant(expectedTenant string) (string, error) {
+	var annTenant, nsTenant string
+	if d != nil {
+		if d.Metadata.Annotations != nil {
+			if t := strings.TrimSpace(d.Metadata.Annotations["ark.cloud/tenant"]); t != "" {
+				annTenant = NormalizeTenant(t)
+			}
+		}
+		if ns := strings.TrimSpace(d.Metadata.Namespace); ns != "" {
+			if d.CanonicalArkKind() != arkv1.ResourceKind_RESOURCE_KIND_PLUGIN || NormalizeTenant(ns) != "ark-system" {
+				nsTenant = NormalizeTenant(ns)
+			}
+		}
+	}
+	if annTenant != "" && nsTenant != "" && annTenant != nsTenant {
+		return "", fmt.Errorf("manifest tenant conflict between annotation %q and namespace %q", annTenant, nsTenant)
+	}
+	trimmedExpected := strings.TrimSpace(expectedTenant)
+	if trimmedExpected == "" {
+		return d.EffectiveTenant(), nil
+	}
+	expected := NormalizeTenant(trimmedExpected)
+	if annTenant != "" && annTenant != expected {
+		return "", fmt.Errorf("manifest tenant mismatch: expected %q, got annotation %q", expected, annTenant)
+	}
+	if nsTenant != "" && nsTenant != expected {
+		return "", fmt.Errorf("manifest tenant mismatch: expected %q, got namespace %q", expected, nsTenant)
+	}
+	return expected, nil
+}
+
+func TenantFromManifestPath(p string) (string, bool) {
+	clean := path.Clean(strings.TrimPrefix(strings.TrimSpace(p), "/"))
+	parts := strings.Split(clean, "/")
+	if len(parts) >= 2 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" {
+		return NormalizeTenant(parts[1]), true
+	}
+	return "", false
+}
+
+func ParseVolumeAccessMode(raw string) arkv1.VolumeAccessMode {
+	norm, _ := normalizeAccessMode(raw)
+	if norm == "RWX" {
+		return arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
+	}
+	return arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO
 }
 
 func (d *ManifestDocument) CanonicalArkKind() arkv1.ResourceKind {
@@ -470,12 +525,23 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			"pod":  map[string]any{},
 		},
 	}
+	seenNetNames := map[string]bool{"default": true}
+	if len(nics) > 0 {
+		if pName := clampDNS1123Label(sanitizeDNS1123Label(strings.TrimSpace(stringVal(nics[0], "nic_name"))), 63); pName != "" {
+			seenNetNames[pName] = true
+		}
+	}
+	seenProviders := map[string]bool{}
 	for i := 1; i < len(nics); i++ {
 		sub := strings.TrimSpace(stringVal(nics[i], "subnet_id"))
 		netName := clampDNS1123Label(sanitizeDNS1123Label(firstNonEmpty(stringVal(nics[i], "nic_name"), fmt.Sprintf("net%d", i))), 63)
 		if netName == "" || netName == "default" {
 			netName = fmt.Sprintf("net%d", i)
 		}
+		if seenNetNames[netName] {
+			return nil, fmt.Errorf("duplicate secondary NIC name %q after normalization", netName)
+		}
+		seenNetNames[netName] = true
 		secIface := map[string]any{
 			"bridge": map[string]any{},
 			"name":   netName,
@@ -485,13 +551,18 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 		}
 		interfaces = append(interfaces, secIface)
 		multusNet := firstNonEmpty(sub, netName)
+		provider := fmt.Sprintf("%s.%s.ovn.kubernetes.io", multusNet, ns)
+		providerKey := strings.ToLower(provider)
+		if seenProviders[providerKey] {
+			return nil, fmt.Errorf("duplicate secondary NIC network provider %q for subnet/network %q", provider, multusNet)
+		}
+		seenProviders[providerKey] = true
 		networks = append(networks, map[string]any{
 			"name": netName,
 			"multus": map[string]any{
 				"networkName": ns + "/" + multusNet,
 			},
 		})
-		provider := fmt.Sprintf("%s.%s.ovn.kubernetes.io", multusNet, ns)
 		if sub != "" {
 			templateAnns[provider+"/logical_switch"] = sub
 		}
@@ -506,21 +577,38 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	var disks []any
 	var vmVolumes []any
 	hasPVC := false
-	nextBootOrder := 2
+	bootableCount := 0
 	for _, v := range vols {
 		if strings.TrimSpace(stringVal(v, "volume_id")) != "" {
 			hasPVC = true
-			break
+			if boolValAny(v["bootable"]) {
+				bootableCount++
+			}
 		}
 	}
-	if imgRef != "" || !hasPVC {
+	if bootableCount > 1 {
+		return nil, fmt.Errorf("at most one bootable volume is allowed, got %d", bootableCount)
+	}
+	hasContainerDisk := imgRef != "" || !hasPVC
+	nextBootOrder := 1
+	if hasContainerDisk && bootableCount > 0 {
+		nextBootOrder = 3
+	} else if hasContainerDisk || bootableCount > 0 {
+		nextBootOrder = 2
+	}
+	if hasContainerDisk {
 		diskImage := imgRef
 		if diskImage == "" {
 			diskImage = DefaultVMContainerDiskImage
 		}
+		containerBootOrder := 1
+		if bootableCount > 0 {
+			containerBootOrder = 2
+		}
 		disks = append(disks, map[string]any{
-			"disk": map[string]any{"bus": "virtio"},
-			"name": "containerdisk",
+			"bootOrder": containerBootOrder,
+			"disk":      map[string]any{"bus": "virtio"},
+			"name":      "containerdisk",
 		})
 		vmVolumes = append(vmVolumes, map[string]any{
 			"containerDisk": map[string]any{"image": diskImage},
@@ -674,6 +762,11 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 			annotations["ovn.kubernetes.io/mac_address"] = mac
 		}
 		if len(nics) > 1 {
+			seenNetNames := map[string]bool{"default": true}
+			if pName := clampDNS1123Label(sanitizeDNS1123Label(strings.TrimSpace(stringVal(nics[0], "nic_name"))), 63); pName != "" {
+				seenNetNames[pName] = true
+			}
+			seenProviders := map[string]bool{}
 			var multusRefs []string
 			for i := 1; i < len(nics); i++ {
 				sub := strings.TrimSpace(stringVal(nics[i], "subnet_id"))
@@ -681,9 +774,18 @@ func BuildPodYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 				if netName == "" || netName == "default" {
 					netName = fmt.Sprintf("net%d", i)
 				}
+				if seenNetNames[netName] {
+					return nil, fmt.Errorf("duplicate secondary NIC name %q after normalization", netName)
+				}
+				seenNetNames[netName] = true
 				multusNet := firstNonEmpty(sub, netName)
-				multusRefs = append(multusRefs, ns+"/"+multusNet)
 				provider := fmt.Sprintf("%s.%s.ovn.kubernetes.io", multusNet, ns)
+				providerKey := strings.ToLower(provider)
+				if seenProviders[providerKey] {
+					return nil, fmt.Errorf("duplicate secondary NIC network provider %q for subnet/network %q", provider, multusNet)
+				}
+				seenProviders[providerKey] = true
+				multusRefs = append(multusRefs, ns+"/"+multusNet)
 				if sub != "" {
 					annotations[provider+"/logical_switch"] = sub
 				}

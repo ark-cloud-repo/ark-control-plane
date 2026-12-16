@@ -1631,7 +1631,7 @@ func WorkloadToSpecMap(w *arkv1.Workload) map[string]any {
 	}
 }
 
-func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) {
+func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef) error {
 	newWorkloads := make(map[string]*arkv1.Workload)
 	newVpcs := make(map[string]*arkv1.Vpc)
 	newSubnets := make(map[string]*arkv1.Subnet)
@@ -1654,13 +1654,20 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			continue
 		}
 		tenant := doc.EffectiveTenant()
+		if pathTenant, ok := adapters.TenantFromManifestPath(p); ok {
+			resolved, err := doc.ResolveOwnedTenant(pathTenant)
+			if err != nil {
+				return err
+			}
+			tenant = resolved
+		}
 		id := doc.Metadata.Annotations["ark.cloud/resource-id"]
 		if id == "" {
 			id = doc.Metadata.Name
 		}
 		switch doc.Kind {
 		case "VirtualMachine", "Pod":
-			w := workloadFromDoc(doc, id, oldWorkloads[id], rev)
+			w := workloadFromDoc(doc, id, tenant, oldWorkloads[id], rev)
 			newWorkloads[w.Id] = w
 			if w.Spec != nil {
 				for _, nic := range w.Spec.Nics {
@@ -1674,7 +1681,9 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			}
 		case "Vpc":
 			if prev, ok := oldVpcs[id]; ok {
-				newVpcs[id] = proto.Clone(prev).(*arkv1.Vpc)
+				clone := proto.Clone(prev).(*arkv1.Vpc)
+				clone.TenantId = tenant
+				newVpcs[id] = clone
 			} else {
 				newVpcs[id] = &arkv1.Vpc{
 					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
@@ -1685,6 +1694,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		case "Subnet":
 			if prev, ok := oldSubnets[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Subnet)
+				clone.TenantId = tenant
 				if v, ok := doc.Spec["nat_outgoing"].(bool); ok {
 					clone.NatOutgoing = v
 				}
@@ -1698,8 +1708,15 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				}
 			}
 		case "Volume", "PersistentVolumeClaim":
+			accessMode := adapters.ParseVolumeAccessMode(asString(doc.Spec["access_mode"]))
+			poolName := asString(doc.Spec["pool_name"])
 			if prev, ok := oldVolumes[id]; ok {
 				clone := proto.Clone(prev).(*arkv1.Volume)
+				clone.TenantId = tenant
+				clone.AccessMode = accessMode
+				if poolName != "" {
+					clone.PoolName = poolName
+				}
 				if sz := asUint64(doc.Spec["size_gib"]); sz > 0 {
 					clone.SizeGib = sz
 				}
@@ -1707,8 +1724,8 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			} else {
 				newVolumes[id] = &arkv1.Volume{
 					Id: id, TenantId: tenant, Name: doc.Metadata.Name,
-					PoolName: asString(doc.Spec["pool_name"]), SizeGib: asUint64(doc.Spec["size_gib"]),
-					Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
+					PoolName: poolName, SizeGib: asUint64(doc.Spec["size_gib"]),
+					AccessMode: accessMode, Status: arkv1.VolumeStatus_VOLUME_STATUS_BOUND, ImportProgressPct: 100,
 				}
 			}
 		case "FloatingIP", "IP":
@@ -1745,13 +1762,18 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 		}
 	}
 	s.PublishTopology(DefaultTenant, "")
+	return nil
 }
 
 func WorkloadFromDocument(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
-	return workloadFromDoc(doc, id, prev, rev)
+	return workloadFromDoc(doc, id, doc.EffectiveTenant(), prev, rev)
 }
 
-func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+func WorkloadFromDocumentWithTenant(doc *adapters.ManifestDocument, id, tenant string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
+	return workloadFromDoc(doc, id, adapters.NormalizeTenant(tenant), prev, rev)
+}
+
+func workloadFromDoc(doc *adapters.ManifestDocument, id, tenant string, prev *arkv1.Workload, rev *arkv1.RevisionRef) *arkv1.Workload {
 	kind := arkv1.WorkloadKind_WORKLOAD_KIND_VM
 	if doc.Kind == "Pod" {
 		kind = arkv1.WorkloadKind_WORKLOAD_KIND_POD
@@ -1803,7 +1825,7 @@ func workloadFromDoc(doc *adapters.ManifestDocument, id string, prev *arkv1.Work
 	}
 	return &arkv1.Workload{
 		Id:           id,
-		TenantId:     doc.EffectiveTenant(),
+		TenantId:     adapters.NormalizeTenant(tenant),
 		Name:         doc.Metadata.Name,
 		Kind:         kind,
 		Status:       status,

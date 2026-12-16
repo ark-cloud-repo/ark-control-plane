@@ -859,7 +859,9 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	s.store.SyncFromGitTree(files, rev)
+	if err := s.store.SyncFromGitTree(files, rev); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
 	s.store.RecordActivity(ev)
 	rbPaths := make([]string, 0, len(files))
 	for p := range files {

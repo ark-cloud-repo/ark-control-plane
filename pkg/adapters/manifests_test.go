@@ -428,3 +428,101 @@ spec:
 		t.Fatalf("unexpected updated single doc YAML (before=%q):\n%s", before, string(updated))
 	}
 }
+
+func TestVirtualMachineBootOrderAndMultiNICProviderValidation(t *testing.T) {
+	vmDataPVC, err := BuildVirtualMachineYAML("prod-core", "vm-data-pvc", map[string]any{
+		"image_ref": "vm:v1",
+		"volumes": []any{
+			map[string]any{"volume_id": "data", "bootable": false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML image + data PVC: %v", err)
+	}
+	var rawData map[string]any
+	if err := yaml.Unmarshal(vmDataPVC, &rawData); err != nil {
+		t.Fatalf("unmarshal vmDataPVC: %v", err)
+	}
+	disksData := rawData["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["domain"].(map[string]any)["devices"].(map[string]any)["disks"].([]any)
+	if len(disksData) != 2 {
+		t.Fatalf("expected 2 disks, got %+v", disksData)
+	}
+	if disksData[0].(map[string]any)["name"] != "containerdisk" || disksData[0].(map[string]any)["bootOrder"] != 1 ||
+		disksData[1].(map[string]any)["bootOrder"] != 2 {
+		t.Fatalf("expected containerdisk bootOrder=1 and data PVC bootOrder=2, got %+v", disksData)
+	}
+
+	vmBootPVC, err := BuildVirtualMachineYAML("prod-core", "vm-boot-pvc", map[string]any{
+		"image_ref": "vm:v1",
+		"volumes": []any{
+			map[string]any{"volume_id": "os-disk", "bootable": true},
+			map[string]any{"volume_id": "data-disk", "bootable": false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML boot PVC + image: %v", err)
+	}
+	var rawBoot map[string]any
+	if err := yaml.Unmarshal(vmBootPVC, &rawBoot); err != nil {
+		t.Fatalf("unmarshal vmBootPVC: %v", err)
+	}
+	disksBoot := rawBoot["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["domain"].(map[string]any)["devices"].(map[string]any)["disks"].([]any)
+	if len(disksBoot) != 3 ||
+		disksBoot[0].(map[string]any)["bootOrder"] != 2 ||
+		disksBoot[1].(map[string]any)["bootOrder"] != 1 ||
+		disksBoot[2].(map[string]any)["bootOrder"] != 3 {
+		t.Fatalf("expected os-disk=1, containerdisk=2, data-disk=3, got %+v", disksBoot)
+	}
+
+	if _, err := BuildVirtualMachineYAML("prod-core", "vm-two-boot", map[string]any{
+		"image_ref": "vm:v1",
+		"volumes": []any{
+			map[string]any{"volume_id": "os-1", "bootable": true},
+			map[string]any{"volume_id": "os-2", "bootable": true},
+		},
+	}); err == nil {
+		t.Fatal("expected error when multiple bootable PVCs are specified")
+	}
+
+	dupProviderNICs := map[string]any{
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "a", "ip_address": "10.0.1.2"},
+			map[string]any{"nic_name": "eth1", "subnet_id": "b", "ip_address": "10.0.0.2"},
+			map[string]any{"nic_name": "eth2", "subnet_id": "b", "ip_address": "10.0.0.3"},
+		},
+	}
+	if _, err := BuildVirtualMachineYAML("team", "vm-dup-prov", dupProviderNICs); err == nil {
+		t.Fatal("expected BuildVirtualMachineYAML error for duplicate secondary NIC provider")
+	}
+	if _, err := BuildPodYAML("team", "pod-dup-prov", dupProviderNICs); err == nil {
+		t.Fatal("expected BuildPodYAML error for duplicate secondary NIC provider")
+	}
+
+	dupNameNICs := map[string]any{
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "a"},
+			map[string]any{"nic_name": "eth_1", "subnet_id": "b"},
+			map[string]any{"nic_name": "ETH-1", "subnet_id": "c"},
+		},
+	}
+	if _, err := BuildVirtualMachineYAML("team", "vm-dup-name", dupNameNICs); err == nil {
+		t.Fatal("expected BuildVirtualMachineYAML error for duplicate normalized secondary NIC name")
+	}
+	if _, err := BuildPodYAML("team", "pod-dup-name", dupNameNICs); err == nil {
+		t.Fatal("expected BuildPodYAML error for duplicate normalized secondary NIC name")
+	}
+
+	dupCaseProviderNICs := map[string]any{
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "a", "ip_address": "10.0.1.2"},
+			map[string]any{"nic_name": "eth1", "subnet_id": "SubB", "ip_address": "10.0.0.2"},
+			map[string]any{"nic_name": "eth2", "subnet_id": "subb", "ip_address": "10.0.0.3"},
+		},
+	}
+	if _, err := BuildVirtualMachineYAML("team", "vm-dup-case-prov", dupCaseProviderNICs); err == nil {
+		t.Fatal("expected BuildVirtualMachineYAML error for case-variant duplicate secondary NIC provider")
+	}
+	if _, err := BuildPodYAML("team", "pod-dup-case-prov", dupCaseProviderNICs); err == nil {
+		t.Fatal("expected BuildPodYAML error for case-variant duplicate secondary NIC provider")
+	}
+}
