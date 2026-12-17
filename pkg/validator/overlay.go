@@ -16,29 +16,53 @@ type stagedSubnetInfo struct {
 	vpcID     string
 }
 
+type stagedVpcInfo struct {
+	tenant string
+	prefix netip.Prefix
+}
+
+type stagedClusterSubnetInfo struct {
+	tenant string
+}
+
+type stagedWorkloadUsage struct {
+	milliCPU int64
+	memMib   uint64
+}
+
 type stagedOverlay struct {
-	vpcs          map[string]netip.Prefix
-	subnets       map[string]stagedSubnetInfo
-	volumes       map[string]bool
-	workloads     map[string]bool
-	deleted       map[string]bool
-	releasedIPs   map[string]bool
-	releasedVLANs map[uint32]bool
-	stagedIPs     map[string]string
-	stagedVLANs   map[uint32]string
+	vpcs                  map[string]netip.Prefix
+	subnets               map[string]stagedSubnetInfo
+	clusterVpcs           map[string]stagedVpcInfo
+	clusterSubnets        map[string]stagedClusterSubnetInfo
+	deletedClusterVpcs    map[string]bool
+	deletedClusterSubnets map[string]bool
+	volumes               map[string]bool
+	workloads             map[string]bool
+	workloadUsage         map[string]stagedWorkloadUsage
+	deleted               map[string]bool
+	releasedIPs           map[string]bool
+	releasedVLANs         map[uint32]bool
+	stagedIPs             map[string]string
+	stagedVLANs           map[uint32]string
 }
 
 func newStagedOverlay() *stagedOverlay {
 	return &stagedOverlay{
-		vpcs:          make(map[string]netip.Prefix),
-		subnets:       make(map[string]stagedSubnetInfo),
-		volumes:       make(map[string]bool),
-		workloads:     make(map[string]bool),
-		deleted:       make(map[string]bool),
-		releasedIPs:   make(map[string]bool),
-		releasedVLANs: make(map[uint32]bool),
-		stagedIPs:     make(map[string]string),
-		stagedVLANs:   make(map[uint32]string),
+		vpcs:                  make(map[string]netip.Prefix),
+		subnets:               make(map[string]stagedSubnetInfo),
+		clusterVpcs:           make(map[string]stagedVpcInfo),
+		clusterSubnets:        make(map[string]stagedClusterSubnetInfo),
+		deletedClusterVpcs:    make(map[string]bool),
+		deletedClusterSubnets: make(map[string]bool),
+		volumes:               make(map[string]bool),
+		workloads:             make(map[string]bool),
+		workloadUsage:         make(map[string]stagedWorkloadUsage),
+		deleted:               make(map[string]bool),
+		releasedIPs:           make(map[string]bool),
+		releasedVLANs:         make(map[uint32]bool),
+		stagedIPs:             make(map[string]string),
+		stagedVLANs:           make(map[uint32]string),
 	}
 }
 

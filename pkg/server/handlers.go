@@ -164,41 +164,105 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
 	}
+	if w.Kind != arkv1.WorkloadKind_WORKLOAD_KIND_VM {
+		return nil, connect.NewError(connect.CodeUnimplemented, fmt.Errorf("power actions are only supported for VirtualMachine workloads"))
+	}
+	var targetDetail string
+	var targetRunStrategy string
 	switch req.Msg.Action {
-	case arkv1.PowerAction_POWER_ACTION_START, arkv1.PowerAction_POWER_ACTION_RESUME, arkv1.PowerAction_POWER_ACTION_RESTART:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
-		w.StatusDetail = "Healthy"
+	case arkv1.PowerAction_POWER_ACTION_START, arkv1.PowerAction_POWER_ACTION_RESUME:
+		targetDetail = "Starting (requested)"
+		targetRunStrategy = "Always"
 	case arkv1.PowerAction_POWER_ACTION_STOP, arkv1.PowerAction_POWER_ACTION_FORCE_STOP:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
-		w.StatusDetail = "Stopped"
-	case arkv1.PowerAction_POWER_ACTION_PAUSE:
-		w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
-		w.StatusDetail = "Paused"
+		targetDetail = "Stopping (requested)"
+		targetRunStrategy = "Halted"
+	case arkv1.PowerAction_POWER_ACTION_PAUSE, arkv1.PowerAction_POWER_ACTION_RESTART:
+		return nil, connect.NewError(connect.CodeUnimplemented, fmt.Errorf("power action %s is not supported", req.Msg.Action.String()))
 	default:
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported power action"))
 	}
-	s.store.UpsertWorkload(w)
+
+	tenant := adapters.NormalizeTenant(w.TenantId)
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	manifestPath, pErr := adapters.ManifestPath(tenant, resKind, w.Name)
+	if pErr != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, pErr)
+	}
+	powerOp := &arkv1.TransactionOperation{
+		OperationId: "op-power-action",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		Kind:        resKind,
+		TenantId:    tenant,
+		TargetName:  w.Name,
+	}
+	if _, uErr := s.findUnsettledTargetConflict([]*arkv1.TransactionOperation{powerOp}); uErr != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, uErr)
+	}
+
 	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), w.TenantId,
+	sourceIP := sourceIPFromContext(ctx)
+	var committedPaths []string
+	var leaseUnsettledErr error
+	onLeaseAcquired := func() {
+		_, leaseUnsettledErr = s.findUnsettledTargetConflict([]*arkv1.TransactionOperation{powerOp})
+	}
+	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+		ctx,
+		id.Actor,
+		sourceIP,
+		tenant,
+		"",
 		fmt.Sprintf("%s %s", req.Msg.Action.String(), w.Name),
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING,
+		"",
 		&arkv1.ValidationTiming{PreflightUs: 40, DryRunMs: 1, ReconcileMs: 2},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
-			BadgeLabel: "POWER",
-			TargetKind: "VirtualMachine",
-			TargetName: w.Name,
-			Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
-			StateLabel: w.Status.String(),
-		}},
-		nil,
+		onLeaseAcquired,
+		func(_ string, currentFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if leaseUnsettledErr != nil {
+				return nil, leaseUnsettledErr
+			}
+			curRaw, exists := currentFiles[manifestPath]
+			if !exists || strings.TrimSpace(string(curRaw)) == "" {
+				return nil, ErrPowerTargetNotInGit
+			}
+			yamlBytes, beforeStrategy, pErr := adapters.UpdateVirtualMachinePowerYAML(curRaw, tenant, w.Name, targetRunStrategy)
+			if pErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPowerManifestInvalid, pErr)
+			}
+			if beforeStrategy == "" {
+				beforeStrategy = "Always"
+			}
+			bundleOps := []gitengine.BundleOp{{Path: manifestPath, Content: yamlBytes}}
+			committedPaths = []string{manifestPath}
+			return &gitengine.LeaseCommitResult{
+				Ops: bundleOps,
+				Actions: []*arkv1.ActionItem{{
+					ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
+					BadgeLabel: "POWER",
+					TargetKind: adapters.KindDisplayName(resKind),
+					TargetName: w.Name,
+					Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
+					Deltas:     []*arkv1.FieldDelta{{Field: "run_strategy", BeforeValue: beforeStrategy, AfterValue: targetRunStrategy}},
+					StateLabel: "Reconciling",
+				}},
+			}, nil
+		},
 	)
 	if err != nil {
+		if errors.Is(err, ErrPowerTargetNotInGit) {
+			return nil, connect.NewError(connect.CodeNotFound, err)
+		}
+		if errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) || errors.Is(err, ErrPowerManifestInvalid) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	w.Status = arkv1.WorkloadStatus_WORKLOAD_STATUS_RECONCILING
+	w.StatusDetail = targetDetail
+	w.Revision = rev
+	s.store.UpsertWorkload(w)
 	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, w.TenantId, nil)
+	s.notifyPostCommit(ctx, rev.Id, tenant, committedPaths)
 	return connect.NewResponse(&arkv1.PowerActionWorkloadResponse{
 		Workload: w,
 		Receipt:  &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
@@ -548,7 +612,16 @@ func (s *services) CreateVolume(ctx context.Context, req *connect.Request[arkv1.
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
 	poolName := req.Msg.PoolName
 	if poolName == "" {
-		poolName = "ceph-nvme-block"
+		pools := s.store.ListStoragePools()
+		for _, p := range pools {
+			if p.DefaultPool {
+				poolName = p.Name
+				break
+			}
+		}
+		if poolName == "" && len(pools) > 0 {
+			poolName = pools[0].Name
+		}
 	}
 	specStruct, err := structpb.NewStruct(map[string]any{
 		"id":               req.Msg.Name,
@@ -1047,6 +1120,46 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 		return nil, err
 	}
 	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrdered(ctx, preparedOps)
+	var gitFiles map[string][]byte
+	if s.engine != nil {
+		var fErr error
+		gitFiles, fErr = s.engine.CurrentTreeFiles()
+		if fErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, fErr)
+		}
+	}
+	if _, nsFail := s.validator.ValidateTenantNamespaces(ctx, preparedOps, gitFiles); nsFail != nil {
+		valid = false
+		results = append(results, nsFail)
+	}
+	if gitFiles != nil {
+		simDeletes := make(map[string]bool)
+		simOwners := make(map[string]string)
+		for _, op := range validator.TopologicalSortOps(preparedOps) {
+			if op == nil {
+				continue
+			}
+			specMap := map[string]any{}
+			if op.Spec != nil {
+				specMap = op.Spec.AsMap()
+			}
+			if netErr := s.validateOpClusterNetworks(op, specMap, gitFiles, simDeletes, simOwners); netErr != nil {
+				valid = false
+				code := "OWNER_CONFLICT"
+				if errors.Is(netErr, ErrClusterNetworkReserved) {
+					code = "RESERVED_NAME"
+				}
+				results = append(results, &arkv1.OperationValidationResult{
+					OperationId:  op.OperationId,
+					Passed:       false,
+					Stage:        "preflight",
+					Field:        "spec",
+					ErrorCode:    code,
+					ErrorMessage: netErr.Error(),
+				})
+			}
+		}
+	}
 	if s.engine != nil {
 		headAfterRead, hErr := s.engine.HeadRevision()
 		if hErr != nil {
@@ -1085,9 +1198,16 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-var ErrWatchdogRequired = errors.New("WATCHDOG_REQUIRED: staged, ghost, partial-NIC, and multi-op mutating commits require BatchWatchdog runtime IP retention")
-var ErrUnsettledDeletePending = errors.New("RESOURCE_UNSETTLED_DELETE: target resource has an unsettled delete transaction")
-var ErrUnsettledTransactionPending = errors.New("RESOURCE_UNSETTLED_TX: target resource has an unsettled transaction")
+var (
+	ErrWatchdogRequired            = errors.New("WATCHDOG_REQUIRED: staged, ghost, partial-NIC, and multi-op mutating commits require BatchWatchdog runtime IP retention")
+	ErrUnsettledDeletePending      = errors.New("RESOURCE_UNSETTLED_DELETE: target resource has an unsettled delete transaction")
+	ErrUnsettledTransactionPending = errors.New("RESOURCE_UNSETTLED_TX: target resource has an unsettled transaction")
+	ErrPowerTargetNotInGit         = errors.New("POWER_TARGET_NOT_IN_GIT: target workload manifest does not exist in Git")
+	ErrPowerManifestInvalid        = errors.New("POWER_MANIFEST_INVALID: target workload manifest is invalid or ownership mismatch")
+	ErrClusterNetworkConflict      = errors.New("CLUSTER_NETWORK_CONFLICT: cluster-scoped VPC or Subnet conflicts with another tenant")
+	ErrClusterNetworkOwnerConflict = errors.New("OWNER_CONFLICT: cross-tenant cluster network conflict")
+	ErrClusterNetworkReserved      = errors.New("RESERVED_NAME: built-in cluster network cannot be modified")
+)
 
 func (s *services) findUnsettledTargetConflict(ops []*arkv1.TransactionOperation) (string, error) {
 	if s.batchWatchdog == nil || s.engine == nil {
@@ -1399,15 +1519,30 @@ func (s *services) applyTransactionCore(
 		for _, r := range results {
 			if !r.Passed {
 				code := connect.CodeInvalidArgument
-				if r.ErrorCode == "IP_CONFLICT" || r.ErrorCode == "DUPLICATE_NAME" || r.ErrorCode == "VLAN_COLLISION" {
+				switch r.ErrorCode {
+				case "IP_CONFLICT", "DUPLICATE_NAME", "VLAN_COLLISION":
 					code = connect.CodeAlreadyExists
-				} else if r.ErrorCode == "RESOURCE_STALE" {
+				case "OWNER_CONFLICT", "NAMESPACE_DRY_RUN_REJECTED":
+					code = connect.CodePermissionDenied
+				case "RESOURCE_STALE":
 					code = connect.CodeAborted
 				}
 				return nil, false, connect.NewError(code, fmt.Errorf("%s: %s", r.ErrorCode, r.ErrorMessage))
 			}
 		}
 		return nil, false, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("transaction validation failed"))
+	}
+	var preGitFiles map[string][]byte
+	if s.engine != nil {
+		var fErr error
+		preGitFiles, fErr = s.engine.CurrentTreeFiles()
+		if fErr != nil {
+			return nil, false, connect.NewError(connect.CodeInternal, fErr)
+		}
+	}
+	approvedNS, nsFail := s.validator.ValidateTenantNamespaces(ctx, orderedOps, preGitFiles)
+	if nsFail != nil {
+		return nil, false, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage))
 	}
 
 	var primaryTenant string
@@ -1470,6 +1605,9 @@ func (s *services) applyTransactionCore(
 			var members []watchdog.BatchMember
 			mergedOps = make([]*arkv1.TransactionOperation, 0, len(orderedOps))
 			committedPaths = make([]string, 0, len(orderedOps))
+			emittedNS := make(map[string]bool)
+			queuedDeletes := make(map[string]bool)
+			batchNetOwners := make(map[string]string)
 
 			for _, op := range orderedOps {
 				if op == nil {
@@ -1519,8 +1657,14 @@ func (s *services) applyTransactionCore(
 				}
 
 				specMap := map[string]any{}
-				if rop, ok := rawByOpID[opCopy.OperationId]; ok && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && rop.Spec != nil {
-					specMap = rop.Spec.AsMap()
+				rawSpec := map[string]any{}
+				if rop, ok := rawByOpID[opCopy.OperationId]; ok && rop.Spec != nil {
+					rawSpec = rop.Spec.AsMap()
+					if opCopy.PartialNicRewire || opCopy.PatchUpdate {
+						specMap = rop.Spec.AsMap()
+					} else if opCopy.Spec != nil {
+						specMap = opCopy.Spec.AsMap()
+					}
 				} else if opCopy.Spec != nil {
 					specMap = opCopy.Spec.AsMap()
 				}
@@ -1536,10 +1680,24 @@ func (s *services) applyTransactionCore(
 				}
 
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && priorSpec != nil {
-					specMap = jevbridge.MergeSpecPatch(priorSpec, specMap, opCopy.PartialNicRewire)
+					specMap = mergePatchSpecWithPowerOverride(priorSpec, specMap, opCopy.PartialNicRewire)
 					if st, sErr := structpb.NewStruct(specMap); sErr == nil {
 						opCopy.Spec = st
 					}
+				}
+				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE &&
+					opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE &&
+					!hasExplicitPowerState(rawSpec) && priorSpec != nil {
+					if priorRS := strings.TrimSpace(strFromMap(priorSpec, "run_strategy")); priorRS != "" {
+						specMap["run_strategy"] = priorRS
+						if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+							opCopy.Spec = st
+						}
+					}
+				}
+
+				if netErr := s.validateOpClusterNetworks(opCopy, specMap, currentFiles, queuedDeletes, batchNetOwners); netErr != nil {
+					return nil, netErr
 				}
 
 				if s.batchWatchdog == nil && opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
@@ -1577,6 +1735,11 @@ func (s *services) applyTransactionCore(
 					}
 					bundleOps = append(bundleOps, gitengine.BundleOp{Path: manifestPath, Content: y})
 					committedPaths = append(committedPaths, manifestPath)
+					if adapters.IsNamespacedResourceKind(opCopy.Kind) {
+						if nsErr := maybePrependNamespaceOp(tenant, currentFiles, approvedNS, s.store, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+							return nil, nsErr
+						}
+					}
 					newIPs = extractSpecIPs(specMap)
 				}
 
@@ -1643,6 +1806,15 @@ func (s *services) applyTransactionCore(
 		s.store.AbortBatchReservation(batchRes)
 		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
+		if errors.Is(err, ErrClusterNetworkOwnerConflict) {
+			return nil, false, connect.NewError(connect.CodePermissionDenied, err)
+		}
+		if errors.Is(err, ErrClusterNetworkReserved) {
+			return nil, false, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		if errors.Is(err, ErrClusterNetworkConflict) {
+			return nil, false, connect.NewError(connect.CodeAlreadyExists, err)
 		}
 		if errors.Is(err, gitengine.ErrStaleHeadRevision) || errors.Is(err, gitengine.ErrResourceRevisionConflict) {
 			if s.stagedObserver != nil {
@@ -1946,16 +2118,298 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			Status:            arkv1.VolumeStatus_VOLUME_STATUS_BOUND,
 			ImportProgressPct: 100,
 			CreatedAt:         timestamppb.Now(),
-			Relations:         &arkv1.ResourceRelations{NodeId: "ark-node-01", VolumeIds: []string{op.TargetName}},
+			Relations:         &arkv1.ResourceRelations{NodeId: "", VolumeIds: []string{op.TargetName}},
 		})
 	}
 }
 
+func mergePatchSpecWithPowerOverride(base, patch map[string]any, partialNicRewire bool) map[string]any {
+	baseCopy := make(map[string]any, len(base))
+	for k, v := range base {
+		baseCopy[k] = v
+	}
+	if patch != nil {
+		patchHasStrategy := strings.TrimSpace(strFromMap(patch, "run_strategy")) != "" || strings.TrimSpace(strFromMap(patch, "runStrategy")) != ""
+		_, patchHasRunning := patch["running"]
+		if patchHasRunning && patch["running"] != nil && !patchHasStrategy {
+			delete(baseCopy, "run_strategy")
+			delete(baseCopy, "runStrategy")
+		}
+		if patchHasStrategy && !patchHasRunning {
+			delete(baseCopy, "running")
+		}
+	}
+	return jevbridge.MergeSpecPatch(baseCopy, patch, partialNicRewire)
+}
+
+func hasExplicitPowerState(spec map[string]any) bool {
+	if len(spec) == 0 {
+		return false
+	}
+	if strings.TrimSpace(strFromMap(spec, "run_strategy")) != "" || strings.TrimSpace(strFromMap(spec, "runStrategy")) != "" {
+		return true
+	}
+	rawRunning, hasRunning := spec["running"]
+	return hasRunning && rawRunning != nil
+}
+
+func checkClusterNetworkConflictInFiles(
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	kind arkv1.ResourceKind,
+	tenant, targetName string,
+) (string, bool) {
+	kdir, err := adapters.KindDir(kind)
+	if err != nil {
+		return "", false
+	}
+	trimmedTarget := strings.TrimSpace(targetName)
+	if trimmedTarget == "" {
+		return "", false
+	}
+	segment := "/" + kdir + "/"
+	normTenant := adapters.NormalizeTenant(tenant)
+	for p, raw := range currentFiles {
+		if queuedDeletes[p] || !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, "/manifest.yaml") || !strings.Contains(p, segment) {
+			continue
+		}
+		trimmed := strings.TrimPrefix(p, "tenants/")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 4 || parts[1] != kdir || parts[3] != "manifest.yaml" {
+			continue
+		}
+		dirTenant := parts[0]
+		dirName := parts[2]
+		doc, parseErr := adapters.ParseManifest(raw)
+		matchesName := dirName == trimmedTarget
+		if !matchesName && parseErr == nil && doc != nil && strings.TrimSpace(doc.Metadata.Name) == trimmedTarget {
+			matchesName = true
+		}
+		if !matchesName {
+			continue
+		}
+		if adapters.NormalizeTenant(dirTenant) != normTenant {
+			return dirTenant, true
+		}
+		if parseErr == nil && doc != nil && doc.EffectiveTenant() != normTenant {
+			return doc.EffectiveTenant(), true
+		}
+	}
+	return "", false
+}
+
+func extractSpecNetworkRefs(kind arkv1.ResourceKind, spec map[string]any) ([]string, []string) {
+	if len(spec) == 0 {
+		return nil, nil
+	}
+	var vpcs []string
+	var subs []string
+	addUnique := func(dst *[]string, val string) {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return
+		}
+		for _, existing := range *dst {
+			if existing == trimmed {
+				return
+			}
+		}
+		*dst = append(*dst, trimmed)
+	}
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+		addUnique(&subs, strFromMap(spec, "subnet_id"))
+		switch rawNics := spec["nics"].(type) {
+		case []any:
+			for _, item := range rawNics {
+				if m, ok := item.(map[string]any); ok {
+					addUnique(&subs, strFromMap(m, "subnet_id"))
+				}
+			}
+		case []map[string]any:
+			for _, m := range rawNics {
+				addUnique(&subs, strFromMap(m, "subnet_id"))
+			}
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
+		addUnique(&vpcs, strFromMap(spec, "vpc_id"))
+		addUnique(&subs, strFromMap(spec, "subnet_id"))
+	}
+	return vpcs, subs
+}
+
+func (s *services) checkNetworkRefOwner(
+	kind arkv1.ResourceKind,
+	netName string,
+	tenant string,
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	batchNetOwners map[string]string,
+) (string, bool) {
+	trimmed := strings.TrimSpace(netName)
+	if trimmed == "" {
+		return "", false
+	}
+	if kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && adapters.IsSharedVpcName(trimmed) {
+		return "", false
+	}
+	if kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && adapters.IsSharedSubnetName(trimmed) {
+		return "", false
+	}
+	normTenant := adapters.NormalizeTenant(tenant)
+	kdir, _ := adapters.KindDir(kind)
+	if batchNetOwners != nil {
+		if owner, taken := batchNetOwners[kdir+"/"+trimmed]; taken {
+			if owner != normTenant {
+				return owner, true
+			}
+			return "", false
+		}
+	}
+	if ownerTenant, conflict := checkClusterNetworkConflictInFiles(currentFiles, queuedDeletes, kind, normTenant, trimmed); conflict {
+		return ownerTenant, true
+	}
+	if s.store != nil {
+		var obsTenant string
+		var found bool
+		switch kind {
+		case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+			if existing, ok := s.store.GetVpc("", trimmed); ok {
+				obsTenant = adapters.NormalizeTenant(existing.TenantId)
+				found = true
+			}
+		case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+			if existing, ok := s.store.GetSubnet("", trimmed); ok {
+				obsTenant = adapters.NormalizeTenant(existing.TenantId)
+				found = true
+			}
+		}
+		if found && obsTenant != normTenant {
+			if obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed); err != nil || !queuedDeletes[obsPath] {
+				return obsTenant, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *services) validateOpClusterNetworks(
+	op *arkv1.TransactionOperation,
+	specMap map[string]any,
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	batchNetOwners map[string]string,
+) error {
+	if op == nil {
+		return nil
+	}
+	tenant := adapters.NormalizeTenant(op.TenantId)
+	if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC || op.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
+		if (op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && adapters.IsBuiltInVpcName(op.TargetName)) ||
+			(op.Kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && adapters.IsBuiltInSubnetName(op.TargetName)) {
+			return fmt.Errorf("%w: %s %s is a built-in cluster network", ErrClusterNetworkReserved, adapters.KindDisplayName(op.Kind), op.TargetName)
+		}
+		if ownerTenant, conflict := checkClusterNetworkConflictInFiles(currentFiles, queuedDeletes, op.Kind, tenant, op.TargetName); conflict {
+			return fmt.Errorf("%w: %s %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, ownerTenant)
+		}
+		kdir, _ := adapters.KindDir(op.Kind)
+		netKey := kdir + "/" + strings.TrimSpace(op.TargetName)
+		if batchNetOwners != nil {
+			if prevOwner, taken := batchNetOwners[netKey]; taken && prevOwner != tenant {
+				return fmt.Errorf("%w: %s %s conflicts with tenant %s in batch", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, prevOwner)
+			}
+		}
+		if s.store != nil {
+			var obsTenant string
+			var found bool
+			if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC {
+				if existing, ok := s.store.GetVpc("", op.TargetName); ok {
+					obsTenant = adapters.NormalizeTenant(existing.TenantId)
+					found = true
+				}
+			} else {
+				if existing, ok := s.store.GetSubnet("", op.TargetName); ok {
+					obsTenant = adapters.NormalizeTenant(existing.TenantId)
+					found = true
+				}
+			}
+			if found && obsTenant != tenant {
+				if obsPath, pErr := adapters.ManifestPath(obsTenant, op.Kind, op.TargetName); pErr != nil || !queuedDeletes[obsPath] {
+					return fmt.Errorf("%w: %s %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, adapters.KindDisplayName(op.Kind), op.TargetName, obsTenant)
+				}
+			}
+		}
+		if manifestPath, pErr := adapters.ManifestPath(tenant, op.Kind, op.TargetName); pErr == nil {
+			if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				if queuedDeletes != nil {
+					queuedDeletes[manifestPath] = true
+				}
+				if batchNetOwners != nil {
+					delete(batchNetOwners, netKey)
+				}
+			} else if batchNetOwners != nil {
+				batchNetOwners[netKey] = tenant
+			}
+		}
+	}
+	if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		return nil
+	}
+	vpcIDs, subIDs := extractSpecNetworkRefs(op.Kind, specMap)
+	for _, vpcID := range vpcIDs {
+		if owner, conflict := s.checkNetworkRefOwner(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, tenant, currentFiles, queuedDeletes, batchNetOwners); conflict {
+			return fmt.Errorf("%w: vpc %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, vpcID, owner)
+		}
+	}
+	for _, subID := range subIDs {
+		if owner, conflict := s.checkNetworkRefOwner(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, tenant, currentFiles, queuedDeletes, batchNetOwners); conflict {
+			return fmt.Errorf("%w: subnet %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, subID, owner)
+		}
+	}
+	return nil
+}
+
+func maybePrependNamespaceOp(
+	tenant string,
+	currentFiles map[string][]byte,
+	approvedNS map[string]bool,
+	store *cache.Store,
+	emittedNS map[string]bool,
+	bundleOps *[]gitengine.BundleOp,
+	committedPaths *[]string,
+) error {
+	if adapters.IsAutoManagedNamespaceExcluded(tenant) {
+		return nil
+	}
+	if approvedNS != nil && !approvedNS[tenant] {
+		return nil
+	}
+	if store != nil && store.IsExternalNamespace(tenant) {
+		return nil
+	}
+	nsPath := adapters.NamespaceManifestPath(tenant)
+	if emittedNS[nsPath] {
+		return nil
+	}
+	if _, exists := currentFiles[nsPath]; exists {
+		emittedNS[nsPath] = true
+		return nil
+	}
+	nsBytes, err := adapters.BuildNamespaceYAML(tenant)
+	if err != nil {
+		return err
+	}
+	emittedNS[nsPath] = true
+	*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
+	*committedPaths = append([]string{nsPath}, *committedPaths...)
+	return nil
+}
+
 func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec map[string]any, rev *arkv1.RevisionRef) *arkv1.Workload {
 	nodeName := strFromMap(spec, "node_name")
-	if nodeName == "" {
-		nodeName = "ark-node-01"
-	}
 	var nics []*arkv1.NetworkAttachment
 	var subnetID string
 	if rawNics, ok := spec["nics"].([]any); ok {
@@ -1997,23 +2451,43 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 		}
 	}
 	vpcID := strFromMap(spec, "vpc_id")
-	if vpcID == "" {
-		vpcID = "prod-vpc"
-	}
 	if subnetID == "" {
 		subnetID = strFromMap(spec, "subnet_id")
+	}
+	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
+	if kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
+		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	vcpu := uint32(intFromMap(spec, "vcpu"))
+	memMiB := uint64(intFromMap(spec, "memory_mib"))
+	status := arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING
+	statusDetail := "Healthy"
+	if norm, err := adapters.NormalizeWorkloadSpec(resKind, spec); err == nil {
+		vcpu = uint32(norm.VCPU)
+		memMiB = norm.MemoryMiB
+		if norm.Stopped {
+			status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+			statusDetail = "Stopped"
+		}
+	} else if strings.EqualFold(strFromMap(spec, "run_strategy"), "Halted") {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED
+		statusDetail = "Stopped"
+	}
+	if paused, ok := spec["paused"].(bool); ok && paused {
+		status = arkv1.WorkloadStatus_WORKLOAD_STATUS_PAUSED
+		statusDetail = "Paused"
 	}
 	return &arkv1.Workload{
 		Id:           name,
 		TenantId:     tenant,
 		Name:         name,
 		Kind:         kind,
-		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
-		StatusDetail: "Healthy",
+		Status:       status,
+		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:       uint32(intFromMap(spec, "vcpu")),
-			MemoryMib:  uint64(intFromMap(spec, "memory_mib")),
+			Vcpu:       vcpu,
+			MemoryMib:  memMiB,
 			ImageRef:   strFromMap(spec, "image_ref"),
 			GpuProfile: strFromMap(spec, "gpu_profile"),
 			Nics:       nics,
@@ -2032,11 +2506,13 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 }
 
 func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[string]any {
-	if targetNode == "" {
-		targetNode = "ark-node-01"
-	}
+	targetNode = strings.TrimSpace(targetNode)
 	if spec == nil {
-		return map[string]any{"id": name, "node_name": targetNode}
+		out := map[string]any{"id": name}
+		if targetNode != "" {
+			out["node_name"] = targetNode
+		}
+		return out
 	}
 	nics := make([]any, 0, len(spec.Nics))
 	for _, n := range spec.Nics {
@@ -2059,16 +2535,19 @@ func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[st
 			"bootable":     v.Bootable,
 		})
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":          name,
 		"vcpu":        spec.Vcpu,
 		"memory_mib":  spec.MemoryMib,
 		"image_ref":   spec.ImageRef,
 		"gpu_profile": spec.GpuProfile,
-		"node_name":   targetNode,
 		"nics":        nics,
 		"volumes":     vols,
 	}
+	if targetNode != "" {
+		out["node_name"] = targetNode
+	}
+	return out
 }
 
 func buildActionItem(op *arkv1.TransactionOperation, spec map[string]any) *arkv1.ActionItem {
@@ -2153,9 +2632,31 @@ func (s *services) resolvePartialAndPreconditions(ops []*arkv1.TransactionOperat
 					if cloned.Spec != nil {
 						patch = cloned.Spec.AsMap()
 					}
-					merged := jevbridge.MergeSpecPatch(baseSpec, patch, cloned.PartialNicRewire)
+					merged := mergePatchSpecWithPowerOverride(baseSpec, patch, cloned.PartialNicRewire)
 					if st, err := structpb.NewStruct(merged); err == nil {
 						cloned.Spec = st
+					}
+				}
+			}
+			if cloned.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && s.engine != nil {
+				curSpec := map[string]any{}
+				if cloned.Spec != nil {
+					curSpec = cloned.Spec.AsMap()
+				}
+				if !hasExplicitPowerState(curSpec) {
+					if mp, mErr := adapters.ManifestPath(tenant, cloned.Kind, cloned.TargetName); mErr == nil {
+						if files, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
+							if raw, ok := files[mp]; ok {
+								if doc, pErr := adapters.ParseManifest(raw); pErr == nil && doc != nil && doc.Spec != nil {
+									if rs := strings.TrimSpace(strFromMap(doc.Spec, "run_strategy")); rs != "" {
+										curSpec["run_strategy"] = rs
+										if st, sErr := structpb.NewStruct(curSpec); sErr == nil {
+											cloned.Spec = st
+										}
+									}
+								}
+							}
+						}
 					}
 				}
 			}
