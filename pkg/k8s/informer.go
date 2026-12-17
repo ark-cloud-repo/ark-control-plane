@@ -2,7 +2,10 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +35,7 @@ var (
 	gvrNode              = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "nodes"}
 	gvrStorageClass      = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
 	gvrFluxKustomization = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	gvrNamespace         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
 )
 
 type ClusterSyncer struct {
@@ -165,6 +169,7 @@ func (s *ClusterSyncer) registerCore(factory dynamicinformer.DynamicSharedInform
 	s.register(factory, gvrPVC, s.onPVCUpsert, s.onPVCDelete)
 	s.register(factory, gvrNode, s.onNodeUpsert, s.onNodeDelete)
 	s.register(factory, gvrStorageClass, s.onStorageClassUpsert, s.onStorageClassDelete)
+	s.register(factory, gvrNamespace, s.onNamespaceUpsert, s.onNamespaceDelete)
 }
 
 func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
@@ -564,19 +569,48 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 
 	nodeName, _, _ := unstructured.NestedString(u.Object, "status", "nodeName")
 	if nodeName == "" {
+		nodeName, _, _ = unstructured.NestedString(u.Object, "spec", "template", "spec", "nodeSelector", "kubernetes.io/hostname")
+	}
+	if nodeName == "" {
+		nodeName = annString(u, "ark.cloud/node-name")
+	}
+	if nodeName == "" {
 		nodeName, _, _ = unstructured.NestedString(u.Object, "spec", "node_name")
 	}
 	vcpu := nestedUint32(u.Object, "spec", "vcpu")
 	if vcpu == 0 {
+		vcpu = annUint32(u, "ark.cloud/vcpu")
+	}
+	if vcpu == 0 {
 		vcpu = nestedUint32(u.Object, "spec", "template", "spec", "domain", "cpu", "cores")
 	}
 	memMib := nestedUint64(u.Object, "spec", "memory_mib")
+	if memMib == 0 {
+		memMib = annUint64(u, "ark.cloud/memory-mib")
+	}
+	if memMib == 0 {
+		if memStr, ok, _ := unstructured.NestedString(u.Object, "spec", "template", "spec", "domain", "memory", "guest"); ok {
+			memMib = parseMemoryMiB(memStr)
+		}
+	}
 	if memMib == 0 {
 		if memStr, ok, _ := unstructured.NestedString(u.Object, "spec", "template", "spec", "domain", "resources", "requests", "memory"); ok {
 			memMib = parseMemoryMiB(memStr)
 		}
 	}
 	imgRef, _, _ := unstructured.NestedString(u.Object, "spec", "image_ref")
+	if imgRef == "" {
+		imgRef = annString(u, "ark.cloud/image-ref")
+	}
+	if imgRef == "" {
+		imgRef = extractContainerDiskImage(u)
+	}
+	gpuProfile, _, _ := unstructured.NestedString(u.Object, "spec", "gpu_profile")
+	if gpuProfile == "" {
+		gpuProfile = annString(u, "ark.cloud/gpu-profile")
+	}
+	nics := extractSpecNicsOnly(u)
+	vols := extractVolumeAttachments(u, true)
 
 	w := &arkv1.Workload{
 		Id:           id,
@@ -587,13 +621,15 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 		StatusDetail: detail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:      vcpu,
-			MemoryMib: memMib,
-			ImageRef:  imgRef,
-			Nics:      extractSpecNicsOnly(u),
+			Vcpu:       vcpu,
+			MemoryMib:  memMib,
+			ImageRef:   imgRef,
+			GpuProfile: gpuProfile,
+			Nics:       nics,
+			Volumes:    vols,
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
-		Relations: extractRelations(u, nodeName),
+		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
 	}
 	eventIPs := extractVMDesiredIPs(u)
 	var prev *arkv1.Workload
@@ -727,29 +763,109 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 
 	nodeName, _, _ := unstructured.NestedString(u.Object, "spec", "nodeName")
 	if nodeName == "" {
+		nodeName, _, _ = unstructured.NestedString(u.Object, "spec", "nodeSelector", "kubernetes.io/hostname")
+	}
+	if nodeName == "" {
+		nodeName = annString(u, "ark.cloud/node-name")
+	}
+	if nodeName == "" {
 		nodeName, _, _ = unstructured.NestedString(u.Object, "spec", "node_name")
 	}
-	vcpu := nestedUint32(u.Object, "spec", "vcpu")
-	memMib := nestedUint64(u.Object, "spec", "memory_mib")
 	imgRef, _, _ := unstructured.NestedString(u.Object, "spec", "image_ref")
+	if imgRef == "" {
+		imgRef = annString(u, "ark.cloud/image-ref")
+	}
+	gpuProfile, _, _ := unstructured.NestedString(u.Object, "spec", "gpu_profile")
+	if gpuProfile == "" {
+		gpuProfile = annString(u, "ark.cloud/gpu-profile")
+	}
+	var observedMilliCPU int64
+	var observedMemBytes uint64
 	if containers, ok, _ := unstructured.NestedSlice(u.Object, "spec", "containers"); ok && len(containers) > 0 {
-		if c0, ok := containers[0].(map[string]any); ok {
-			if imgRef == "" {
-				imgRef, _ = c0["image"].(string)
+		for i, item := range containers {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
 			}
-			if vcpu == 0 {
-				if cpuStr, ok, _ := unstructured.NestedString(c0, "resources", "requests", "cpu"); ok {
-					vcpu = parseCPUCores(cpuStr)
-				}
+			if i == 0 && imgRef == "" {
+				imgRef, _ = c["image"].(string)
 			}
-			if memMib == 0 {
-				if memStr, ok, _ := unstructured.NestedString(c0, "resources", "requests", "memory"); ok {
-					memMib = parseMemoryMiB(memStr)
-				}
+			if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
+				observedMilliCPU += parseCPUMilli(cpuStr)
+			}
+			if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok && strings.TrimSpace(memStr) != "" {
+				observedMemBytes += parseMemoryBytes(memStr)
 			}
 		}
 	}
+	if initContainers, ok, _ := unstructured.NestedSlice(u.Object, "spec", "initContainers"); ok && len(initContainers) > 0 {
+		var restartableInitCPU int64
+		var restartableInitMemBytes uint64
+		var maxInitCPU int64
+		var maxInitMemBytes uint64
+		for _, item := range initContainers {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			restartPolicy, _, _ := unstructured.NestedString(c, "restartPolicy")
+			isSidecar := strings.EqualFold(strings.TrimSpace(restartPolicy), "Always")
+			var cCPU int64
+			if cpuStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "cpu"); ok && strings.TrimSpace(cpuStr) != "" {
+				cCPU = parseCPUMilli(cpuStr)
+			}
+			var cMemBytes uint64
+			if memStr, ok, _ := unstructured.NestedString(c, "resources", "requests", "memory"); ok && strings.TrimSpace(memStr) != "" {
+				cMemBytes = parseMemoryBytes(memStr)
+			}
+			if isSidecar {
+				observedMilliCPU += cCPU
+				observedMemBytes += cMemBytes
+				restartableInitCPU += cCPU
+				restartableInitMemBytes += cMemBytes
+			} else {
+				stageCPU := cCPU + restartableInitCPU
+				if stageCPU > maxInitCPU {
+					maxInitCPU = stageCPU
+				}
+				stageMemBytes := cMemBytes + restartableInitMemBytes
+				if stageMemBytes > maxInitMemBytes {
+					maxInitMemBytes = stageMemBytes
+				}
+			}
+		}
+		if maxInitCPU > observedMilliCPU {
+			observedMilliCPU = maxInitCPU
+		}
+		if maxInitMemBytes > observedMemBytes {
+			observedMemBytes = maxInitMemBytes
+		}
+	}
+	observedMemMiB := observedMemBytes / (1024 * 1024)
+	var vcpu uint32
+	var milliCPU int64
+	if observedMilliCPU > 0 {
+		milliCPU = observedMilliCPU
+		vcpu = uint32(observedMilliCPU / 1000)
+	} else {
+		vcpu = nestedUint32(u.Object, "spec", "vcpu")
+		if vcpu == 0 {
+			vcpu = annUint32(u, "ark.cloud/vcpu")
+		}
+		milliCPU = int64(vcpu) * 1000
+	}
+	var memMib uint64
+	if observedMemMiB > 0 {
+		memMib = observedMemMiB
+	} else {
+		memMib = nestedUint64(u.Object, "spec", "memory_mib")
+		if memMib == 0 {
+			memMib = annUint64(u, "ark.cloud/memory-mib")
+		}
+	}
 
+	nics := extractSpecNicsOnly(u)
+	vols := extractVolumeAttachments(u, false)
 	w := &arkv1.Workload{
 		Id:           id,
 		TenantId:     tenant,
@@ -759,16 +875,29 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		StatusDetail: detail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:      vcpu,
-			MemoryMib: memMib,
-			ImageRef:  imgRef,
-			Nics:      extractSpecNicsOnly(u),
+			Vcpu:       vcpu,
+			MemoryMib:  memMib,
+			ImageRef:   imgRef,
+			GpuProfile: gpuProfile,
+			Nics:       nics,
+			Volumes:    vols,
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
-		Relations: extractRelations(u, nodeName),
+		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
 	}
 	preserveWorkloadFields(s.store, w, false, false)
-	s.store.UpsertWorkload(w)
+	if observedMilliCPU > 0 {
+		milliCPU = observedMilliCPU
+		if w.Spec != nil {
+			w.Spec.Vcpu = uint32(observedMilliCPU / 1000)
+		}
+	} else if w.Spec != nil && w.Spec.Vcpu != vcpu {
+		milliCPU = int64(w.Spec.Vcpu) * 1000
+	}
+	if observedMemMiB > 0 && w.Spec != nil {
+		w.Spec.MemoryMib = observedMemMiB
+	}
+	s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
@@ -809,6 +938,18 @@ func (s *ClusterSyncer) HandlePodDelete(u *unstructured.Unstructured) {
 func (s *ClusterSyncer) HandleFluxKustomizationUpsert(u *unstructured.Unstructured) {
 	if u != nil {
 		s.onFluxKustomizationUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleNamespaceUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onNamespaceUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleNamespaceDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onNamespaceDelete(u)
 	}
 }
 
@@ -944,11 +1085,25 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	cidr, _, _ := unstructured.NestedString(u.Object, "spec", "cidr_block")
 	if cidr == "" {
+		cidr = annString(u, "ark.cloud/cidr-block")
+	}
+	if cidr == "" {
 		cidr, _, _ = unstructured.NestedString(u.Object, "spec", "cidrBlock")
 	}
 	router, _, _ := unstructured.NestedString(u.Object, "spec", "router_name")
 	if router == "" {
+		router = annString(u, "ark.cloud/router-name")
+	}
+	if router == "" {
 		router, _, _ = unstructured.NestedString(u.Object, "status", "router")
+	}
+	vni := nestedUint32(u.Object, "spec", "vni")
+	if vni == 0 {
+		vni = annUint32(u, "ark.cloud/vni")
+	}
+	mtu := nestedUint32(u.Object, "spec", "mtu")
+	if mtu == 0 {
+		mtu = annUint32(u, "ark.cloud/mtu")
 	}
 	synced := true
 	if standby, found, _ := unstructured.NestedBool(u.Object, "status", "standby"); found {
@@ -960,8 +1115,8 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 		Name:       u.GetName(),
 		CidrBlock:  cidr,
 		RouterName: router,
-		Vni:        nestedUint32(u.Object, "spec", "vni"),
-		Mtu:        nestedUint32(u.Object, "spec", "mtu"),
+		Vni:        vni,
+		Mtu:        mtu,
 		Synced:     synced,
 	})
 }
@@ -975,23 +1130,50 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	vpcID, _, _ := unstructured.NestedString(u.Object, "spec", "vpc_id")
 	if vpcID == "" {
+		vpcID = annString(u, "ark.cloud/vpc-id")
+	}
+	if vpcID == "" {
 		vpcID, _, _ = unstructured.NestedString(u.Object, "spec", "vpc")
 	}
 	cidr, _, _ := unstructured.NestedString(u.Object, "spec", "cidr_block")
+	if cidr == "" {
+		cidr = annString(u, "ark.cloud/cidr-block")
+	}
 	if cidr == "" {
 		cidr, _, _ = unstructured.NestedString(u.Object, "spec", "cidrBlock")
 	}
 	gw, _, _ := unstructured.NestedString(u.Object, "spec", "gateway_ip")
 	if gw == "" {
+		gw = annString(u, "ark.cloud/gateway-ip")
+	}
+	if gw == "" {
 		gw, _, _ = unstructured.NestedString(u.Object, "spec", "gateway")
 	}
 	vlan := nestedUint32(u.Object, "spec", "vlan_id")
 	if vlan == 0 {
-		vlan = nestedUint32(u.Object, "spec", "vlan")
+		vlan = annUint32(u, "ark.cloud/vlan-id")
+	}
+	if vlan == 0 {
+		if vlanStr, _, _ := unstructured.NestedString(u.Object, "spec", "vlan"); vlanStr != "" {
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(vlanStr), 10, 32); err == nil {
+				vlan = uint32(parsed)
+			}
+		} else {
+			vlan = nestedUint32(u.Object, "spec", "vlan")
+		}
+	}
+	mtu := nestedUint32(u.Object, "spec", "mtu")
+	if mtu == 0 {
+		mtu = annUint32(u, "ark.cloud/mtu")
 	}
 	nat, foundNat, _ := unstructured.NestedBool(u.Object, "spec", "nat_outgoing")
 	if !foundNat {
-		nat, _, _ = unstructured.NestedBool(u.Object, "spec", "natOutgoing")
+		nat, foundNat, _ = unstructured.NestedBool(u.Object, "spec", "natOutgoing")
+	}
+	if !foundNat {
+		if raw := annString(u, "ark.cloud/nat-outgoing"); raw != "" {
+			nat = strings.EqualFold(raw, "true")
+		}
 	}
 	usingIPs := nestedUint32(u.Object, "status", "v4usingIPs")
 	availIPs := nestedUint32(u.Object, "status", "v4availableIPs")
@@ -1008,7 +1190,7 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		CidrBlock:    cidr,
 		GatewayIp:    gw,
 		VlanId:       vlan,
-		Mtu:          nestedUint32(u.Object, "spec", "mtu"),
+		Mtu:          mtu,
 		NatOutgoing:  nat,
 		AllocatedIps: usingIPs,
 		TotalIps:     totalIPs,
@@ -1026,16 +1208,24 @@ func (s *ClusterSyncer) onPVCUpsert(u *unstructured.Unstructured) {
 	tenant := resourceTenant(u)
 	pool, _, _ := unstructured.NestedString(u.Object, "spec", "storageClassName")
 	if pool == "" {
+		pool = annString(u, "ark.cloud/pool-name")
+	}
+	if pool == "" {
 		pool, _, _ = unstructured.NestedString(u.Object, "spec", "pool_name")
 	}
 	sizeGib := nestedUint64(u.Object, "spec", "size_gib")
+	if sizeGib == 0 {
+		sizeGib = annUint64(u, "ark.cloud/size-gib")
+	}
 	if sizeGib == 0 {
 		if stor, ok, _ := unstructured.NestedString(u.Object, "spec", "resources", "requests", "storage"); ok {
 			sizeGib = parseStorageGiB(stor)
 		}
 	}
 	accessMode := arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWO
-	if modes, ok, _ := unstructured.NestedStringSlice(u.Object, "spec", "accessModes"); ok {
+	if strings.EqualFold(annString(u, "ark.cloud/access-mode"), "RWX") {
+		accessMode = arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
+	} else if modes, ok, _ := unstructured.NestedStringSlice(u.Object, "spec", "accessModes"); ok {
 		for _, m := range modes {
 			if m == "ReadWriteMany" {
 				accessMode = arkv1.VolumeAccessMode_VOLUME_ACCESS_MODE_RWX
@@ -1105,7 +1295,8 @@ func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 		activeSlot = anns["ark.cloud/active-slot"]
 	}
 
-	s.store.UpsertNode(&arkv1.Node{
+	nodeMilli := parseCPUMilli(cpuStr)
+	s.store.UpsertNodeWithMilliCPU(&arkv1.Node{
 		Name:           u.GetName(),
 		InternalIp:     internalIP,
 		TalosVersion:   talosVer,
@@ -1114,15 +1305,29 @@ func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 		Roles:          extractNodeRoles(u.GetLabels()),
 		Ready:          ready,
 		Cordoned:       cordoned,
-		CpuCores:       parseCPUCores(cpuStr),
+		CpuCores:       uint32(nodeMilli / 1000),
 		MemoryTotalMib: parseMemoryMiB(memStr),
-	})
+	}, nodeMilli)
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
 }
 
 func (s *ClusterSyncer) onNodeDelete(u *unstructured.Unstructured) {
 	s.store.DeleteNode(u.GetName())
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
+}
+
+func (s *ClusterSyncer) onNamespaceUpsert(u *unstructured.Unstructured) {
+	if s.store == nil || u == nil {
+		return
+	}
+	s.store.UpsertNamespace(u.GetName(), u.GetLabels(), u.GetAnnotations())
+}
+
+func (s *ClusterSyncer) onNamespaceDelete(u *unstructured.Unstructured) {
+	if s.store == nil || u == nil {
+		return
+	}
+	s.store.DeleteNamespace(u.GetName())
 }
 
 func (s *ClusterSyncer) onStorageClassUpsert(u *unstructured.Unstructured) {
@@ -1175,11 +1380,16 @@ func resourceID(u *unstructured.Unstructured) string {
 }
 
 func resourceTenant(u *unstructured.Unstructured) string {
-	if anns := u.GetAnnotations(); anns != nil && anns["ark.cloud/tenant"] != "" {
-		return anns["ark.cloud/tenant"]
+	if anns := u.GetAnnotations(); anns != nil && strings.TrimSpace(anns["ark.cloud/tenant"]) != "" {
+		return strings.TrimSpace(anns["ark.cloud/tenant"])
 	}
-	if ns := u.GetNamespace(); ns != "" {
+	if ns := strings.TrimSpace(u.GetNamespace()); ns != "" {
 		return ns
+	}
+	kind := u.GetKind()
+	name := strings.TrimSpace(u.GetName())
+	if (kind == "Vpc" || kind == "Subnet") && (name == "ovn-cluster" || name == "ovn-default" || name == "join") {
+		return "system"
 	}
 	return cache.DefaultTenant
 }
@@ -1200,6 +1410,9 @@ func mapVMStatus(statusStr string, u *unstructured.Unstructured) (arkv1.Workload
 		return arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED, statusStr
 	}
 	if runStrategy, _, _ := unstructured.NestedString(u.Object, "spec", "runStrategy"); runStrategy == "Halted" {
+		return arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED, "Stopped"
+	}
+	if strings.EqualFold(annString(u, "ark.cloud/run-strategy"), "Halted") {
 		return arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED, "Stopped"
 	}
 	if running, found, _ := unstructured.NestedBool(u.Object, "spec", "running"); found && !running {
@@ -1223,19 +1436,152 @@ func mapPodStatus(phase string) (arkv1.WorkloadStatus, string) {
 	}
 }
 
-func extractRelations(u *unstructured.Unstructured, nodeName string) *arkv1.ResourceRelations {
+func (s *ClusterSyncer) extractWorkloadRelations(tenant string, u *unstructured.Unstructured, nodeName string, nics []*arkv1.NetworkAttachment, vols []*arkv1.VolumeAttachment) *arkv1.ResourceRelations {
 	vpcID, _, _ := unstructured.NestedString(u.Object, "spec", "vpc_id")
+	if vpcID == "" {
+		vpcID = annString(u, "ark.cloud/vpc-id")
+	}
 	subnetID, _, _ := unstructured.NestedString(u.Object, "spec", "subnet_id")
 	if subnetID == "" {
-		if anns := u.GetAnnotations(); anns != nil {
-			subnetID = anns["ovn.kubernetes.io/logical_switch"]
+		subnetID = annString(u, "ark.cloud/subnet-id")
+	}
+	if subnetID == "" {
+		if tmplLS, _, _ := unstructured.NestedString(u.Object, "spec", "template", "metadata", "annotations", "ovn.kubernetes.io/logical_switch"); tmplLS != "" {
+			subnetID = tmplLS
 		}
 	}
-	return &arkv1.ResourceRelations{
-		VpcId:    vpcID,
-		SubnetId: subnetID,
-		NodeId:   nodeName,
+	if subnetID == "" {
+		subnetID = annString(u, "ovn.kubernetes.io/logical_switch")
 	}
+	if subnetID == "" && len(nics) > 0 {
+		subnetID = nics[0].SubnetId
+	}
+	if vpcID == "" && subnetID != "" && s != nil && s.store != nil {
+		if sub, ok := s.store.GetSubnet(tenant, subnetID); ok && sub != nil {
+			vpcID = sub.VpcId
+		}
+	}
+	var volIDs []string
+	seenVol := make(map[string]bool)
+	for _, v := range vols {
+		if v != nil && v.VolumeId != "" && !seenVol[v.VolumeId] {
+			seenVol[v.VolumeId] = true
+			volIDs = append(volIDs, v.VolumeId)
+		}
+	}
+	sort.Strings(volIDs)
+	return &arkv1.ResourceRelations{
+		VpcId:     vpcID,
+		SubnetId:  subnetID,
+		NodeId:    nodeName,
+		VolumeIds: volIDs,
+	}
+}
+
+func annString(u *unstructured.Unstructured, key string) string {
+	if u == nil {
+		return ""
+	}
+	anns := u.GetAnnotations()
+	if anns == nil {
+		return ""
+	}
+	return strings.TrimSpace(anns[key])
+}
+
+func annUint32(u *unstructured.Unstructured, key string) uint32 {
+	raw := annString(u, key)
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(v)
+}
+
+func annUint64(u *unstructured.Unstructured, key string) uint64 {
+	raw := annString(u, key)
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func extractContainerDiskImage(u *unstructured.Unstructured) string {
+	vols, ok, _ := unstructured.NestedSlice(u.Object, "spec", "template", "spec", "volumes")
+	if !ok {
+		return ""
+	}
+	for _, item := range vols {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cd, ok := m["containerDisk"].(map[string]any); ok {
+			if img, ok := cd["image"].(string); ok && strings.TrimSpace(img) != "" {
+				return strings.TrimSpace(img)
+			}
+		}
+	}
+	return ""
+}
+
+func extractVolumeAttachments(u *unstructured.Unstructured, isVM bool) []*arkv1.VolumeAttachment {
+	if u == nil {
+		return nil
+	}
+	if rawJSON := annString(u, "ark.cloud/volumes"); rawJSON != "" {
+		var items []map[string]any
+		if json.Unmarshal([]byte(rawJSON), &items) == nil && len(items) > 0 {
+			out := make([]*arkv1.VolumeAttachment, 0, len(items))
+			for _, m := range items {
+				vid := strings.TrimSpace(asString(m["volume_id"]))
+				if vid == "" {
+					continue
+				}
+				bootable, _ := m["bootable"].(bool)
+				out = append(out, &arkv1.VolumeAttachment{
+					VolumeId:    vid,
+					StoragePool: strings.TrimSpace(asString(m["storage_pool"])),
+					SizeGib:     asUint64(m["size_gib"]),
+					MountPath:   strings.TrimSpace(asString(m["mount_path"])),
+					Bootable:    bootable,
+				})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	var pathFields []string
+	if isVM {
+		pathFields = []string{"spec", "template", "spec", "volumes"}
+	} else {
+		pathFields = []string{"spec", "volumes"}
+	}
+	vols, ok, _ := unstructured.NestedSlice(u.Object, pathFields...)
+	if !ok {
+		return nil
+	}
+	var out []*arkv1.VolumeAttachment
+	for _, item := range vols {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if pvc, ok := m["persistentVolumeClaim"].(map[string]any); ok {
+			if claim := strings.TrimSpace(asString(pvc["claimName"])); claim != "" {
+				out = append(out, &arkv1.VolumeAttachment{VolumeId: claim})
+			}
+		}
+	}
+	return out
 }
 
 func extractNodeRoles(labels map[string]string) []arkv1.NodeRole {
@@ -1344,37 +1690,44 @@ func asString(v any) string {
 	return ""
 }
 
-func parseCPUCores(raw string) uint32 {
-	if raw == "" {
+func parseCPUMilli(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return 0
 	}
-	q, err := resource.ParseQuantity(raw)
+	q, err := resource.ParseQuantity(trimmed)
+	if err != nil {
+		return 0
+	}
+	milli := q.MilliValue()
+	if milli <= 0 {
+		return 0
+	}
+	return milli
+}
+
+func parseCPUCores(raw string) uint32 {
+	return uint32(parseCPUMilli(raw) / 1000)
+}
+
+func parseMemoryBytes(raw string) uint64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	q, err := resource.ParseQuantity(trimmed)
 	if err != nil {
 		return 0
 	}
 	v := q.Value()
-	if v <= 0 && q.MilliValue() > 0 {
-		return 1
-	}
-	if v < 0 {
-		return 0
-	}
-	return uint32(v)
-}
-
-func parseMemoryMiB(raw string) uint64 {
-	if raw == "" {
-		return 0
-	}
-	q, err := resource.ParseQuantity(raw)
-	if err != nil {
-		return 0
-	}
-	v := q.Value() / (1024 * 1024)
-	if v < 0 {
+	if v <= 0 {
 		return 0
 	}
 	return uint64(v)
+}
+
+func parseMemoryMiB(raw string) uint64 {
+	return parseMemoryBytes(raw) / (1024 * 1024)
 }
 
 func parseStorageGiB(raw string) uint64 {

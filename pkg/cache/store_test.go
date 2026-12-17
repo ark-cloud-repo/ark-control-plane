@@ -427,3 +427,131 @@ func TestSyncFromGitTreeDuplicateIdentityParity(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreWorkloadAndNodeMilliCPU(t *testing.T) {
+	store := NewStore(false)
+
+	w := &arkv1.Workload{
+		Id:       "pod-1",
+		TenantId: "prod-core",
+		Name:     "pod-1",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_POD,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 1, MemoryMib: 256},
+	}
+	store.UpsertWorkloadWithMilliCPU(w, 1500)
+	gotW, ok := store.GetWorkload("prod-core", "pod-1")
+	if !ok {
+		t.Fatalf("expected pod-1 in store")
+	}
+	if got := store.WorkloadCPUMilli(gotW); got != 1500 {
+		t.Fatalf("WorkloadCPUMilli = %d, want 1500", got)
+	}
+	if got := store.WorkloadCPUMilli(nil); got != 0 {
+		t.Fatalf("WorkloadCPUMilli(nil) = %d, want 0", got)
+	}
+
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "pod-1",
+		TenantId: "prod-core",
+		Name:     "pod-1",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_POD,
+		Spec:     &arkv1.WorkloadSpec{Vcpu: 2, MemoryMib: 256},
+	})
+	gotW, _ = store.GetWorkload("prod-core", "pod-1")
+	if got := store.WorkloadCPUMilli(gotW); got != 2000 {
+		t.Fatalf("WorkloadCPUMilli fallback after plain upsert = %d, want 2000", got)
+	}
+
+	store.UpsertWorkloadWithMilliCPU(w, 1750)
+	if !store.DeleteWorkload("pod-1") {
+		t.Fatalf("expected DeleteWorkload(pod-1) to return true")
+	}
+	if got := store.WorkloadCPUMilli(w); got != 1000 {
+		t.Fatalf("WorkloadCPUMilli after delete = %d, want spec fallback 1000", got)
+	}
+
+	n := &arkv1.Node{Name: "node-1", CpuCores: 3}
+	store.UpsertNodeWithMilliCPU(n, 3500)
+	gotN, ok := store.GetNode("node-1")
+	if !ok {
+		t.Fatalf("expected node-1 in store")
+	}
+	if got := store.NodeCPUMilli(gotN); got != 3500 {
+		t.Fatalf("NodeCPUMilli = %d, want 3500", got)
+	}
+	if got := store.NodeCPUMilli(nil); got != 0 {
+		t.Fatalf("NodeCPUMilli(nil) = %d, want 0", got)
+	}
+
+	store.UpsertNode(&arkv1.Node{Name: "node-1", CpuCores: 4})
+	gotN, _ = store.GetNode("node-1")
+	if got := store.NodeCPUMilli(gotN); got != 4000 {
+		t.Fatalf("NodeCPUMilli fallback after plain upsert = %d, want 4000", got)
+	}
+
+	store.UpsertNodeWithMilliCPU(n, 3750)
+	if !store.DeleteNode("node-1") {
+		t.Fatalf("expected DeleteNode(node-1) to return true")
+	}
+	if got := store.NodeCPUMilli(n); got != 3000 {
+		t.Fatalf("NodeCPUMilli after delete = %d, want CpuCores fallback 3000", got)
+	}
+}
+
+func TestStoreNamespaceLifecycleAndExternalCheck(t *testing.T) {
+	store := NewStore(false)
+
+	if store.IsExternalNamespace("missing-ns") {
+		t.Fatalf("missing namespace must not be reported as external")
+	}
+	if _, ok := store.GetNamespace("missing-ns"); ok {
+		t.Fatalf("expected missing-ns lookup to be false")
+	}
+
+	store.UpsertNamespace("  ", map[string]string{"k": "v"}, nil)
+	if _, ok := store.GetNamespace(""); ok {
+		t.Fatalf("blank namespace must be ignored")
+	}
+
+	managedLabels := map[string]string{
+		"app.kubernetes.io/managed-by": "ark-control-plane",
+		"ark.cloud/tenant":             "prod-core",
+	}
+	managedAnns := map[string]string{"ark.cloud/note": "ok"}
+	store.UpsertNamespace("prod-core", managedLabels, managedAnns)
+	managedLabels["ark.cloud/tenant"] = "mutated"
+	managedAnns["ark.cloud/note"] = "mutated"
+
+	info, ok := store.GetNamespace("prod-core")
+	if !ok {
+		t.Fatalf("expected prod-core namespace in store")
+	}
+	if info.Labels["ark.cloud/tenant"] != "prod-core" || info.Annotations["ark.cloud/note"] != "ok" {
+		t.Fatalf("expected defensive map clone on upsert, got %+v", info)
+	}
+	info.Labels["ark.cloud/tenant"] = "mutated-getter"
+	if store.IsExternalNamespace("prod-core") {
+		t.Fatalf("managed ark namespace must not be external")
+	}
+
+	store.UpsertNamespace("kube-system", map[string]string{"kubernetes.io/metadata.name": "kube-system"}, nil)
+	if !store.IsExternalNamespace("kube-system") {
+		t.Fatalf("unmanaged namespace must be reported as external")
+	}
+
+	store.UpsertNamespace("mismatch-tenant", map[string]string{
+		"app.kubernetes.io/managed-by": "ark-control-plane",
+		"ark.cloud/tenant":             "other-tenant",
+	}, nil)
+	if !store.IsExternalNamespace("mismatch-tenant") {
+		t.Fatalf("namespace with mismatched ark.cloud/tenant label must be reported as external")
+	}
+
+	store.DeleteNamespace("kube-system")
+	if _, ok := store.GetNamespace("kube-system"); ok {
+		t.Fatalf("expected kube-system to be deleted")
+	}
+	if store.IsExternalNamespace("kube-system") {
+		t.Fatalf("deleted namespace must not be reported as external")
+	}
+}
