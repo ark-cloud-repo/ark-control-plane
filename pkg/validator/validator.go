@@ -16,7 +16,22 @@ type DryRunner interface {
 	DryRun(ctx context.Context, kind arkv1.ResourceKind, manifest []byte) error
 }
 
+type NamespaceDryRunner interface {
+	ValidateTenantNamespace(ctx context.Context, tenant string, manifest []byte) (bool, error)
+}
+
 type StandaloneDryRunner struct{}
+
+func (StandaloneDryRunner) ValidateTenantNamespace(_ context.Context, _ string, manifest []byte) (bool, error) {
+	doc, err := adapters.ParseManifest(manifest)
+	if err != nil {
+		return false, err
+	}
+	if doc.Kind != "Namespace" || doc.Metadata.Labels["app.kubernetes.io/managed-by"] != "ark-control-plane" {
+		return false, fmt.Errorf("invalid managed namespace manifest")
+	}
+	return true, nil
+}
 
 func (StandaloneDryRunner) DryRun(_ context.Context, kind arkv1.ResourceKind, manifest []byte) error {
 	doc, err := adapters.ParseManifest(manifest)
@@ -70,6 +85,51 @@ func (v *Validator) ValidateOperations(
 	return valid, timing, results
 }
 
+func (v *Validator) ValidateTenantNamespaces(
+	ctx context.Context,
+	ops []*arkv1.TransactionOperation,
+	gitFiles map[string][]byte,
+) (map[string]bool, *arkv1.OperationValidationResult) {
+	approved := make(map[string]bool)
+	for _, op := range ops {
+		if op == nil || op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE || !adapters.IsNamespacedResourceKind(op.Kind) {
+			continue
+		}
+		ns := adapters.NormalizeTenant(op.TenantId)
+		if _, seen := approved[ns]; seen {
+			continue
+		}
+		if adapters.IsAutoManagedNamespaceExcluded(ns) {
+			approved[ns] = false
+			continue
+		}
+		if gitFiles != nil {
+			if _, exists := gitFiles[adapters.NamespaceManifestPath(ns)]; exists {
+				approved[ns] = false
+				continue
+			}
+		}
+		if v.store != nil && v.store.IsExternalNamespace(ns) {
+			approved[ns] = false
+			continue
+		}
+		nsManifest, err := adapters.BuildNamespaceYAML(ns)
+		if err != nil {
+			return nil, failResult(op.OperationId, "dry_run", "namespace", "NAMESPACE_DRY_RUN_REJECTED", err.Error())
+		}
+		if nsRunner, ok := v.dryRunner.(NamespaceDryRunner); ok {
+			emit, runErr := nsRunner.ValidateTenantNamespace(ctx, ns, nsManifest)
+			if runErr != nil {
+				return nil, failResult(op.OperationId, "dry_run", "namespace", "NAMESPACE_DRY_RUN_REJECTED", runErr.Error())
+			}
+			approved[ns] = emit
+			continue
+		}
+		approved[ns] = true
+	}
+	return approved, nil
+}
+
 func (v *Validator) ValidateOperationsOrdered(
 	ctx context.Context,
 	ops []*arkv1.TransactionOperation,
@@ -80,14 +140,14 @@ func (v *Validator) ValidateOperationsOrdered(
 	orderIDs := make([]string, len(ordered))
 	ov := newStagedOverlay()
 
-	usedVCPU, usedMemMib, capVCPU, capMemMib := v.clusterCapacity()
+	usedMilliCPU, usedMemMib, capMilliCPU, capMemMib := v.clusterCapacity()
 
 	allPrePassed := true
 	for i, op := range ordered {
 		if op != nil {
 			orderIDs[i] = op.OperationId
 		}
-		res := v.preflightOp(op, ov, &usedVCPU, &usedMemMib, capVCPU, capMemMib)
+		res := v.preflightOp(op, ov, &usedMilliCPU, &usedMemMib, capMilliCPU, capMemMib)
 		results[i] = res
 		if !res.Passed {
 			allPrePassed = false
@@ -101,6 +161,16 @@ func (v *Validator) ValidateOperationsOrdered(
 	if !allPrePassed {
 		return false, &arkv1.ValidationTiming{PreflightUs: preflightUs, DryRunMs: 0}, results, orderIDs
 	}
+
+	stagedVPCs := make(map[string]string)
+	for _, op := range ordered {
+		if op != nil && op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+			if name := strings.TrimSpace(op.TargetName); name != "" {
+				stagedVPCs[name] = adapters.NormalizeTenant(op.TenantId)
+			}
+		}
+	}
+	dryCtx := WithStagedVPCs(ctx, stagedVPCs)
 
 	dryStart := time.Now()
 	allDryPassed := true
@@ -118,7 +188,7 @@ func (v *Validator) ValidateOperationsOrdered(
 			allDryPassed = false
 			continue
 		}
-		if err := v.dryRunner.DryRun(ctx, op.Kind, manifest); err != nil {
+		if err := v.dryRunner.DryRun(dryCtx, op.Kind, manifest); err != nil {
 			results[i] = failResult(op.OperationId, "dry_run", "spec", "DRY_RUN_REJECTED", err.Error())
 			allDryPassed = false
 		}
@@ -134,9 +204,9 @@ func (v *Validator) ValidateOperationsOrdered(
 func (v *Validator) preflightOp(
 	op *arkv1.TransactionOperation,
 	ov *stagedOverlay,
-	usedVCPU *uint32,
+	usedMilliCPU *int64,
 	usedMemMib *uint64,
-	capVCPU uint32,
+	capMilliCPU int64,
 	capMemMib uint64,
 ) *arkv1.OperationValidationResult {
 	if op == nil {
@@ -153,7 +223,7 @@ func (v *Validator) preflightOp(
 
 	switch op.Kind {
 	case arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, arkv1.ResourceKind_RESOURCE_KIND_POD:
-		return v.preflightWorkload(op, tenant, spec, ov, usedVCPU, usedMemMib, capVCPU, capMemMib)
+		return v.preflightWorkload(op, tenant, spec, ov, usedMilliCPU, usedMemMib, capMilliCPU, capMemMib)
 	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
 		return v.preflightVpc(op, tenant, spec, ov)
 	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
@@ -174,9 +244,9 @@ func (v *Validator) preflightWorkload(
 	tenant string,
 	spec map[string]any,
 	ov *stagedOverlay,
-	usedVCPU *uint32,
+	usedMilliCPU *int64,
 	usedMemMib *uint64,
-	capVCPU uint32,
+	capMilliCPU int64,
 	capMemMib uint64,
 ) *arkv1.OperationValidationResult {
 	nameKey := fmt.Sprintf("%s/%d/%s", tenant, op.Kind, op.TargetName)
@@ -191,9 +261,18 @@ func (v *Validator) preflightWorkload(
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("workload %s not found", op.TargetName))
 		}
 		ov.recordDelete(tenant, op.Kind, op.TargetName)
+		var delMilli int64
+		var delMem uint64
+		if staged, ok := ov.workloadUsage[nameKey]; ok {
+			delMilli = staged.milliCPU
+			delMem = staged.memMib
+			delete(ov.workloadUsage, nameKey)
+		} else {
+			delMilli, delMem = v.accountedWorkloadUsage(existing)
+		}
+		*usedMilliCPU -= minI64(*usedMilliCPU, delMilli)
+		*usedMemMib -= minU64(*usedMemMib, delMem)
 		if existing.Spec != nil {
-			*usedVCPU -= minU32(*usedVCPU, existing.Spec.Vcpu)
-			*usedMemMib -= minU64(*usedMemMib, existing.Spec.MemoryMib)
 			for _, nic := range existing.Spec.Nics {
 				if nic.IpAddress != "" {
 					ov.releasedIPs[nic.IpAddress] = true
@@ -220,65 +299,98 @@ func (v *Validator) preflightWorkload(
 		}
 	}
 
-	reqVCPU := uint32(intVal(spec["vcpu"]))
-	reqMem := uint64(intVal(spec["memory_mib"]))
-	deltaVCPU := reqVCPU
-	deltaMem := reqMem
-	if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && existing != nil && existing.Spec != nil {
-		if reqVCPU > existing.Spec.Vcpu {
-			deltaVCPU = reqVCPU - existing.Spec.Vcpu
-		} else {
-			deltaVCPU = 0
-		}
-		if reqMem > existing.Spec.MemoryMib {
-			deltaMem = reqMem - existing.Spec.MemoryMib
-		} else {
-			deltaMem = 0
+	reqMilliCPU, reqMem, usageErr := desiredWorkloadUsage(op.Kind, tenant, spec)
+	if usageErr != nil {
+		return failResult(op.OperationId, "preflight", "spec.run_strategy", "INVALID_SPEC", usageErr.Error())
+	}
+	var curMilli int64
+	var curMem uint64
+	if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
+		if staged, ok := ov.workloadUsage[nameKey]; ok {
+			curMilli = staged.milliCPU
+			curMem = staged.memMib
+		} else if existing != nil {
+			curMilli, curMem = v.accountedWorkloadUsage(existing)
 		}
 	}
-	if capVCPU > 0 && *usedVCPU+deltaVCPU > capVCPU {
-		return failResult(op.OperationId, "preflight", "spec.vcpu", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient CPU capacity: requested %d vCPU, available %d vCPU", deltaVCPU, capVCPU-*usedVCPU))
+	var deltaMilliCPU int64
+	if reqMilliCPU > curMilli {
+		deltaMilliCPU = reqMilliCPU - curMilli
 	}
-	if capMemMib > 0 && *usedMemMib+deltaMem > capMemMib {
-		return failResult(op.OperationId, "preflight", "spec.memory_mib", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient memory capacity: requested %d MiB, available %d MiB", deltaMem, capMemMib-*usedMemMib))
+	var deltaMem uint64
+	if reqMem > curMem {
+		deltaMem = reqMem - curMem
 	}
-	*usedVCPU += deltaVCPU
-	*usedMemMib += deltaMem
+	var availMilliCPU int64
+	if capMilliCPU > *usedMilliCPU {
+		availMilliCPU = capMilliCPU - *usedMilliCPU
+	}
+	if capMilliCPU > 0 && deltaMilliCPU > 0 && deltaMilliCPU > availMilliCPU {
+		return failResult(op.OperationId, "preflight", "spec.vcpu", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient CPU capacity: requested %d vCPU (%dm), available %d vCPU (%dm)", (deltaMilliCPU+999)/1000, deltaMilliCPU, availMilliCPU/1000, availMilliCPU))
+	}
+	var availMem uint64
+	if capMemMib > *usedMemMib {
+		availMem = capMemMib - *usedMemMib
+	}
+	if capMemMib > 0 && deltaMem > 0 && deltaMem > availMem {
+		return failResult(op.OperationId, "preflight", "spec.memory_mib", "CAPACITY_EXCEEDED", fmt.Sprintf("insufficient memory capacity: requested %d MiB, available %d MiB", deltaMem, availMem))
+	}
+	if reqMilliCPU >= curMilli {
+		*usedMilliCPU += reqMilliCPU - curMilli
+	} else {
+		*usedMilliCPU -= minI64(*usedMilliCPU, curMilli-reqMilliCPU)
+	}
+	if reqMem >= curMem {
+		*usedMemMib += reqMem - curMem
+	} else {
+		*usedMemMib -= minU64(*usedMemMib, curMem-reqMem)
+	}
+	ov.workloadUsage[nameKey] = stagedWorkloadUsage{milliCPU: reqMilliCPU, memMib: reqMem}
+
+	if vpcID := strings.TrimSpace(strVal(spec["vpc_id"])); vpcID != "" {
+		if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, ov); conflict {
+			return failResult(op.OperationId, "preflight", "spec.vpc_id", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", vpcID, owner))
+		}
+	}
+	if subID := strings.TrimSpace(strVal(spec["subnet_id"])); subID != "" {
+		if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, ov); conflict {
+			return failResult(op.OperationId, "preflight", "spec.subnet_id", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", subID, owner))
+		}
+	}
 
 	ownerID := op.TargetName
 	if existing != nil {
 		ownerID = existing.Id
 	}
 
-	if rawNics, ok := spec["nics"].([]any); ok {
-		for _, item := range rawNics {
-			nicMap, ok := item.(map[string]any)
-			if !ok {
-				continue
+	for _, nicMap := range extractNICMaps(spec["nics"]) {
+		subnetID := strings.TrimSpace(strVal(nicMap["subnet_id"]))
+		if subnetID != "" {
+			if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subnetID, ov); conflict {
+				return failResult(op.OperationId, "preflight", "spec.nics.subnet_id", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", subnetID, owner))
 			}
-			subnetID := strVal(nicMap["subnet_id"])
-			ipStr := strVal(nicMap["ip_address"])
-			if ipStr != "" {
-				if err := v.validateIPInSubnetWithOverlay(tenant, subnetID, ipStr, ov); err != nil {
-					return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_OUT_OF_CIDR", err.Error())
-				}
-				if lockedBy, taken := v.store.HasIP(ipStr); taken && lockedBy != ownerID && lockedBy != op.TargetName {
-					return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_CONFLICT", fmt.Sprintf("IP %s is already allocated to %s", ipStr, lockedBy))
-				}
-				if stagedBy, taken := ov.stagedIPs[ipStr]; taken && stagedBy != ownerID {
-					return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_CONFLICT", fmt.Sprintf("IP %s is duplicated in transaction", ipStr))
-				}
-				ov.stagedIPs[ipStr] = ownerID
+		}
+		ipStr := strVal(nicMap["ip_address"])
+		if ipStr != "" {
+			if err := v.validateIPInSubnetWithOverlay(tenant, subnetID, ipStr, ov); err != nil {
+				return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_OUT_OF_CIDR", err.Error())
 			}
-			if fip := strVal(nicMap["floating_ip"]); fip != "" {
-				if lockedBy, taken := v.store.HasIP(fip); taken && lockedBy != ownerID && lockedBy != op.TargetName {
-					return failResult(op.OperationId, "preflight", "spec.nics.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s is already allocated to %s", fip, lockedBy))
-				}
-				if stagedBy, taken := ov.stagedIPs[fip]; taken && stagedBy != ownerID {
-					return failResult(op.OperationId, "preflight", "spec.nics.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s is duplicated in transaction", fip))
-				}
-				ov.stagedIPs[fip] = ownerID
+			if lockedBy, taken := v.store.HasIP(ipStr); taken && lockedBy != ownerID && lockedBy != op.TargetName {
+				return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_CONFLICT", fmt.Sprintf("IP %s is already allocated to %s", ipStr, lockedBy))
 			}
+			if stagedBy, taken := ov.stagedIPs[ipStr]; taken && stagedBy != ownerID {
+				return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_CONFLICT", fmt.Sprintf("IP %s is duplicated in transaction", ipStr))
+			}
+			ov.stagedIPs[ipStr] = ownerID
+		}
+		if fip := strVal(nicMap["floating_ip"]); fip != "" {
+			if lockedBy, taken := v.store.HasIP(fip); taken && lockedBy != ownerID && lockedBy != op.TargetName {
+				return failResult(op.OperationId, "preflight", "spec.nics.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s is already allocated to %s", fip, lockedBy))
+			}
+			if stagedBy, taken := ov.stagedIPs[fip]; taken && stagedBy != ownerID {
+				return failResult(op.OperationId, "preflight", "spec.nics.floating_ip", "IP_CONFLICT", fmt.Sprintf("floating IP %s is duplicated in transaction", fip))
+			}
+			ov.stagedIPs[fip] = ownerID
 		}
 	}
 	return passResult(op.OperationId)
@@ -290,36 +402,61 @@ func (v *Validator) preflightVpc(
 	spec map[string]any,
 	ov *stagedOverlay,
 ) *arkv1.OperationValidationResult {
+	if adapters.IsBuiltInVpcName(op.TargetName) {
+		return failResult(op.OperationId, "preflight", "target_name", "RESERVED_NAME", fmt.Sprintf("vpc %s is a built-in cluster network", op.TargetName))
+	}
 	vpcKey := tenant + "/" + op.TargetName
-	_, exists := v.store.GetVpc(tenant, op.TargetName)
-	if exists && ov.isDeleted(tenant, op.Kind, op.TargetName) {
-		exists = false
+	existingAny, existsAny := v.store.GetVpc("", op.TargetName)
+	if existsAny && ov.deletedClusterVpcs[op.TargetName] {
+		existsAny = false
+		existingAny = nil
 	}
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
-		if !exists {
+		if !existsAny {
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("vpc %s not found", op.TargetName))
 		}
+		if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+			return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", op.TargetName, existingAny.TenantId))
+		}
 		ov.recordDelete(tenant, op.Kind, op.TargetName)
+		ov.deletedClusterVpcs[op.TargetName] = true
+		delete(ov.clusterVpcs, op.TargetName)
 		return passResult(op.OperationId)
 	}
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
-		if _, stagedExists := ov.vpcs[vpcKey]; exists || stagedExists {
+		if existsAny {
+			if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is already owned by tenant %s", op.TargetName, existingAny.TenantId))
+			}
+			return failResult(op.OperationId, "preflight", "target_name", "DUPLICATE_NAME", fmt.Sprintf("vpc %s already exists", op.TargetName))
+		}
+		if staged, stagedExists := ov.clusterVpcs[op.TargetName]; stagedExists {
+			if staged.tenant != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is staged by tenant %s", op.TargetName, staged.tenant))
+			}
 			return failResult(op.OperationId, "preflight", "target_name", "DUPLICATE_NAME", fmt.Sprintf("vpc %s already exists", op.TargetName))
 		}
 	} else if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
-		if _, stagedExists := ov.vpcs[vpcKey]; !exists && !stagedExists {
+		if staged, stagedExists := ov.clusterVpcs[op.TargetName]; stagedExists {
+			if staged.tenant != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", op.TargetName, staged.tenant))
+			}
+		} else if !existsAny {
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("vpc %s not found", op.TargetName))
+		} else if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+			return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", op.TargetName, existingAny.TenantId))
 		}
 	}
+	var prefix netip.Prefix
 	if cidr := strVal(spec["cidr_block"]); cidr != "" {
-		prefix, err := netip.ParsePrefix(cidr)
+		parsed, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			return failResult(op.OperationId, "preflight", "spec.cidr_block", "INVALID_CIDR", err.Error())
 		}
-		ov.vpcs[vpcKey] = prefix
-	} else {
-		ov.vpcs[vpcKey] = netip.Prefix{}
+		prefix = parsed
 	}
+	ov.vpcs[vpcKey] = prefix
+	ov.clusterVpcs[op.TargetName] = stagedVpcInfo{tenant: tenant, prefix: prefix}
 	return passResult(op.OperationId)
 }
 
@@ -329,34 +466,66 @@ func (v *Validator) preflightSubnet(
 	spec map[string]any,
 	ov *stagedOverlay,
 ) *arkv1.OperationValidationResult {
+	if adapters.IsBuiltInSubnetName(op.TargetName) {
+		return failResult(op.OperationId, "preflight", "target_name", "RESERVED_NAME", fmt.Sprintf("subnet %s is a built-in cluster network", op.TargetName))
+	}
 	subKey := tenant + "/" + op.TargetName
-	existing, exists := v.store.GetSubnet(tenant, op.TargetName)
-	if exists && ov.isDeleted(tenant, op.Kind, op.TargetName) {
-		exists = false
-		existing = nil
+	existingAny, existsAny := v.store.GetSubnet("", op.TargetName)
+	if existsAny && ov.deletedClusterSubnets[op.TargetName] {
+		existsAny = false
+		existingAny = nil
 	}
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
-		if !exists {
+		if !existsAny {
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("subnet %s not found", op.TargetName))
 		}
+		if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+			return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", op.TargetName, existingAny.TenantId))
+		}
 		ov.recordDelete(tenant, op.Kind, op.TargetName)
-		if existing.VlanId > 0 {
-			ov.releasedVLANs[existing.VlanId] = true
+		ov.deletedClusterSubnets[op.TargetName] = true
+		delete(ov.clusterSubnets, op.TargetName)
+		if existingAny.VlanId > 0 {
+			ov.releasedVLANs[existingAny.VlanId] = true
 		}
 		return passResult(op.OperationId)
 	}
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
-		if _, stagedExists := ov.subnets[subKey]; exists || stagedExists {
+		if trimmed := strings.TrimSpace(op.TargetName); trimmed != "" && trimmed[0] >= '0' && trimmed[0] <= '9' {
+			return failResult(op.OperationId, "preflight", "target_name", "INVALID_NAME", fmt.Sprintf("subnet %s must start with a lowercase letter (Kube-OVN requirement)", op.TargetName))
+		}
+		if existsAny {
+			if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is already owned by tenant %s", op.TargetName, existingAny.TenantId))
+			}
+			return failResult(op.OperationId, "preflight", "target_name", "DUPLICATE_NAME", fmt.Sprintf("subnet %s already exists", op.TargetName))
+		}
+		if staged, stagedExists := ov.clusterSubnets[op.TargetName]; stagedExists {
+			if staged.tenant != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is staged by tenant %s", op.TargetName, staged.tenant))
+			}
 			return failResult(op.OperationId, "preflight", "target_name", "DUPLICATE_NAME", fmt.Sprintf("subnet %s already exists", op.TargetName))
 		}
 	} else if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
-		if _, stagedExists := ov.subnets[subKey]; !exists && !stagedExists {
+		if trimmed := strings.TrimSpace(op.TargetName); trimmed != "" && trimmed[0] >= '0' && trimmed[0] <= '9' {
+			return failResult(op.OperationId, "preflight", "target_name", "INVALID_NAME", fmt.Sprintf("subnet %s must start with a lowercase letter (Kube-OVN requirement)", op.TargetName))
+		}
+		if staged, stagedExists := ov.clusterSubnets[op.TargetName]; stagedExists {
+			if staged.tenant != tenant {
+				return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", op.TargetName, staged.tenant))
+			}
+		} else if !existsAny {
 			return failResult(op.OperationId, "preflight", "target_name", "NOT_FOUND", fmt.Sprintf("subnet %s not found", op.TargetName))
+		} else if adapters.NormalizeTenant(existingAny.TenantId) != tenant {
+			return failResult(op.OperationId, "preflight", "target_name", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", op.TargetName, existingAny.TenantId))
 		}
 	}
 
 	var prefix netip.Prefix
-	vpcID := strVal(spec["vpc_id"])
+	vpcID := strings.TrimSpace(strVal(spec["vpc_id"]))
+	if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, ov); conflict {
+		return failResult(op.OperationId, "preflight", "spec.vpc_id", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", vpcID, owner))
+	}
 	if cidr := strVal(spec["cidr_block"]); cidr != "" {
 		parsed, err := netip.ParsePrefix(cidr)
 		if err != nil {
@@ -384,7 +553,7 @@ func (v *Validator) preflightSubnet(
 			if ov.isDeleted(tenant, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name) {
 				continue
 			}
-			if existing != nil && sub.Id == existing.Id {
+			if existingAny != nil && sub.Id == existingAny.Id {
 				continue
 			}
 			if sub.VlanId == vlanID && !ov.releasedVLANs[vlanID] {
@@ -403,6 +572,7 @@ func (v *Validator) preflightSubnet(
 		vlanID:    vlanID,
 		vpcID:     vpcID,
 	}
+	ov.clusterSubnets[op.TargetName] = stagedClusterSubnetInfo{tenant: tenant}
 	return passResult(op.OperationId)
 }
 
@@ -421,6 +591,17 @@ func (v *Validator) preflightFloatingIP(
 	if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
 		ov.releasedIPs[fip] = true
 		return passResult(op.OperationId)
+	}
+	tenant := adapters.NormalizeTenant(op.TenantId)
+	if vpcID := strings.TrimSpace(strVal(spec["vpc_id"])); vpcID != "" {
+		if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, ov); conflict {
+			return failResult(op.OperationId, "preflight", "spec.vpc_id", "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", vpcID, owner))
+		}
+	}
+	if subID := strings.TrimSpace(strVal(spec["subnet_id"])); subID != "" {
+		if owner, conflict := v.validateNetworkRefOwner(tenant, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, ov); conflict {
+			return failResult(op.OperationId, "preflight", "spec.subnet_id", "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", subID, owner))
+		}
 	}
 	workloadID := strVal(spec["workload_id"])
 	if lockedBy, taken := v.store.HasIP(fip); taken && lockedBy != workloadID {
@@ -464,10 +645,14 @@ func (v *Validator) preflightVolume(
 }
 
 func (v *Validator) resolveVPCPrefixWithOverlay(tenant, vpcID string, ov *stagedOverlay) (netip.Prefix, bool) {
+	if staged, ok := ov.clusterVpcs[vpcID]; ok && staged.tenant == tenant {
+		return staged.prefix, true
+	}
 	if prefix, ok := ov.vpcs[tenant+"/"+vpcID]; ok {
 		return prefix, true
 	}
-	if vpc, ok := v.store.GetVpc(tenant, vpcID); ok && !ov.isDeleted(tenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpc.Name) {
+	if vpc, ok := v.store.GetVpc("", vpcID); ok && !ov.deletedClusterVpcs[vpcID] &&
+		adapters.NormalizeTenant(vpc.TenantId) == tenant && !ov.isDeleted(tenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpc.Name) {
 		if prefix, err := netip.ParsePrefix(vpc.CidrBlock); err == nil {
 			return prefix, true
 		}
@@ -493,6 +678,9 @@ func (v *Validator) validateIPInSubnetWithOverlay(tenant, subnetID, ipStr string
 			return fmt.Errorf("subnet %s is deleted in this transaction", subnetID)
 		}
 		sub, ok := v.store.GetSubnet(tenant, subnetID)
+		if !ok && adapters.IsSharedSubnetName(subnetID) {
+			sub, ok = v.store.GetSubnet("", subnetID)
+		}
 		if !ok {
 			return fmt.Errorf("subnet %s not found", subnetID)
 		}
@@ -518,19 +706,103 @@ func (v *Validator) validateIPInSubnetWithOverlay(tenant, subnetID, ipStr string
 	return nil
 }
 
-func (v *Validator) clusterCapacity() (usedVCPU uint32, usedMem uint64, capVCPU uint32, capMem uint64) {
+func (v *Validator) clusterCapacity() (usedMilliCPU int64, usedMem uint64, capMilliCPU int64, capMem uint64) {
 	for _, n := range v.store.ListNodes() {
-		capVCPU += n.CpuCores
+		capMilliCPU += v.store.NodeCPUMilli(n)
 		capMem += n.MemoryTotalMib
 	}
 	for _, w := range v.store.ListWorkloads("", arkv1.WorkloadKind_WORKLOAD_KIND_UNSPECIFIED, "") {
-		if w.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED || w.Spec == nil {
-			continue
-		}
-		usedVCPU += w.Spec.Vcpu
-		usedMem += w.Spec.MemoryMib
+		milli, mem := v.accountedWorkloadUsage(w)
+		usedMilliCPU += milli
+		usedMem += mem
 	}
-	return usedVCPU, usedMem, capVCPU, capMem
+	return usedMilliCPU, usedMem, capMilliCPU, capMem
+}
+
+func (v *Validator) accountedWorkloadUsage(w *arkv1.Workload) (int64, uint64) {
+	if w == nil || w.Spec == nil || w.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_STOPPED || adapters.IsSystemNamespace(w.TenantId) {
+		return 0, 0
+	}
+	return v.store.WorkloadCPUMilli(w), w.Spec.MemoryMib
+}
+
+func desiredWorkloadUsage(kind arkv1.ResourceKind, tenant string, spec map[string]any) (int64, uint64, error) {
+	norm, err := adapters.NormalizeWorkloadSpec(kind, spec)
+	if err != nil {
+		return 0, 0, err
+	}
+	if adapters.IsSystemNamespace(tenant) || norm.Stopped {
+		return 0, 0, nil
+	}
+	return norm.MilliCPU, norm.MemoryMiB, nil
+}
+
+func extractNICMaps(raw any) []map[string]any {
+	switch typed := raw.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, item := range typed {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	case []map[string]any:
+		return typed
+	default:
+		return nil
+	}
+}
+
+func (v *Validator) validateNetworkRefOwner(tenant string, kind arkv1.ResourceKind, netName string, ov *stagedOverlay) (string, bool) {
+	trimmed := strings.TrimSpace(netName)
+	if trimmed == "" {
+		return "", false
+	}
+	normTenant := adapters.NormalizeTenant(tenant)
+	switch kind {
+	case arkv1.ResourceKind_RESOURCE_KIND_VPC:
+		if adapters.IsSharedVpcName(trimmed) {
+			return "", false
+		}
+		if ov != nil {
+			if staged, ok := ov.clusterVpcs[trimmed]; ok {
+				if staged.tenant != normTenant {
+					return staged.tenant, true
+				}
+				return "", false
+			}
+			if ov.deletedClusterVpcs[trimmed] {
+				return "", false
+			}
+		}
+		if v.store != nil {
+			if existing, ok := v.store.GetVpc("", trimmed); ok && adapters.NormalizeTenant(existing.TenantId) != normTenant {
+				return existing.TenantId, true
+			}
+		}
+	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
+		if adapters.IsSharedSubnetName(trimmed) {
+			return "", false
+		}
+		if ov != nil {
+			if staged, ok := ov.clusterSubnets[trimmed]; ok {
+				if staged.tenant != normTenant {
+					return staged.tenant, true
+				}
+				return "", false
+			}
+			if ov.deletedClusterSubnets[trimmed] {
+				return "", false
+			}
+		}
+		if v.store != nil {
+			if existing, ok := v.store.GetSubnet("", trimmed); ok && adapters.NormalizeTenant(existing.TenantId) != normTenant {
+				return existing.TenantId, true
+			}
+		}
+	}
+	return "", false
 }
 
 func passResult(opID string) *arkv1.OperationValidationResult {
@@ -579,7 +851,7 @@ func intVal(v any) int64 {
 	}
 }
 
-func minU32(a, b uint32) uint32 {
+func minI64(a, b int64) int64 {
 	if a < b {
 		return a
 	}
