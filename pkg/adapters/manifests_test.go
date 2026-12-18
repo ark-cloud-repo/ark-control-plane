@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -739,5 +740,218 @@ func TestValidateTreeTenantOwnershipDuplicateIdentityParity(t *testing.T) {
 		"tenants/prod-core/virtual-machine/priv/manifest.yaml": vmProd,
 	}); err != nil {
 		t.Fatalf("expected same id across distinct resource sets allowed, got %v", err)
+	}
+}
+
+func TestBuildVirtualMachineGoldenImage(t *testing.T) {
+	qcowSpec := map[string]any{
+		"vcpu":               2,
+		"memory_mib":         4096,
+		"image_id":           "ubuntu-2404-a1b2c3d4",
+		"image_format":       "IMAGE_FORMAT_QCOW2",
+		"image_source_type":  "IMAGE_SOURCE_TYPE_UPLOAD",
+		"image_min_disk_gib": 10,
+		"boot_disk_gib":      25,
+		"boot_storage_pool":  "ceph-nvme-block",
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "sub-app", "ip_address": "10.20.1.50"},
+		},
+	}
+	rawQCOW, err := BuildVirtualMachineYAML("prod-core", "vm-ubuntu", qcowSpec)
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML golden qcow2: %v", err)
+	}
+	yamlStr := string(rawQCOW)
+	if strings.Contains(yamlStr, "source:\n          http") || strings.Contains(yamlStr, "http:") {
+		t.Fatalf("golden DV template must never use CDI source.http: %s", yamlStr)
+	}
+	if !strings.Contains(yamlStr, "kind: DataSource") || !strings.Contains(yamlStr, "namespace: ark-images") || !strings.Contains(yamlStr, "storageClassName: ceph-nvme-block") {
+		t.Fatalf("expected golden DataSource ref in ark-images with explicit storageClassName:\n%s", yamlStr)
+	}
+	doc, err := ParseManifest(rawQCOW)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	rt := ExtractArkSpec(doc)
+	if rt["image_id"] != "ubuntu-2404-a1b2c3d4" || rt["boot_storage_pool"] != "ceph-nvme-block" || rt["boot_disk_gib"] != 25 {
+		t.Fatalf("ExtractArkSpec round-trip mismatch: %+v", rt)
+	}
+
+	isoSpec := map[string]any{
+		"vcpu":               2,
+		"memory_mib":         2048,
+		"image_id":           "talos-iso-deadbeef",
+		"image_format":       "IMAGE_FORMAT_ISO",
+		"image_source_type":  "IMAGE_SOURCE_TYPE_URL",
+		"image_min_disk_gib": 2,
+		"boot_disk_gib":      40,
+		"boot_storage_pool":  "longhorn-rwx",
+	}
+	rawISO, err := BuildVirtualMachineYAML("prod-core", "vm-iso", isoSpec)
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML golden iso: %v", err)
+	}
+	isoStr := string(rawISO)
+	if !strings.Contains(isoStr, "cdrom:") || !strings.Contains(isoStr, "storage: 2Gi") || !strings.Contains(isoStr, "blank: {}") || !strings.Contains(isoStr, "storage: 40Gi") {
+		t.Fatalf("expected ISO cdrom (2Gi) + blank rootdisk (40Gi):\n%s", isoStr)
+	}
+
+	conflictSpec := map[string]any{
+		"image_id":          "ubuntu-2404-a1b2c3d4",
+		"image_format":      "IMAGE_FORMAT_QCOW2",
+		"boot_storage_pool": "ceph-nvme-block",
+		"volumes": []any{
+			map[string]any{"volume_id": "vol-1", "bootable": true},
+		},
+	}
+	if _, err := BuildVirtualMachineYAML("prod-core", "vm-dup-boot", conflictSpec); err == nil {
+		t.Fatalf("expected rejection when combining golden catalog boot with bootable PVC volume")
+	}
+}
+
+func TestBuildVirtualMachineGoldenImageLongNamesPreserveDistinctRolesAndHashes(t *testing.T) {
+	dns1123LabelPattern := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	type parsedDVInfo struct {
+		templates []map[string]any
+		volumes   map[string]string
+		byName    map[string]map[string]any
+	}
+
+	inspectVM := func(t *testing.T, raw []byte) parsedDVInfo {
+		t.Helper()
+		var doc map[string]any
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal vm yaml: %v", err)
+		}
+		spec := doc["spec"].(map[string]any)
+		rawTemplates := spec["dataVolumeTemplates"].([]any)
+		templates := make([]map[string]any, 0, len(rawTemplates))
+		byName := make(map[string]map[string]any, len(rawTemplates))
+		for _, item := range rawTemplates {
+			tpl := item.(map[string]any)
+			meta := tpl["metadata"].(map[string]any)
+			dvName := meta["name"].(string)
+			if len(dvName) > 63 || !dns1123LabelPattern.MatchString(dvName) {
+				t.Fatalf("invalid DNS-1123 DataVolumeTemplate name %q (len=%d)", dvName, len(dvName))
+			}
+			if _, dup := byName[dvName]; dup {
+				t.Fatalf("duplicate DataVolumeTemplate name %q", dvName)
+			}
+			byName[dvName] = tpl
+			templates = append(templates, tpl)
+		}
+		vmTpl := spec["template"].(map[string]any)
+		vmSpec := vmTpl["spec"].(map[string]any)
+		rawVols := vmSpec["volumes"].([]any)
+		volumes := make(map[string]string, len(rawVols))
+		for _, item := range rawVols {
+			vol := item.(map[string]any)
+			volName := vol["name"].(string)
+			dvRef := vol["dataVolume"].(map[string]any)
+			volumes[volName] = dvRef["name"].(string)
+		}
+		return parsedDVInfo{templates: templates, volumes: volumes, byName: byName}
+	}
+
+	assertISO := func(t *testing.T, vmName string) (string, string) {
+		t.Helper()
+		raw, err := BuildVirtualMachineYAML("prod-core", vmName, map[string]any{
+			"vcpu":               2,
+			"memory_mib":         2048,
+			"image_id":           "talos-iso-deadbeef",
+			"image_format":       "IMAGE_FORMAT_ISO",
+			"image_source_type":  "IMAGE_SOURCE_TYPE_URL",
+			"image_min_disk_gib": 2,
+			"boot_disk_gib":      40,
+			"boot_storage_pool":  "longhorn-rwx",
+		})
+		if err != nil {
+			t.Fatalf("BuildVirtualMachineYAML ISO %q: %v", vmName, err)
+		}
+		info := inspectVM(t, raw)
+		if len(info.templates) != 2 {
+			t.Fatalf("%q: expected 2 dataVolumeTemplates, got %d", vmName, len(info.templates))
+		}
+		isoName := info.volumes["installmedia"]
+		rootName := info.volumes["rootdisk"]
+		if isoName == "" || rootName == "" || isoName == rootName {
+			t.Fatalf("%q: expected distinct non-empty installmedia/rootdisk names, got iso=%q root=%q", vmName, isoName, rootName)
+		}
+		if !strings.HasSuffix(isoName, "-iso") {
+			t.Fatalf("%q: expected installmedia DV name to preserve -iso suffix, got %q", vmName, isoName)
+		}
+		if !strings.HasSuffix(rootName, "-root") {
+			t.Fatalf("%q: expected rootdisk DV name to preserve -root suffix, got %q", vmName, rootName)
+		}
+		isoSpec := info.byName[isoName]["spec"].(map[string]any)
+		srcRef := isoSpec["sourceRef"].(map[string]any)
+		if srcRef["kind"] != "DataSource" || srcRef["name"] != "talos-iso-deadbeef" || srcRef["namespace"] != "ark-images" {
+			t.Fatalf("%q: unexpected installmedia sourceRef: %+v", vmName, srcRef)
+		}
+		rootSpec := info.byName[rootName]["spec"].(map[string]any)
+		rootSrc := rootSpec["source"].(map[string]any)
+		if _, hasBlank := rootSrc["blank"]; !hasBlank {
+			t.Fatalf("%q: expected rootdisk blank source, got %+v", vmName, rootSrc)
+		}
+		return isoName, rootName
+	}
+
+	assertBoot := func(t *testing.T, vmName string) string {
+		t.Helper()
+		raw, err := BuildVirtualMachineYAML("prod-core", vmName, map[string]any{
+			"vcpu":               2,
+			"memory_mib":         4096,
+			"image_id":           "ubuntu-2404-a1b2c3d4",
+			"image_format":       "IMAGE_FORMAT_QCOW2",
+			"image_source_type":  "IMAGE_SOURCE_TYPE_UPLOAD",
+			"image_min_disk_gib": 10,
+			"boot_disk_gib":      25,
+			"boot_storage_pool":  "ceph-nvme-block",
+		})
+		if err != nil {
+			t.Fatalf("BuildVirtualMachineYAML QCOW2 %q: %v", vmName, err)
+		}
+		info := inspectVM(t, raw)
+		if len(info.templates) != 1 {
+			t.Fatalf("%q: expected 1 dataVolumeTemplate, got %d", vmName, len(info.templates))
+		}
+		bootName := info.volumes["bootdisk"]
+		if !strings.HasSuffix(bootName, "-boot") {
+			t.Fatalf("%q: expected bootdisk DV name to preserve -boot suffix, got %q", vmName, bootName)
+		}
+		bootSpec := info.byName[bootName]["spec"].(map[string]any)
+		srcRef := bootSpec["sourceRef"].(map[string]any)
+		if srcRef["kind"] != "DataSource" || srcRef["name"] != "ubuntu-2404-a1b2c3d4" || srcRef["namespace"] != "ark-images" {
+			t.Fatalf("%q: unexpected bootdisk sourceRef: %+v", vmName, srcRef)
+		}
+		return bootName
+	}
+
+	singleNames := []string{
+		strings.Repeat("a", 61),
+		strings.Repeat("a", 62),
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 48) + "-" + strings.Repeat("b", 14),
+	}
+	for _, vmName := range singleNames {
+		assertISO(t, vmName)
+		assertBoot(t, vmName)
+	}
+
+	for _, length := range []int{61, 62, 63} {
+		vm1 := strings.Repeat("a", length-1) + "1"
+		vm2 := strings.Repeat("a", length-1) + "2"
+		iso1, root1 := assertISO(t, vm1)
+		iso2, root2 := assertISO(t, vm2)
+		seenISO := map[string]bool{iso1: true, root1: true, iso2: true, root2: true}
+		if len(seenISO) != 4 {
+			t.Fatalf("len=%d: expected 4 distinct ISO/root DV names across %q and %q, got %q %q %q %q", length, vm1, vm2, iso1, root1, iso2, root2)
+		}
+		boot1 := assertBoot(t, vm1)
+		boot2 := assertBoot(t, vm2)
+		if boot1 == boot2 {
+			t.Fatalf("len=%d: expected distinct boot DV names across %q and %q, got %q", length, vm1, vm2, boot1)
+		}
 	}
 }
