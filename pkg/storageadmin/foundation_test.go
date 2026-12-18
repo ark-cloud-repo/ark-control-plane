@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -665,5 +666,69 @@ apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolum
 	}
 	if snap.HasRequiredFamilies() {
 		t.Fatal("expected HasRequiredFamilies == false when exempt queue is missing")
+	}
+}
+
+func TestKubeFenceClientLiveStorageClassPreconditions(t *testing.T) {
+	ctx := context.Background()
+	cs := k8sfake.NewSimpleClientset(&storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "nfs-nas",
+			UID:             "sc-uid-1",
+			ResourceVersion: "42",
+			Labels:          map[string]string{LabelManagedByArk: "true"},
+			Annotations: map[string]string{
+				AnnotationStorageBackend:                      "csi-driver-nfs",
+				"storageclass.kubernetes.io/is-default-class": "false",
+			},
+		},
+		Provisioner: "nfs.csi.k8s.io",
+	})
+	client := NewKubeFenceClusterClient(cs, &rest.Config{})
+
+	exists, summary, err := client.LiveStorageClassExists(ctx, "nfs-nas")
+	if err != nil || !exists || summary == nil {
+		t.Fatalf("LiveStorageClassExists: exists=%v summary=%+v err=%v", exists, summary, err)
+	}
+	if summary.UID != "sc-uid-1" || summary.ResourceVersion != "42" || summary.Provisioner != "nfs.csi.k8s.io" ||
+		summary.Default || summary.Labels[LabelManagedByArk] != "true" || summary.Annotations[AnnotationStorageBackend] != "csi-driver-nfs" {
+		t.Fatalf("unexpected StorageClassSummary: %+v", summary)
+	}
+
+	if err := client.DeleteLiveStorageClass(ctx, "nfs-nas", "", "42"); !errors.Is(err, ErrInvalidStorageArg) {
+		t.Fatalf("expected ErrInvalidStorageArg on empty UID, got %v", err)
+	}
+	if err := client.DeleteLiveStorageClass(ctx, "nfs-nas", "sc-uid-1", " "); !errors.Is(err, ErrInvalidStorageArg) {
+		t.Fatalf("expected ErrInvalidStorageArg on empty resourceVersion, got %v", err)
+	}
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "delete" {
+			t.Fatalf("expected 0 delete actions before valid preconditions, got %+v", act)
+		}
+	}
+
+	if err := client.DeleteLiveStorageClass(ctx, "nfs-nas", "sc-uid-1", "42"); err != nil {
+		t.Fatalf("DeleteLiveStorageClass with preconditions: %v", err)
+	}
+	var gotUID types.UID
+	var gotRV string
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "delete" && act.GetResource().Resource == "storageclasses" {
+			da := act.(k8stesting.DeleteAction)
+			if da.GetDeleteOptions().Preconditions != nil {
+				if da.GetDeleteOptions().Preconditions.UID != nil {
+					gotUID = *da.GetDeleteOptions().Preconditions.UID
+				}
+				if da.GetDeleteOptions().Preconditions.ResourceVersion != nil {
+					gotRV = *da.GetDeleteOptions().Preconditions.ResourceVersion
+				}
+			}
+		}
+	}
+	if gotUID != "sc-uid-1" || gotRV != "42" {
+		t.Fatalf("expected delete preconditions UID=sc-uid-1 RV=42, got UID=%q RV=%q", gotUID, gotRV)
+	}
+	if existsAfter, _, err := client.LiveStorageClassExists(ctx, "nfs-nas"); err != nil || existsAfter {
+		t.Fatalf("expected StorageClass deleted, exists=%v err=%v", existsAfter, err)
 	}
 }

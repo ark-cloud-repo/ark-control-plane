@@ -1090,8 +1090,10 @@ func (m *Manager) DeleteStoragePool(
 	if m.fenceClient == nil {
 		return nil, fmt.Errorf("%w: Kubernetes fence client unavailable", ErrPoolQuiescenceUnsupported)
 	}
-	if _, liveSC, err := m.fenceClient.LiveStorageClassExists(ctx, poolName); err == nil && liveSC != nil && liveSC.Default {
-		return nil, fmt.Errorf("%w: live StorageClass %q still marked default", ErrCannotDeleteDefaultPool, poolName)
+	liveExists, liveSC, liveErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
+	initialLiveSC, err := verifyLiveStorageClassForDelete(poolName, parsed, liveExists, liveSC, liveErr, "")
+	if err != nil {
+		return nil, err
 	}
 	pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
@@ -1161,7 +1163,13 @@ func (m *Manager) DeleteStoragePool(
 		return nil, err
 	}
 
-	if err := m.fenceClient.DeleteLiveStorageClass(ctx, poolName); err != nil {
+	preDeleteExists, curLiveSC, preDeleteErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
+	verifiedLiveSC, err := verifyLiveStorageClassForDelete(poolName, parsed, preDeleteExists, curLiveSC, preDeleteErr, initialLiveSC.UID)
+	if err != nil {
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
+		return nil, err
+	}
+	if err := m.fenceClient.DeleteLiveStorageClass(ctx, poolName, verifiedLiveSC.UID, verifiedLiveSC.ResourceVersion); err != nil {
 		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
@@ -2748,6 +2756,46 @@ func isPVCClaimingBackend(pvc PVCStatusSummary, files map[string][]byte, backend
 	return pvc.Phase == corev1.ClaimBound && strings.Contains(pvc.StorageClassName, backendID)
 }
 
+func verifyLiveStorageClassForDelete(
+	poolName string,
+	parsed parsedPoolDoc,
+	exists bool,
+	liveSC *StorageClassSummary,
+	err error,
+	expectedUID types.UID,
+) (*StorageClassSummary, error) {
+	if err != nil {
+		return nil, fmt.Errorf("verify live StorageClass %q before delete: %w", poolName, err)
+	}
+	if !exists || liveSC == nil {
+		return nil, fmt.Errorf("%w: live StorageClass %q does not exist", ErrBackendNotReady, poolName)
+	}
+	if liveSC.Name != "" && liveSC.Name != poolName {
+		return nil, fmt.Errorf("%w: live StorageClass name mismatch (%q != %q)", ErrBackendNotReady, liveSC.Name, poolName)
+	}
+	if liveSC.Default ||
+		liveSC.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
+		liveSC.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true" {
+		return nil, fmt.Errorf("%w: live StorageClass %q still marked default", ErrCannotDeleteDefaultPool, poolName)
+	}
+	if liveSC.Labels[LabelManagedByArk] != "true" {
+		return nil, fmt.Errorf("%w: live StorageClass %q is not managed by ark", ErrBackendNotReady, poolName)
+	}
+	if parsed.Provisioner != "" && liveSC.Provisioner != parsed.Provisioner {
+		return nil, fmt.Errorf("%w: live StorageClass %q provisioner mismatch (%q != %q)", ErrBackendNotReady, poolName, liveSC.Provisioner, parsed.Provisioner)
+	}
+	if parsed.BackendID != "" && strings.TrimSpace(liveSC.Annotations[AnnotationStorageBackend]) != parsed.BackendID {
+		return nil, fmt.Errorf("%w: live StorageClass %q backend mismatch (%q != %q)", ErrBackendNotReady, poolName, liveSC.Annotations[AnnotationStorageBackend], parsed.BackendID)
+	}
+	if liveSC.UID == "" || strings.TrimSpace(liveSC.ResourceVersion) == "" {
+		return nil, fmt.Errorf("%w: live StorageClass %q missing UID or resourceVersion", ErrBackendNotReady, poolName)
+	}
+	if expectedUID != "" && liveSC.UID != expectedUID {
+		return nil, fmt.Errorf("%w: live StorageClass %q replaced during drain (%s != %s)", ErrAPIServerFencePropagation, poolName, liveSC.UID, expectedUID)
+	}
+	return liveSC, nil
+}
+
 func sanitizeReportedDisks(nodeName string, disks []*arkv1.NodeDisk, obsAt *timestamppb.Timestamp, gen uint64) []*arkv1.NodeDisk {
 	raws := make([]diskprobe.RawDisk, 0, len(disks))
 	var ts time.Time
@@ -2762,11 +2810,15 @@ func sanitizeReportedDisks(nodeName string, disks []*arkv1.NodeDisk, obsAt *time
 		if d.StableId != "" {
 			byIDs = []string{d.StableId}
 		}
+		reportedInUse := d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE
 		incomplete := d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_UNSPECIFIED ||
-			(d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE &&
+			(reportedInUse &&
 				d.PartitionCount == 0 &&
 				strings.TrimSpace(d.Filesystem) == "" &&
 				strings.TrimSpace(d.Mountpoint) == "")
+		hasHoldersOrLocked := reportedInUse ||
+			(d.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK &&
+				diskprobe.IsExactArkMountPath(strings.TrimSpace(d.Mountpoint)))
 		raws = append(raws, diskprobe.RawDisk{
 			NodeName:              nodeName,
 			DevPath:               d.DevPath,
@@ -2783,6 +2835,7 @@ func sanitizeReportedDisks(nodeName string, disks []*arkv1.NodeDisk, obsAt *time
 			BusPath:               d.BusPath,
 			ReadOnly:              d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED && d.SizeBytes >= diskprobe.MinHCIDiskBytes && len(disks) > 1,
 			BackingOS:             d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
+			HasHolders:            hasHoldersOrLocked,
 			HasProtectedPartLabel: false,
 			ObservationIncomplete: incomplete,
 			ObservedAt:            ts,

@@ -477,7 +477,14 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 		}
 
 		fc.mu.Lock()
-		fc.liveSCs["nfs-nas"] = &StorageClassSummary{Name: "nfs-nas"}
+		fc.liveSCs["nfs-nas"] = &StorageClassSummary{
+			Name:            "nfs-nas",
+			UID:             "sc-uid-nfs-nas",
+			ResourceVersion: "1",
+			Provisioner:     "nfs.csi.k8s.io",
+			Labels:          map[string]string{LabelManagedByArk: "true"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "csi-driver-nfs"},
+		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()
 		if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
@@ -552,7 +559,14 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			t.Fatal(err)
 		}
 		fc.mu.Lock()
-		fc.liveSCs["longhorn-rwx"] = &StorageClassSummary{Name: "longhorn-rwx"}
+		fc.liveSCs["longhorn-rwx"] = &StorageClassSummary{
+			Name:            "longhorn-rwx",
+			UID:             "sc-uid-longhorn-rwx",
+			ResourceVersion: "1",
+			Provisioner:     "driver.longhorn.io",
+			Labels:          map[string]string{LabelManagedByArk: "true"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "longhorn"},
+		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()
 		if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
@@ -567,7 +581,14 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			t.Fatal(err)
 		}
 		fc.mu.Lock()
-		fc.liveSCs["ceph-rbd"] = &StorageClassSummary{Name: "ceph-rbd"}
+		fc.liveSCs["ceph-rbd"] = &StorageClassSummary{
+			Name:            "ceph-rbd",
+			UID:             "sc-uid-ceph-rbd",
+			ResourceVersion: "1",
+			Provisioner:     "rook-ceph.rbd.csi.ceph.com",
+			Labels:          map[string]string{LabelManagedByArk: "true"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "rook-ceph"},
+		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()
 		if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
