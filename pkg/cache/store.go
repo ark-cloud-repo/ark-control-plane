@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type Store struct {
 	pools             map[string]*arkv1.StoragePool
 	nodes             map[string]*arkv1.Node
 	nodeMilliCPU      map[string]int64
+	nodeInternalIPs   map[string][]string
 	namespaces        map[string]NamespaceInfo
 	plugins           map[string]*arkv1.PluginManifest
 	activities        []*arkv1.ActivityEvent
@@ -98,6 +100,7 @@ func NewStore(singleNode bool) *Store {
 		pools:              make(map[string]*arkv1.StoragePool),
 		nodes:              make(map[string]*arkv1.Node),
 		nodeMilliCPU:       make(map[string]int64),
+		nodeInternalIPs:    make(map[string][]string),
 		namespaces:         make(map[string]NamespaceInfo),
 		plugins:            make(map[string]*arkv1.PluginManifest),
 		ipLocks:            make(map[string]string),
@@ -779,6 +782,69 @@ func (s *Store) NodeCPUMilli(n *arkv1.Node) int64 {
 	return int64(n.CpuCores) * 1000
 }
 
+func (s *Store) SetNodeInternalIPs(nodeName string, ips []string) {
+	trimmedName := strings.TrimSpace(nodeName)
+	if trimmedName == "" {
+		return
+	}
+	seen := make(map[string]bool)
+	var cleaned []string
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" || seen[ip] {
+			continue
+		}
+		seen[ip] = true
+		cleaned = append(cleaned, ip)
+	}
+	s.mu.Lock()
+	if s.nodeInternalIPs == nil {
+		s.nodeInternalIPs = make(map[string][]string)
+	}
+	if len(cleaned) == 0 {
+		delete(s.nodeInternalIPs, trimmedName)
+	} else {
+		s.nodeInternalIPs[trimmedName] = cleaned
+	}
+	s.mu.Unlock()
+}
+
+func (s *Store) ListAllNodeInternalIPs() []net.IP {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []net.IP
+	addIP := func(raw string) {
+		parsed := net.ParseIP(strings.TrimSpace(raw))
+		if parsed == nil {
+			return
+		}
+		canon := parsed.String()
+		if seen[canon] {
+			return
+		}
+		seen[canon] = true
+		out = append(out, parsed)
+	}
+	for name, n := range s.nodes {
+		if ips := s.nodeInternalIPs[name]; len(ips) > 0 {
+			for _, ip := range ips {
+				addIP(ip)
+			}
+			continue
+		}
+		if n != nil && n.InternalIp != "" {
+			addIP(n.InternalIp)
+		}
+	}
+	for _, ips := range s.nodeInternalIPs {
+		for _, ip := range ips {
+			addIP(ip)
+		}
+	}
+	return out
+}
+
 func (s *Store) DeleteNode(name string) bool {
 	s.mu.Lock()
 	_, ok := s.nodes[name]
@@ -786,6 +852,7 @@ func (s *Store) DeleteNode(name string) bool {
 		delete(s.nodes, name)
 		delete(s.nodeMilliCPU, name)
 	}
+	delete(s.nodeInternalIPs, name)
 	s.mu.Unlock()
 	return ok
 }
