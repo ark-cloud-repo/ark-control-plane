@@ -1547,10 +1547,10 @@ func (o *regPauseStagedObserver) OnSubmitStagedCart(string, []*arkv1.Transaction
 }
 func (o *regPauseStagedObserver) OnAcquireOpLock(string, string, *cache.BatchReservation, []*arkv1.TransactionOperation) {
 }
-func (o *regPauseStagedObserver) OnAbortLockConflict(string, string)  {}
-func (o *regPauseStagedObserver) OnAcquireGitLease(string)            {}
-func (o *regPauseStagedObserver) OnStaleHead(string)                  {}
-func (o *regPauseStagedObserver) OnAbortGitCommitFailure(string)      {}
+func (o *regPauseStagedObserver) OnAbortLockConflict(string, string)     {}
+func (o *regPauseStagedObserver) OnAcquireGitLease(string)               {}
+func (o *regPauseStagedObserver) OnStaleHead(string)                     {}
+func (o *regPauseStagedObserver) OnAbortGitCommitFailure(string)         {}
 func (o *regPauseStagedObserver) OnPostCommitCrashBeforeWatchdog(string) {}
 func (o *regPauseStagedObserver) OnCommitBatchUnderLease(batchID, commitRevID string, ops []*arkv1.TransactionOperation) {
 	if o.onCommit != nil {

@@ -19,6 +19,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -50,6 +51,8 @@ type services struct {
 	jevBridge                   *jevbridge.Client
 	ghostDrafts                 *GhostDraftStore
 	batchWatchdog               *watchdog.BatchWatchdog
+	imageReg                    *images.Registry
+	requireAuth                 bool
 	stagedObserver              StagedTraceObserver
 	cpObserver                  CherryPickTraceObserver
 	simulateCrashBeforeWatchdog *atomic.Bool
@@ -93,7 +96,7 @@ func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv
 		TargetName:  req.Msg.Name,
 		Spec:        specStruct,
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Create %s %s", adapters.KindDisplayName(resKind), req.Msg.Name), []*arkv1.TransactionOperation{op})
+	resp, _, err := s.applyTransactionCore(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Create %s %s", adapters.KindDisplayName(resKind), req.Msg.Name), []*arkv1.TransactionOperation{op}, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +129,7 @@ func (s *services) UpdateWorkload(ctx context.Context, req *connect.Request[arkv
 		TargetName:  existing.Name,
 		Spec:        specStruct,
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Update %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op})
+	resp, _, err := s.applyTransactionCore(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Update %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op}, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -922,8 +925,44 @@ func (s *services) SimulateRollback(_ context.Context, req *connect.Request[arkv
 }
 
 func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[arkv1.ExecuteRollbackRequest]) (*connect.Response[arkv1.ExecuteRollbackResponse], error) {
+	var targetFiles map[string][]byte
+	if s.engine != nil {
+		tf, pErr := s.engine.PreviewRollbackFiles(req.Msg.ActivityId)
+		if errors.Is(pErr, gitengine.ErrActivityNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, pErr)
+		}
+		if errors.Is(pErr, gitengine.ErrRootRollback) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, pErr)
+		}
+		if pErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, pErr)
+		}
+		targetFiles = tf
+	}
+	cloneHandles, cloneRes, cErr := s.reserveCloneImagesFromFiles(targetFiles)
+	if cErr != nil {
+		return nil, cErr
+	}
+	rbCommitted := false
+	defer func() {
+		if !rbCommitted {
+			for _, fn := range cloneHandles {
+				fn(false)
+			}
+		}
+	}()
+
 	id := auth.FromContext(ctx)
-	ev, rev, files, err := s.engine.RollbackToBefore(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId)
+	ev, rev, files, err := s.engine.RollbackToBeforeWithHook(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId, func(_ string, committedFiles map[string][]byte) {
+		if s.imageReg != nil {
+			s.imageReg.SyncGitReferencesAndRelease(committedFiles, cloneRes)
+		} else {
+			for _, fn := range cloneHandles {
+				fn(true)
+			}
+		}
+		cloneHandles = nil
+	})
 	if errors.Is(err, gitengine.ErrActivityNotFound) {
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	}
@@ -936,6 +975,7 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if err := s.store.SyncFromGitTree(files, rev); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	rbCommitted = true
 	s.store.RecordActivity(ev)
 	rbPaths := make([]string, 0, len(files))
 	for p := range files {
@@ -1117,6 +1157,10 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	}
 
 	preparedOps, err := s.resolvePartialAndPreconditions(req.Msg.Operations)
+	if err != nil {
+		return nil, err
+	}
+	preparedOps, _, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, req.Msg.Operations, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1537,8 +1581,16 @@ func (s *services) applyTransactionCore(
 		return nil, false, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("IP_CONFLICT: %w", err))
 	}
 	committed := false
+	var cloneHandles []func(bool)
+	var cloneReservations []images.CloneReservation
+	var preGitFiles map[string][]byte
 	defer func() {
 		if !committed {
+			for _, fn := range cloneHandles {
+				if fn != nil {
+					fn(false)
+				}
+			}
 			s.store.AbortBatchReservation(batchRes)
 		}
 	}()
@@ -1548,7 +1600,12 @@ func (s *services) applyTransactionCore(
 		}
 	}
 
-	var preGitFiles map[string][]byte
+	var reservedImageSnaps map[int]reservedImageSnapshot
+	orderedOps, cloneHandles, cloneReservations, reservedImageSnaps, err = s.enrichAndPrepareTransactionOps(orderedOps, rawOrdered, true)
+	if err != nil {
+		return nil, false, err
+	}
+
 	if s.engine != nil {
 		var fErr error
 		preGitFiles, fErr = s.engine.CurrentTreeFiles()
@@ -1579,6 +1636,21 @@ func (s *services) applyTransactionCore(
 		return nil, false, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage))
 	}
 
+	id := auth.FromContext(ctx)
+	sourceIP := sourceIPFromContext(ctx)
+
+	enrichedByOpID := make(map[string]map[string]any)
+	for _, op := range orderedOps {
+		if op == nil {
+			continue
+		}
+		specMap := map[string]any{}
+		if op.Spec != nil {
+			specMap = op.Spec.AsMap()
+		}
+		enrichedByOpID[op.OperationId] = specMap
+	}
+
 	var primaryTenant string
 	for _, op := range orderedOps {
 		if op != nil {
@@ -1590,8 +1662,6 @@ func (s *services) applyTransactionCore(
 	if title == "" {
 		title = fmt.Sprintf("Commit %d operation(s)", len(orderedOps))
 	}
-	id := auth.FromContext(ctx)
-	sourceIP := sourceIPFromContext(ctx)
 	origin := "UserStaged"
 	if ghostDraftID != "" {
 		origin = "JevGhost"
@@ -1647,7 +1717,7 @@ func (s *services) applyTransactionCore(
 				return lastCommitForPath != nil && lastCommitForPath(p) != ""
 			}
 
-			for _, op := range orderedOps {
+			for opIdx, op := range orderedOps {
 				if op == nil {
 					continue
 				}
@@ -1696,7 +1766,7 @@ func (s *services) applyTransactionCore(
 
 				specMap := map[string]any{}
 				rawSpec := map[string]any{}
-				if rop, ok := rawByOpID[opCopy.OperationId]; ok && rop.Spec != nil {
+				if rop := rawOpForEnrichment(rawByOpID, rawOrdered, opIdx, opCopy); rop != nil && rop.Spec != nil {
 					rawSpec = rop.Spec.AsMap()
 					if opCopy.PartialNicRewire || opCopy.PatchUpdate {
 						specMap = rop.Spec.AsMap()
@@ -1721,6 +1791,54 @@ func (s *services) applyTransactionCore(
 					specMap = mergePatchSpecWithPowerOverride(priorSpec, specMap, opCopy.PartialNicRewire)
 					if st, sErr := structpb.NewStruct(specMap); sErr == nil {
 						opCopy.Spec = st
+					}
+				}
+				if opCopy.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE && opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && len(specMap) > 0 {
+					snap, hasSnap := reservedImageSnaps[opIdx]
+					imgID := strings.TrimSpace(strFromMap(specMap, "image_id"))
+					if hasSnap && imgID != snap.ImageID {
+						return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: merged image_id %q does not match reserved %q", images.ErrImageNotReady, imgID, snap.ImageID))
+					}
+					if imgID != "" {
+						if s.imageReg != nil {
+							if !hasSnap {
+								res, rel, rErr := s.imageReg.ReserveClone(imgID, tenant, opCopy.TargetName)
+								if rErr != nil {
+									return nil, imageConnectError(rErr)
+								}
+								cloneHandles = append(cloneHandles, rel)
+								cloneReservations = append(cloneReservations, res)
+							}
+							img, ok := s.imageReg.GetImage(imgID)
+							if !ok || img == nil {
+								return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s unavailable", images.ErrImageNotReady, imgID))
+							}
+							if vErr := verifyCatalogImageForCommit(imgID, img, snap, hasSnap, priorSpec); vErr != nil {
+								return nil, vErr
+							}
+							if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
+								return nil, eErr
+							}
+						} else if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
+							for _, k := range []string{"image_format", "image_source_type", "image_min_disk_gib"} {
+								if v, ok := enriched[k]; ok {
+									specMap[k] = v
+								}
+							}
+							srcType := strFromMap(enriched, "image_source_type")
+							imgFmt := strFromMap(enriched, "image_format")
+							isOCI := srcType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI.String() || imgFmt == arkv1.ImageFormat_IMAGE_FORMAT_OCI.String()
+							if isOCI {
+								if ref := strings.TrimSpace(strFromMap(enriched, "image_ref")); ref != "" {
+									specMap["image_ref"] = ref
+								}
+							} else {
+								delete(specMap, "image_ref")
+							}
+						}
+						if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+							opCopy.Spec = st
+						}
 					}
 				}
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE &&
@@ -1837,11 +1955,33 @@ func (s *services) applyTransactionCore(
 				Actions:        actions,
 				PendingBatchID: batchID,
 				PendingBatch:   rawPending,
+				OnCommitted: func(_ string, committedFiles map[string][]byte) {
+					if s.imageReg != nil {
+						s.imageReg.SyncGitReferencesAndRelease(committedFiles, cloneReservations)
+					} else {
+						for _, fn := range cloneHandles {
+							if fn != nil {
+								fn(true)
+							}
+						}
+					}
+					cloneHandles = nil
+				},
 			}, nil
 		},
 	)
 	if err != nil {
 		s.store.AbortBatchReservation(batchRes)
+		var connectErr *connect.Error
+		if errors.As(err, &connectErr) {
+			return nil, false, connectErr
+		}
+		if errors.Is(err, ErrImageRefConflict) {
+			return nil, false, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		if errors.Is(err, images.ErrImageNotReady) {
+			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
@@ -2545,27 +2685,38 @@ func maybePrependNamespaceOp(
 	if adapters.IsAutoManagedNamespaceExcluded(tenant) {
 		return nil
 	}
-	if approvedNS != nil && !approvedNS[tenant] {
-		return nil
-	}
 	if store != nil && store.IsExternalNamespace(tenant) {
 		return nil
 	}
 	nsPath := adapters.NamespaceManifestPath(tenant)
-	if emittedNS[nsPath] {
+	_, nsInGit := currentFiles[nsPath]
+	managedApproved := approvedNS == nil || approvedNS[tenant]
+	if !managedApproved && !nsInGit {
 		return nil
 	}
-	if _, exists := currentFiles[nsPath]; exists {
+	if !emittedNS[nsPath] {
 		emittedNS[nsPath] = true
-		return nil
+		if !nsInGit {
+			nsBytes, err := adapters.BuildNamespaceYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
+			*committedPaths = append([]string{nsPath}, *committedPaths...)
+		}
 	}
-	nsBytes, err := adapters.BuildNamespaceYAML(tenant)
-	if err != nil {
-		return err
+	netPolPath := adapters.TenantCDIImporterDenyEgressPath(tenant)
+	if !emittedNS[netPolPath] {
+		emittedNS[netPolPath] = true
+		if _, exists := currentFiles[netPolPath]; !exists {
+			netPolBytes, err := adapters.BuildTenantCDIImporterDenyEgressYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append(*bundleOps, gitengine.BundleOp{Path: netPolPath, Content: netPolBytes})
+			*committedPaths = append(*committedPaths, netPolPath)
+		}
 	}
-	emittedNS[nsPath] = true
-	*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
-	*committedPaths = append([]string{nsPath}, *committedPaths...)
 	return nil
 }
 
@@ -2647,12 +2798,15 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:       vcpu,
-			MemoryMib:  memMiB,
-			ImageRef:   strFromMap(spec, "image_ref"),
-			GpuProfile: strFromMap(spec, "gpu_profile"),
-			Nics:       nics,
-			Volumes:    vols,
+			Vcpu:            vcpu,
+			MemoryMib:       memMiB,
+			ImageRef:        strFromMap(spec, "image_ref"),
+			GpuProfile:      strFromMap(spec, "gpu_profile"),
+			Nics:            nics,
+			Volumes:         vols,
+			ImageId:         strFromMap(spec, "image_id"),
+			BootDiskGib:     uint64(intFromMap(spec, "boot_disk_gib")),
+			BootStoragePool: strFromMap(spec, "boot_storage_pool"),
 		},
 		Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 5.0, MemoryUsedMib: 512},
 		Revision:  rev,
@@ -2704,6 +2858,15 @@ func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[st
 		"gpu_profile": spec.GpuProfile,
 		"nics":        nics,
 		"volumes":     vols,
+	}
+	if imgID := strings.TrimSpace(spec.ImageId); imgID != "" {
+		out["image_id"] = imgID
+	}
+	if spec.BootDiskGib > 0 {
+		out["boot_disk_gib"] = spec.BootDiskGib
+	}
+	if bootPool := strings.TrimSpace(spec.BootStoragePool); bootPool != "" {
+		out["boot_storage_pool"] = bootPool
 	}
 	if targetNode != "" {
 		out["node_name"] = targetNode
