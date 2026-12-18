@@ -470,3 +470,93 @@ func TestFailClosedScannerDuplicateSerialPriority1AndMountNormalization(t *testi
 		t.Fatalf("similar-prefix mount must be IN_USE, not MOUNTED_ARK: %+v", disksSim[1])
 	}
 }
+
+func TestR3Block3EmptyAndCorruptedUdevObservationsFailClosed(t *testing.T) {
+	setup := func(t *testing.T, udevContent, roContent, devContent, mountContent string) *HostScanner {
+		t.Helper()
+		root := t.TempDir()
+		hostRoot := filepath.Join(root, "host")
+		for _, dir := range []string{
+			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+			filepath.Join(hostRoot, "udev"),
+			filepath.Join(hostRoot, "dev-disk", "by-id"),
+			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF := func(p, content string) {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "partition"), "1\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "dev"), "8:1\n")
+		_ = os.Symlink("../../sda1", filepath.Join(hostRoot, "dev-disk", "by-partlabel", "EPHEMERAL"))
+
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), devContent)
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "209715200\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), roContent)
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "device", "serial"), "SN-SDB\n")
+		writeF(filepath.Join(hostRoot, "udev", "b8:16"), udevContent)
+		_ = os.Symlink("../../sdb", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3d9"))
+
+		mp := filepath.Join(root, "mountinfo")
+		writeF(mp, mountContent)
+		return &HostScanner{HostRoot: hostRoot, MountinfoPath: mp, NodeName: "n1"}
+	}
+
+	validMount := "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n"
+	udevCases := []struct {
+		name    string
+		udev    string
+		ro      string
+		dev     string
+		wantErr bool
+	}{
+		{"0-byte udev", "", "0\n", "8:16\n", false},
+		{"whitespace-only udev", "   \n\t\n", "0\n", "8:16\n", false},
+		{"non-property udev only", "N:sdb\nS:disk/by-id/wwn-0x5000c500a1b2c3d9\n", "0\n", "8:16\n", false},
+		{"empty-value udev props", "E:ID_BUS=\nE:ID_FS_TYPE=\n", "0\n", "8:16\n", false},
+		{"corrupted udev line", "garbage-line\n", "0\n", "8:16\n", false},
+		{"malformed udev property", "E:NO_EQUALS\n", "0\n", "8:16\n", false},
+		{"nul byte udev", "E:ID_WWN=naa.5000c500a1b2c3d9\x00\n", "0\n", "8:16\n", false},
+		{"corrupted ro value", "E:ID_WWN=naa.5000c500a1b2c3d9\n", "2\n", "8:16\n", false},
+		{"corrupted dev major:minor", "E:ID_WWN=naa.5000c500a1b2c3d9\n", "0\n", "baddev\n", false},
+	}
+	for _, tc := range udevCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := setup(t, tc.udev, tc.ro, tc.dev, validMount)
+			disks, _, _, err := sc.Scan(context.Background())
+			if err != nil {
+				t.Fatalf("Scan error: %v", err)
+			}
+			var sdb *arkv1.NodeDisk
+			for _, d := range disks {
+				if d.DevPath == "/dev/sdb" {
+					sdb = d
+					break
+				}
+			}
+			if sdb == nil {
+				t.Fatal("sdb missing from scan")
+			}
+			if sdb.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW || sdb.StableId != "" {
+				t.Fatalf("case %s allowed FREE_RAW or non-empty stable_id: %+v", tc.name, sdb)
+			}
+		})
+	}
+
+	t.Run("corrupted mountinfo fails closed", func(t *testing.T) {
+		sc := setup(t, "E:ID_WWN=naa.5000c500a1b2c3d9\n", "0\n", "8:16\n", "corrupted-mountinfo-line\n")
+		if _, _, _, err := sc.Scan(context.Background()); err == nil {
+			t.Fatal("expected corrupted mountinfo to fail closed with error")
+		}
+	})
+}

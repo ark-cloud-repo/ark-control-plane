@@ -14,7 +14,8 @@ type APIServerMetricsSnapshot struct {
 	ExecutingArkPVCCreate      float64
 	ExecutingExempt            float64
 	IndeterminatePVCWriteTotal float64
-	HasFlowControlExecuting    bool
+	HasFlowControlArkPVCCreate bool
+	HasFlowControlExempt       bool
 	HasRequestTotal            bool
 	HasRequestTerminations     bool
 	HasProcessStartTime        bool
@@ -38,7 +39,8 @@ func (s *APIServerMetricsSnapshot) HasRequiredFamilies() bool {
 	if s == nil {
 		return false
 	}
-	return s.HasFlowControlExecuting &&
+	return s.HasFlowControlArkPVCCreate &&
+		s.HasFlowControlExempt &&
 		s.HasRequestTotal &&
 		s.HasRequestTerminations &&
 		s.HasProcessStartTime
@@ -84,11 +86,12 @@ func ParseAPIServerMetrics(r io.Reader) (*APIServerMetricsSnapshot, error) {
 			snap.HasProcessStartTime = true
 			snap.ProcessStartTimeSeconds = val
 		case "apiserver_flowcontrol_current_executing_requests":
-			snap.HasFlowControlExecuting = true
 			switch labels["priority_level"] {
 			case "ark-pvc-create":
+				snap.HasFlowControlArkPVCCreate = true
 				snap.ExecutingArkPVCCreate += val
 			case "exempt":
+				snap.HasFlowControlExempt = true
 				snap.ExecutingExempt += val
 			}
 		case "apiserver_request_terminations_total":

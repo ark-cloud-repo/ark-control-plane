@@ -323,7 +323,8 @@ func (m *Manager) reconcileOrphanCreateFencesLocked(ctx context.Context) error {
 			if !isOwnedOrLegacy && !isExpired {
 				continue
 			}
-			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, f.UID); err != nil {
+			fenceRef := PoolFenceRef{PolicyUID: f.UID, BindingUID: f.BindingUID, IsTombstone: f.IsTombstone, Owner: f.Owner}
+			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, fenceRef); err != nil {
 				return err
 			}
 			continue
@@ -333,7 +334,8 @@ func (m *Manager) reconcileOrphanCreateFencesLocked(ctx context.Context) error {
 			return err
 		}
 		if exists {
-			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, f.UID); err != nil {
+			fenceRef := PoolFenceRef{PolicyUID: f.UID, BindingUID: f.BindingUID, IsTombstone: f.IsTombstone, Owner: f.Owner}
+			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, fenceRef); err != nil {
 				return err
 			}
 			if m.trace != nil {
@@ -830,7 +832,7 @@ func (m *Manager) CreateStoragePool(
 		}
 	}
 
-	fenceUID, err := m.runPreCreateFenceProtocolLocked(ctx, poolName)
+	fenceRef, err := m.runPreCreateFenceProtocolLocked(ctx, poolName)
 	if err != nil {
 		cleanupSecret()
 		return nil, err
@@ -841,7 +843,7 @@ func (m *Manager) CreateStoragePool(
 		false, false, poolParams, mountOpts,
 	)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName, fenceUID)
+		m.abortCreateFenceLocked(poolName, fenceRef)
 		cleanupSecret()
 		return nil, err
 	}
@@ -849,7 +851,7 @@ func (m *Manager) CreateStoragePool(
 	if spec.ID != "local-path" {
 		hrBytes, err = RenderHelmReleaseYAML(spec, true)
 		if err != nil {
-			m.abortCreateFenceLocked(poolName, fenceUID)
+			m.abortCreateFenceLocked(poolName, fenceRef)
 			cleanupSecret()
 			return nil, err
 		}
@@ -868,7 +870,7 @@ func (m *Manager) CreateStoragePool(
 				return nil, ErrPoolAlreadyExists
 			}
 			if m.fenceClient != nil {
-				if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); err != nil {
+				if err := m.fenceClient.VerifyPoolFence(ctx, poolName, fenceRef); err != nil {
 					return nil, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, err)
 				}
 			}
@@ -897,7 +899,7 @@ func (m *Manager) CreateStoragePool(
 		},
 	)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName, fenceUID)
+		m.abortCreateFenceLocked(poolName, fenceRef)
 		cleanupSecret()
 		return nil, err
 	}
@@ -910,7 +912,7 @@ func (m *Manager) CreateStoragePool(
 	if m.postCommit != nil && rev != nil {
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
 	}
-	m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceUID)
+	m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceRef)
 
 	resp, err := m.ListStorageBackends(ctx)
 	if err != nil {
@@ -1175,14 +1177,14 @@ func (m *Manager) DeleteStoragePool(
 	}
 
 	cb := m.quiescenceCallbacks(poolName)
-	tombFenceUID, err := activateAndVerifyPoolFenceWithBaseline(ctx, m.fenceClient, baseline, poolName, m.pollTimeout, true, m.instanceID, cb)
+	tombFenceRef, err := activateAndVerifyPoolFenceWithBaseline(ctx, m.fenceClient, baseline, poolName, m.pollTimeout, true, m.instanceID, cb)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
 
 	if err := m.fenceClient.DeleteLiveStorageClass(ctx, poolName); err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
 	if m.trace != nil {
@@ -1191,11 +1193,11 @@ func (m *Manager) DeleteStoragePool(
 
 	pvcs, err = m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
 	if countPVCsForPool(pvcs, poolName) > 0 {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, fmt.Errorf("%w: external PVC admitted before fence quiescence on %q", ErrPoolHasActivePVCs, poolName)
 	}
 	if m.trace != nil {
@@ -1204,7 +1206,7 @@ func (m *Manager) DeleteStoragePool(
 
 	tombYAML, err := RenderTombstoneYAML(poolName)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
 	delSummary := fmt.Sprintf("Delete storage pool %s and record permanent tombstone", poolName)
@@ -1226,8 +1228,8 @@ func (m *Manager) DeleteStoragePool(
 			if !curParsed.Draining {
 				return nil, fmt.Errorf("%w: pool %q is no longer draining", ErrPoolHasActivePVCs, poolName)
 			}
-			if tombFenceUID != "" {
-				if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, tombFenceUID); err != nil {
+			if tombFenceRef.HasPolicyUID() {
+				if err := m.fenceClient.VerifyPoolFence(ctx, poolName, tombFenceRef); err != nil {
 					return nil, fmt.Errorf("%w: tombstone fence lost (%v)", ErrAPIServerFencePropagation, err)
 				}
 			}
@@ -1256,7 +1258,7 @@ func (m *Manager) DeleteStoragePool(
 		},
 	)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
 		return nil, err
 	}
 	if parsed.BackendID == "democratic-csi" {
@@ -1278,14 +1280,38 @@ func (m *Manager) verifyPoolReadyForDefault(ctx context.Context, cur map[string]
 	if target.Draining {
 		return fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, target.Name)
 	}
-	if m.fenceClient != nil {
-		exists, _, err := m.fenceClient.LiveStorageClassExists(ctx, target.Name)
-		if err != nil {
-			return err
+	if m.fenceClient == nil {
+		return fmt.Errorf("%w: Kubernetes fence client unavailable to verify pool readiness", ErrPoolQuiescenceUnsupported)
+	}
+	for _, p := range parseAllPoolsFromFiles(cur) {
+		if p.Draining {
+			return fmt.Errorf("%w: pool %q is currently draining", ErrPoolHasActivePVCs, p.Name)
 		}
-		if !exists {
-			return fmt.Errorf("%w: live StorageClass %q does not exist yet", ErrBackendNotReady, target.Name)
+	}
+	fences, err := m.fenceClient.ListPoolFences(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: list active pool fences: %v", ErrPoolQuiescenceUnsupported, err)
+	}
+	for _, f := range fences {
+		if f.PoolName == target.Name {
+			return fmt.Errorf("%w: pool %q still has active admission fence", ErrBackendNotReady, target.Name)
 		}
+		if f.IsReserved {
+			return fmt.Errorf("%w: unreleased create reservation fence exists for pool %q", ErrBackendNotReady, f.PoolName)
+		}
+		if _, tombInGit := cur[TombstoneGitPath(f.PoolName)]; !tombInGit {
+			return fmt.Errorf("%w: active lifecycle fence exists for non-tombstoned pool %q", ErrBackendNotReady, f.PoolName)
+		}
+		if _, activeInGit := cur[PoolGitPath(f.PoolName)]; activeInGit {
+			return fmt.Errorf("%w: active pool %q is currently fenced", ErrBackendNotReady, f.PoolName)
+		}
+	}
+	exists, _, err := m.fenceClient.LiveStorageClassExists(ctx, target.Name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: live StorageClass %q does not exist yet", ErrBackendNotReady, target.Name)
 	}
 	m.invMu.RLock()
 	rt := m.backendStates[target.BackendID]
@@ -1305,19 +1331,15 @@ func (m *Manager) verifyPoolReadyForDefault(ctx context.Context, cur map[string]
 		if !hasReadyDisk {
 			return fmt.Errorf("%w: Longhorn requires at least one READY mounted disk before becoming default", ErrBackendNotReady)
 		}
-		if m.fenceClient != nil {
-			if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "longhorn"); err != nil {
-				return err
-			}
+		if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "longhorn"); err != nil {
+			return err
 		}
 	case "rook-ceph":
 		if _, hasCluster := cur[RookCephClusterGitPath]; !hasCluster {
 			return fmt.Errorf("%w: CephCluster/rook-ceph not configured in state.git", ErrBackendNotReady)
 		}
-		if m.fenceClient != nil {
-			if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
-				return err
-			}
+		if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1543,7 +1565,7 @@ func (m *Manager) validateProvisionPoolInTreeLocked(
 	claimKey string,
 	setDefault bool,
 	createdFence bool,
-	fenceUID types.UID,
+	fenceRef PoolFenceRef,
 ) (poolExists bool, existingPool parsedPoolDoc, err error) {
 	if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 		return false, parsedPoolDoc{}, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
@@ -1575,7 +1597,7 @@ func (m *Manager) validateProvisionPoolInTreeLocked(
 		return false, parsedPoolDoc{}, fmt.Errorf("%w: newly created pool %q cannot become default before backend and live StorageClass are ready", ErrBackendNotReady, poolName)
 	}
 	if createdFence && m.fenceClient != nil {
-		if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); err != nil {
+		if err := m.fenceClient.VerifyPoolFence(ctx, poolName, fenceRef); err != nil {
 			return false, parsedPoolDoc{}, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, err)
 		}
 	}
@@ -1650,21 +1672,21 @@ func (m *Manager) ProvisionNodeDisk(
 
 	_, poolExists := files[PoolGitPath(poolName)]
 	createdFence := false
-	var fenceUID types.UID
+	var fenceRef PoolFenceRef
 	if !poolExists {
-		fenceUID, err = m.runPreCreateFenceProtocolLocked(ctx, poolName)
+		fenceRef, err = m.runPreCreateFenceProtocolLocked(ctx, poolName)
 		if err != nil {
 			return nil, err
 		}
 		createdFence = true
 		liveDisk, liveList, err = m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
 		if err != nil {
-			m.abortCreateFenceLocked(poolName, fenceUID)
+			m.abortCreateFenceLocked(poolName, fenceRef)
 			return nil, err
 		}
 		if isTalosTarget {
 			if err := ValidateTalosSelectorUniqueness(liveDisk, liveList); err != nil {
-				m.abortCreateFenceLocked(poolName, fenceUID)
+				m.abortCreateFenceLocked(poolName, fenceRef)
 				return nil, err
 			}
 		}
@@ -1676,28 +1698,8 @@ func (m *Manager) ProvisionNodeDisk(
 	mountPath := ""
 	autoTalos := isTalosTarget && m.talosClient != nil && m.talosClient.Configured()
 
-	if isTalosTarget {
-		guidedYAML, guidedCmd, mountPath, err = RenderTalosUserVolumePatch(nodeName, liveDisk.StableId, liveDisk.SizeBytes, liveDisk.Wwn, liveDisk.Serial)
-		if err != nil {
-			if createdFence {
-				m.abortCreateFenceLocked(poolName, fenceUID)
-			}
-			return nil, err
-		}
-		if !autoTalos {
-			claimPhase = arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT
-		}
-	}
-
-	claimBytes, err := RenderDiskClaimYAML(
-		nodeName, liveDisk.StableId, liveDisk.Wwn, liveDisk.Serial,
-		liveDisk.SizeBytes, req.Target, poolName, mountPath, claimPhase,
-	)
-	if err != nil {
-		if createdFence {
-			m.abortCreateFenceLocked(poolName, fenceUID)
-		}
-		return nil, err
+	if isTalosTarget && !autoTalos {
+		claimPhase = arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT
 	}
 
 	summary := fmt.Sprintf("Provision HCI disk %s on %s for %s (%s)", liveDisk.DevPath, nodeName, poolName, req.Target.String())
@@ -1709,15 +1711,37 @@ func (m *Manager) ProvisionNodeDisk(
 			ctx, actor, sourceIP, "system", "", summary+" (reserve claim)",
 			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
-				if _, _, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceUID); vErr != nil {
+				if _, _, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceRef); vErr != nil {
 					return nil, vErr
 				}
+				freshDisk, freshList, lErr := m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
+				if lErr != nil {
+					return nil, lErr
+				}
+				if uErr := ValidateTalosSelectorUniqueness(freshDisk, freshList); uErr != nil {
+					return nil, uErr
+				}
+				yamlText, cmd, mp, rErr := RenderTalosUserVolumePatch(nodeName, freshDisk.StableId, freshDisk.SizeBytes, freshDisk.Wwn, freshDisk.Serial)
+				if rErr != nil {
+					return nil, rErr
+				}
+				cBytes, cErr := RenderDiskClaimYAML(
+					nodeName, freshDisk.StableId, freshDisk.Wwn, freshDisk.Serial,
+					freshDisk.SizeBytes, req.Target, poolName, mp, arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING,
+				)
+				if cErr != nil {
+					return nil, cErr
+				}
+				liveDisk = freshDisk
+				guidedYAML = yamlText
+				guidedCmd = cmd
+				mountPath = mp
 				return &gitengine.LeaseCommitResult{
-					Ops: []gitengine.BundleOp{{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: claimBytes}},
+					Ops: []gitengine.BundleOp{{Path: ClaimGitPath(nodeName, freshDisk.StableId), Content: cBytes}},
 					Actions: []*arkv1.ActionItem{{
 						ActionType: arkv1.ActionType_ACTION_TYPE_PROVISION_NODE_DISK,
 						TargetKind: "NodeDisk",
-						TargetName: nodeName + ":" + liveDisk.DevPath,
+						TargetName: nodeName + ":" + freshDisk.DevPath,
 						Summary:    summary,
 					}},
 				}, nil
@@ -1725,9 +1749,25 @@ func (m *Manager) ProvisionNodeDisk(
 		)
 		if err != nil {
 			if createdFence {
-				m.abortCreateFenceLocked(poolName, fenceUID)
+				m.abortCreateFenceLocked(poolName, fenceRef)
 			}
 			return nil, err
+		}
+
+		preApplyDisk, preApplyList, pErr := m.liveVerifyFreeDisk(ctx, nodeName, liveDisk.StableId, liveDisk.SizeBytes)
+		if pErr == nil {
+			pErr = ValidateTalosSelectorUniqueness(preApplyDisk, preApplyList)
+		}
+		if pErr == nil && (!strings.EqualFold(strings.TrimSpace(preApplyDisk.Wwn), strings.TrimSpace(liveDisk.Wwn)) ||
+			!strings.EqualFold(strings.TrimSpace(preApplyDisk.Serial), strings.TrimSpace(liveDisk.Serial))) {
+			pErr = fmt.Errorf("%w: disk hardware selector changed before Talos apply", ErrDiskIdentityChanged)
+		}
+		if pErr != nil {
+			m.rollbackUnappliedDiskClaimLocked(actor, sourceIP, nodeName, liveDisk.StableId, poolName, req.Target, mountPath)
+			if createdFence {
+				m.abortCreateFenceLocked(poolName, fenceRef)
+			}
+			return nil, pErr
 		}
 
 		if tErr := m.talosClient.ApplyConfigurationNoReboot(ctx, nodeName, guidedYAML); tErr != nil {
@@ -1750,7 +1790,7 @@ func (m *Manager) ProvisionNodeDisk(
 				)
 			}
 			if createdFence {
-				m.abortCreateFenceLocked(poolName, fenceUID)
+				m.abortCreateFenceLocked(poolName, fenceRef)
 			}
 			return nil, fmt.Errorf("%w: %v", ErrTalosPatchFailed, tErr)
 		}
@@ -1775,7 +1815,7 @@ func (m *Manager) ProvisionNodeDisk(
 					}
 					if raw, exists := cur[PoolGitPath(poolName)]; !exists {
 						if createdFence && m.fenceClient != nil {
-							if fErr := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); fErr != nil {
+							if fErr := m.fenceClient.VerifyPoolFence(ctx, poolName, fenceRef); fErr != nil {
 								return nil, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, fErr)
 							}
 						}
@@ -1816,7 +1856,7 @@ func (m *Manager) ProvisionNodeDisk(
 			)
 			if cErr != nil {
 				if createdFence {
-					m.abortCreateFenceLocked(poolName, fenceUID)
+					m.abortCreateFenceLocked(poolName, fenceRef)
 				}
 				return nil, cErr
 			}
@@ -1832,10 +1872,34 @@ func (m *Manager) ProvisionNodeDisk(
 			ctx, actor, sourceIP, "system", "", summary,
 			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
-				curPoolExists, curPool, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceUID)
+				curPoolExists, curPool, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceRef)
 				if vErr != nil {
 					return nil, vErr
 				}
+				freshDisk, freshList, lErr := m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
+				if lErr != nil {
+					return nil, lErr
+				}
+				if isTalosTarget {
+					if uErr := ValidateTalosSelectorUniqueness(freshDisk, freshList); uErr != nil {
+						return nil, uErr
+					}
+					yamlText, cmd, mp, rErr := RenderTalosUserVolumePatch(nodeName, freshDisk.StableId, freshDisk.SizeBytes, freshDisk.Wwn, freshDisk.Serial)
+					if rErr != nil {
+						return nil, rErr
+					}
+					guidedYAML = yamlText
+					guidedCmd = cmd
+					mountPath = mp
+				}
+				cBytes, cErr := RenderDiskClaimYAML(
+					nodeName, freshDisk.StableId, freshDisk.Wwn, freshDisk.Serial,
+					freshDisk.SizeBytes, req.Target, poolName, mountPath, claimPhase,
+				)
+				if cErr != nil {
+					return nil, cErr
+				}
+				liveDisk = freshDisk
 				var ops []gitengine.BundleOp
 				switch req.Target {
 				case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN:
@@ -1852,7 +1916,7 @@ func (m *Manager) ProvisionNodeDisk(
 					ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
 
 					cephDevs := parseRookCephDevicesFromFiles(cur)
-					cephDevs[nodeName] = appendUniqueString(cephDevs[nodeName], liveDisk.StableId)
+					cephDevs[nodeName] = appendUniqueString(cephDevs[nodeName], freshDisk.StableId)
 					singleNode := m.isSingleNodeCluster()
 					clusterBytes, cErr := RenderRookCephClusterYAML(cephDevs, singleNode)
 					if cErr != nil {
@@ -1866,7 +1930,7 @@ func (m *Manager) ProvisionNodeDisk(
 					}
 					ops = append(ops, gitengine.BundleOp{Path: "storage/clusters/rook-ceph-pool-" + poolName + ".yaml", Content: poolCRBytes})
 				}
-				ops = append(ops, gitengine.BundleOp{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: claimBytes})
+				ops = append(ops, gitengine.BundleOp{Path: ClaimGitPath(nodeName, freshDisk.StableId), Content: cBytes})
 				if !curPoolExists {
 					scBytes, scErr := buildHCIPoolStorageClassBytes(poolName, req.Target, targetBackend, m.isSingleNodeCluster(), false)
 					if scErr != nil {
@@ -1893,7 +1957,7 @@ func (m *Manager) ProvisionNodeDisk(
 					Actions: []*arkv1.ActionItem{{
 						ActionType: arkv1.ActionType_ACTION_TYPE_PROVISION_NODE_DISK,
 						TargetKind: "NodeDisk",
-						TargetName: nodeName + ":" + liveDisk.DevPath,
+						TargetName: nodeName + ":" + freshDisk.DevPath,
 						Summary:    summary,
 					}},
 				}, nil
@@ -1901,7 +1965,7 @@ func (m *Manager) ProvisionNodeDisk(
 		)
 		if err != nil {
 			if createdFence {
-				m.abortCreateFenceLocked(poolName, fenceUID)
+				m.abortCreateFenceLocked(poolName, fenceRef)
 			}
 			return nil, err
 		}
@@ -1918,7 +1982,7 @@ func (m *Manager) ProvisionNodeDisk(
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix, StorageClustersPrefix})
 	}
 	if createdFence {
-		m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceUID)
+		m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceRef)
 	}
 
 	m.invMu.Lock()
@@ -1962,51 +2026,85 @@ func (m *Manager) ProvisionNodeDisk(
 	}, nil
 }
 
-func (m *Manager) runPreCreateFenceProtocolLocked(ctx context.Context, poolName string) (types.UID, error) {
+func (m *Manager) rollbackUnappliedDiskClaimLocked(
+	actor, sourceIP, nodeName, stableID, poolName string,
+	target arkv1.HciProvisionTarget,
+	mountPath string,
+) {
+	if m.engine == nil {
+		return
+	}
+	claimPath := ClaimGitPath(nodeName, stableID)
+	var rolledBack bool
+	_, rev, _, err := m.engine.CommitWithLeaseCheck(
+		context.Background(), actor, sourceIP, "system", "",
+		fmt.Sprintf("Rollback unapplied disk claim %s", stableID),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_ROLLED_BACK, "pre-Talos live disk check failed", nil, nil,
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			curClaim, ok := parseAllClaimsFromFiles(cur)[nodeName+"::"+stableID]
+			if !ok {
+				return &gitengine.LeaseCommitResult{}, nil
+			}
+			if curClaim.PoolName != poolName || curClaim.Target != target || curClaim.MountPath != mountPath ||
+				curClaim.ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+				return &gitengine.LeaseCommitResult{}, nil
+			}
+			rolledBack = true
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{{Path: claimPath, Delete: true}},
+			}, nil
+		},
+	)
+	if err == nil && rolledBack && m.postCommit != nil && rev != nil {
+		m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
+	}
+}
+
+func (m *Manager) runPreCreateFenceProtocolLocked(ctx context.Context, poolName string) (PoolFenceRef, error) {
 	if m.trace != nil {
 		m.trace.OnBeginCreatePool(poolName)
 	}
 	cb := m.quiescenceCallbacks(poolName)
-	fenceUID, err := ActivateAndVerifyPoolFenceQuiescence(ctx, m.fenceClient, poolName, m.pollTimeout, false, m.instanceID, cb)
+	fenceRef, err := ActivateAndVerifyPoolFenceQuiescence(ctx, m.fenceClient, poolName, m.pollTimeout, false, m.instanceID, cb)
 	if err != nil {
-		if fenceUID != "" {
-			m.abortCreateFenceLocked(poolName, fenceUID)
+		if fenceRef.HasPolicyUID() {
+			m.abortCreateFenceLocked(poolName, fenceRef)
 		}
-		return "", err
+		return PoolFenceRef{}, err
 	}
 	pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName, fenceUID)
-		return "", err
+		m.abortCreateFenceLocked(poolName, fenceRef)
+		return PoolFenceRef{}, err
 	}
 	if countPVCsForPool(pvcs, poolName) > 0 {
-		m.abortCreateFenceLocked(poolName, fenceUID)
-		return "", fmt.Errorf("%w: orphan PVCs exist targeting %q", ErrPoolHasOrphanPVCs, poolName)
+		m.abortCreateFenceLocked(poolName, fenceRef)
+		return PoolFenceRef{}, fmt.Errorf("%w: orphan PVCs exist targeting %q", ErrPoolHasOrphanPVCs, poolName)
 	}
 	if m.trace != nil {
 		m.trace.OnVerifyZeroOrphanPVCs(poolName)
 	}
-	return fenceUID, nil
+	return fenceRef, nil
 }
 
-func (m *Manager) abortCreateFenceLocked(poolName string, fenceUID types.UID) {
-	if m.fenceClient != nil && fenceUID != "" {
-		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceUID)
+func (m *Manager) abortCreateFenceLocked(poolName string, fenceRef PoolFenceRef) {
+	if m.fenceClient != nil && fenceRef.HasPolicyUID() {
+		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceRef)
 	}
 	if m.trace != nil {
 		m.trace.OnAbortCreatePool(poolName)
 	}
 }
 
-func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poolName string, fenceUID types.UID) {
-	if m.fenceClient == nil || fenceUID == "" {
+func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poolName string, fenceRef PoolFenceRef) {
+	if m.fenceClient == nil || !fenceRef.HasPolicyUID() {
 		return
 	}
 	deadline := time.Now().Add(m.liveSCWaitLimit)
 	for {
 		exists, _, err := m.fenceClient.LiveStorageClassExists(ctx, poolName)
 		if err == nil && exists {
-			if delErr := m.fenceClient.DeletePoolFenceIfUID(ctx, poolName, fenceUID); delErr == nil && m.trace != nil {
+			if delErr := m.fenceClient.DeletePoolFenceIfUID(ctx, poolName, fenceRef); delErr == nil && m.trace != nil {
 				m.trace.OnReleaseCreateFence(poolName)
 			}
 			return
@@ -2022,9 +2120,9 @@ func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poo
 	}
 }
 
-func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, _ parsedPoolDoc, fenceUID types.UID) {
-	if m.fenceClient != nil && fenceUID != "" {
-		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceUID)
+func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, _ parsedPoolDoc, fenceRef PoolFenceRef) {
+	if m.fenceClient != nil && fenceRef.HasPolicyUID() {
+		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceRef)
 	}
 	if m.engine != nil {
 		_, rev, _, _ := m.engine.CommitWithLeaseCheck(
@@ -2102,6 +2200,30 @@ func (m *Manager) liveVerifyFreeDisk(ctx context.Context, nodeName, stableID str
 	}
 	if err := diskprobe.ValidateHardwareStableID(disk.StableId); err != nil {
 		return nil, nil, err
+	}
+	if wwn := strings.TrimSpace(disk.Wwn); wwn != "" {
+		if !diskprobe.IsValidHardwareWWN(wwn) {
+			return nil, nil, fmt.Errorf("%w: disk %s WWN %q is invalid", diskprobe.ErrDiskStableIDUnavailable, disk.DevPath, wwn)
+		}
+		wwnMatches := 0
+		for _, d := range liveList {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.Wwn), wwn) {
+				wwnMatches++
+			}
+		}
+		if wwnMatches != 1 {
+			return nil, nil, fmt.Errorf("%w: WWN %q matched %d live disks on %s (must be 1)", diskprobe.ErrDiskStableIDUnavailable, wwn, wwnMatches, nodeName)
+		}
+	} else if ser := strings.TrimSpace(disk.Serial); ser != "" {
+		serMatches := 0
+		for _, d := range liveList {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.Serial), ser) {
+				serMatches++
+			}
+		}
+		if serMatches != 1 {
+			return nil, nil, fmt.Errorf("%w: serial %q matched %d live disks on %s (must be 1)", diskprobe.ErrDiskStableIDUnavailable, ser, serMatches, nodeName)
+		}
 	}
 	return cloneNodeDisk(disk), liveList, nil
 }

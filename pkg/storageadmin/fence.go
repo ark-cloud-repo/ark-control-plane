@@ -86,8 +86,10 @@ func BuildPoolFenceObjects(poolName string, isTombstone bool, ownerToken string)
 	}
 	if isTombstone {
 		labels[LabelPoolTombstone] = poolName
+		bindLabels[LabelPoolTombstone] = poolName
 	} else {
 		labels[LabelPoolCreateReserve] = poolName
+		bindLabels[LabelPoolCreateReserve] = poolName
 		if trimmed := strings.TrimSpace(ownerToken); trimmed != "" {
 			labels[LabelFenceOwner] = trimmed
 			bindLabels[LabelFenceOwner] = trimmed
@@ -186,11 +188,27 @@ type StorageClassSummary struct {
 	Annotations map[string]string
 }
 
+type PoolFenceRef struct {
+	PolicyUID   types.UID
+	BindingUID  types.UID
+	IsTombstone bool
+	Owner       string
+}
+
+func (r PoolFenceRef) HasPolicyUID() bool {
+	return r.PolicyUID != ""
+}
+
+func (r PoolFenceRef) Valid() bool {
+	return r.PolicyUID != "" && r.BindingUID != ""
+}
+
 type FenceObjectSummary struct {
 	PoolName          string
 	IsTombstone       bool
 	IsReserved        bool
 	UID               types.UID
+	BindingUID        types.UID
 	Owner             string
 	CreationTimestamp time.Time
 }
@@ -204,9 +222,9 @@ type VerifiedProbePod struct {
 
 type FenceClusterClient interface {
 	VerifyQuiescenceScopeAndCaptureBaseline(ctx context.Context) (*QuiescenceScopeBaseline, error)
-	InstallPoolFence(ctx context.Context, poolName string, isTombstone bool, ownerToken string) (types.UID, error)
-	DeletePoolFenceIfUID(ctx context.Context, poolName string, expectedUID types.UID) error
-	VerifyPoolFenceUID(ctx context.Context, poolName string, expectedUID types.UID) error
+	InstallPoolFence(ctx context.Context, poolName string, isTombstone bool, ownerToken string) (PoolFenceRef, error)
+	DeletePoolFenceIfUID(ctx context.Context, poolName string, expected PoolFenceRef) error
+	VerifyPoolFence(ctx context.Context, poolName string, expected PoolFenceRef) error
 	DryRunFenceAllEndpoints(ctx context.Context, baseline *QuiescenceScopeBaseline, poolName string) error
 	ScrapeAllEndpoints(ctx context.Context, baseline *QuiescenceScopeBaseline) ([]EndpointScrape, error)
 	UncachedListPVCs(ctx context.Context) ([]PVCStatusSummary, error)
@@ -235,13 +253,13 @@ func ActivateAndVerifyPoolFenceQuiescence(
 	isTombstone bool,
 	ownerToken string,
 	cb QuiescenceCallbacks,
-) (types.UID, error) {
+) (PoolFenceRef, error) {
 	if client == nil {
-		return "", fmt.Errorf("%w: Kubernetes fence client unavailable", ErrPoolQuiescenceUnsupported)
+		return PoolFenceRef{}, fmt.Errorf("%w: Kubernetes fence client unavailable", ErrPoolQuiescenceUnsupported)
 	}
 	baseline, err := client.VerifyQuiescenceScopeAndCaptureBaseline(ctx)
 	if err != nil {
-		return "", err
+		return PoolFenceRef{}, err
 	}
 	return activateAndVerifyPoolFenceWithBaseline(ctx, client, baseline, poolName, pollTimeout, isTombstone, ownerToken, cb)
 }
@@ -255,41 +273,41 @@ func activateAndVerifyPoolFenceWithBaseline(
 	isTombstone bool,
 	ownerToken string,
 	cb QuiescenceCallbacks,
-) (types.UID, error) {
+) (PoolFenceRef, error) {
 	if client == nil || baseline == nil {
-		return "", fmt.Errorf("%w: Kubernetes fence client or baseline unavailable", ErrPoolQuiescenceUnsupported)
+		return PoolFenceRef{}, fmt.Errorf("%w: Kubernetes fence client or baseline unavailable", ErrPoolQuiescenceUnsupported)
 	}
 	if pollTimeout <= 0 {
 		pollTimeout = DefaultFencePollTimeout
 	}
-	fenceUID, err := client.InstallPoolFence(ctx, poolName, isTombstone, ownerToken)
+	fenceRef, err := client.InstallPoolFence(ctx, poolName, isTombstone, ownerToken)
 	if err != nil {
-		return "", err
+		return PoolFenceRef{}, err
 	}
 	if cb.OnFencePartial != nil {
 		cb.OnFencePartial()
 	}
 	if err := client.DryRunFenceAllEndpoints(ctx, baseline, poolName); err != nil {
-		return fenceUID, fmt.Errorf("%w: %v", ErrAPIServerFencePropagation, err)
+		return fenceRef, fmt.Errorf("%w: %v", ErrAPIServerFencePropagation, err)
 	}
 	if cb.OnAllEnforced != nil {
 		cb.OnAllEnforced()
 	}
 
 	if err := observeFenceInFlightZero(ctx, client, baseline, pollTimeout, cb); err != nil {
-		return fenceUID, err
+		return fenceRef, err
 	}
 	if cb.OnInFlightZero != nil {
 		cb.OnInFlightZero()
 	}
 
 	if err := verifyFenceQuiesced(ctx, client, baseline); err != nil {
-		return fenceUID, err
+		return fenceRef, err
 	}
 	if cb.OnQuiesced != nil {
 		cb.OnQuiesced()
 	}
-	return fenceUID, nil
+	return fenceRef, nil
 }
 
 func observeFenceInFlightZero(
@@ -569,12 +587,17 @@ func (k *KubeFenceClusterClient) verifyFlowSchema(ctx context.Context) error {
 			if fs.Spec.PriorityLevelConfiguration.Name != "exempt" {
 				return fmt.Errorf("%w: exempt FlowSchema targets unexpected priority level %q", ErrPoolQuiescenceUnsupported, fs.Spec.PriorityLevelConfiguration.Name)
 			}
+			for _, cond := range fs.Status.Conditions {
+				if cond.Type == flowcontrolv1.FlowSchemaConditionDangling && cond.Status == flowcontrolv1.ConditionTrue {
+					return fmt.Errorf("%w: exempt FlowSchema is Dangling", ErrPoolQuiescenceUnsupported)
+				}
+			}
 			continue
 		}
-		if fs.Spec.MatchingPrecedence <= 3 && fs.Name != "probes" {
+		if fs.Spec.MatchingPrecedence <= 3 {
 			for _, rule := range fs.Spec.Rules {
-				if len(rule.ResourceRules) > 0 {
-					return fmt.Errorf("%w: competing FlowSchema %s at matchingPrecedence %d", ErrPoolQuiescenceUnsupported, fs.Name, fs.Spec.MatchingPrecedence)
+				if resourceRulesMayMatchPVCWrite(rule.ResourceRules) {
+					return fmt.Errorf("%w: competing FlowSchema %s at matchingPrecedence %d matches PVC writes", ErrPoolQuiescenceUnsupported, fs.Name, fs.Spec.MatchingPrecedence)
 				}
 			}
 		}
@@ -614,6 +637,21 @@ func flowSchemaRuleCoversAllSubjects(subjects []flowcontrolv1.Subject) bool {
 		}
 	}
 	return hasAuth && hasUnauth
+}
+
+func resourceRulesMayMatchPVCWrite(rules []flowcontrolv1.ResourcePolicyRule) bool {
+	for _, rr := range rules {
+		if rr.ClusterScope && len(rr.Namespaces) == 0 {
+			continue
+		}
+		groupMatch := containsString(rr.APIGroups, "") || containsString(rr.APIGroups, "*")
+		resMatch := containsString(rr.Resources, "persistentvolumeclaims") || containsString(rr.Resources, "*")
+		verbMatch := containsString(rr.Verbs, "create") || containsString(rr.Verbs, "patch") || containsString(rr.Verbs, "*")
+		if groupMatch && resMatch && verbMatch {
+			return true
+		}
+	}
+	return false
 }
 
 func flowSchemaRuleCoversPVCCreateAndPatch(resourceRules []flowcontrolv1.ResourcePolicyRule) bool {
@@ -695,89 +733,216 @@ func checkAPIServerRestartContinuity(ctx context.Context, kube kubernetes.Interf
 	return nil
 }
 
-func (k *KubeFenceClusterClient) InstallPoolFence(ctx context.Context, poolName string, isTombstone bool, ownerToken string) (types.UID, error) {
+func (k *KubeFenceClusterClient) InstallPoolFence(ctx context.Context, poolName string, isTombstone bool, ownerToken string) (PoolFenceRef, error) {
 	vap, binding := BuildPoolFenceObjects(poolName, isTombstone, ownerToken)
 	vapClient := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicies()
 	bindClient := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
 
 	createdVAP, err := vapClient.Create(ctx, vap, metav1.CreateOptions{})
 	if err != nil {
-		return "", err
+		return PoolFenceRef{}, err
 	}
 	if createdVAP.UID == "" {
 		_ = vapClient.Delete(context.Background(), createdVAP.Name, metav1.DeleteOptions{})
-		return "", errors.New("created pool fence missing UID")
+		return PoolFenceRef{}, errors.New("created pool fence missing UID")
 	}
-	if _, err := bindClient.Create(ctx, binding, metav1.CreateOptions{}); err != nil {
+	createdBind, err := bindClient.Create(ctx, binding, metav1.CreateOptions{})
+	if err != nil {
 		uid := createdVAP.UID
 		_ = vapClient.Delete(context.Background(), createdVAP.Name, metav1.DeleteOptions{
 			Preconditions: &metav1.Preconditions{UID: &uid},
 		})
-		return "", err
+		return PoolFenceRef{}, err
 	}
-	return createdVAP.UID, nil
+	if createdBind.UID == "" {
+		_ = bindClient.Delete(context.Background(), createdBind.Name, metav1.DeleteOptions{})
+		uid := createdVAP.UID
+		_ = vapClient.Delete(context.Background(), createdVAP.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &uid},
+		})
+		return PoolFenceRef{}, errors.New("created pool fence binding missing UID")
+	}
+	return PoolFenceRef{
+		PolicyUID:   createdVAP.UID,
+		BindingUID:  createdBind.UID,
+		IsTombstone: isTombstone,
+		Owner:       strings.TrimSpace(ownerToken),
+	}, nil
 }
 
-func (k *KubeFenceClusterClient) VerifyPoolFenceUID(ctx context.Context, poolName string, expectedUID types.UID) error {
-	if expectedUID == "" {
-		return errors.New("expected fence UID is empty")
+func isEmptyLabelSelector(sel *metav1.LabelSelector) bool {
+	return sel == nil || (len(sel.MatchLabels) == 0 && len(sel.MatchExpressions) == 0)
+}
+
+func verifyFenceOwnershipLabels(got map[string]string, poolName string, want map[string]string) error {
+	if got[LabelManagedByArk] != "true" || got[LabelPoolFence] != poolName {
+		return fmt.Errorf("fence %s missing ark ownership labels", poolName)
 	}
-	fenceName := PoolFenceName(poolName)
-	vap, err := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""})
-	if err != nil {
-		return err
+	if got[LabelPoolTombstone] != want[LabelPoolTombstone] || got[LabelPoolCreateReserve] != want[LabelPoolCreateReserve] {
+		return fmt.Errorf("fence %s lifecycle label mismatch", poolName)
 	}
-	if vap.UID != expectedUID {
-		return fmt.Errorf("fence %s UID mismatch (%s != %s)", fenceName, vap.UID, expectedUID)
-	}
-	if _, err := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""}); err != nil {
-		return err
+	if wantOwner := want[LabelFenceOwner]; wantOwner != "" && got[LabelFenceOwner] != wantOwner {
+		return fmt.Errorf("fence %s owner mismatch (%q != %q)", poolName, got[LabelFenceOwner], wantOwner)
 	}
 	return nil
 }
 
-func (k *KubeFenceClusterClient) DeletePoolFenceIfUID(ctx context.Context, poolName string, expectedUID types.UID) error {
-	if expectedUID == "" {
-		return errors.New("fence UID is required for deletion")
+func hasExactCreateAndUpdateOps(ops []admissionv1.OperationType) bool {
+	if len(ops) != 2 {
+		return false
+	}
+	hasCreate, hasUpdate := false, false
+	for _, op := range ops {
+		switch op {
+		case admissionv1.Create:
+			hasCreate = true
+		case admissionv1.Update:
+			hasUpdate = true
+		}
+	}
+	return hasCreate && hasUpdate
+}
+
+func verifyFencePolicySpec(vap, wantVAP *admissionv1.ValidatingAdmissionPolicy, fenceName string) error {
+	if vap.Spec.FailurePolicy == nil || *vap.Spec.FailurePolicy != admissionv1.Fail {
+		return fmt.Errorf("fence policy %s failurePolicy must be Fail", fenceName)
+	}
+	if vap.Spec.ParamKind != nil || len(vap.Spec.MatchConditions) != 0 {
+		return fmt.Errorf("fence policy %s unexpected paramKind or matchConditions", fenceName)
+	}
+	mc := vap.Spec.MatchConstraints
+	if mc == nil {
+		return fmt.Errorf("fence policy %s missing matchConstraints", fenceName)
+	}
+	if !isEmptyLabelSelector(mc.NamespaceSelector) || !isEmptyLabelSelector(mc.ObjectSelector) || len(mc.ExcludeResourceRules) != 0 {
+		return fmt.Errorf("fence policy %s matchConstraints scope narrowed", fenceName)
+	}
+	if mc.MatchPolicy != nil && *mc.MatchPolicy != admissionv1.Equivalent {
+		return fmt.Errorf("fence policy %s matchPolicy must be Equivalent", fenceName)
+	}
+	if len(mc.ResourceRules) != 1 {
+		return fmt.Errorf("fence policy %s resourceRules count %d != 1", fenceName, len(mc.ResourceRules))
+	}
+	rule := mc.ResourceRules[0]
+	if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "" ||
+		len(rule.APIVersions) != 1 || rule.APIVersions[0] != "v1" ||
+		len(rule.Resources) != 1 || rule.Resources[0] != "persistentvolumeclaims" ||
+		rule.Scope == nil || *rule.Scope != admissionv1.NamespacedScope ||
+		len(rule.ResourceNames) != 0 ||
+		!hasExactCreateAndUpdateOps(rule.Operations) {
+		return fmt.Errorf("fence policy %s resourceRule modified", fenceName)
+	}
+	if len(vap.Spec.Validations) != 1 || vap.Spec.Validations[0].Expression != wantVAP.Spec.Validations[0].Expression {
+		return fmt.Errorf("fence policy %s validation expression modified", fenceName)
+	}
+	return nil
+}
+
+func verifyFenceBindingSpec(binding *admissionv1.ValidatingAdmissionPolicyBinding, fenceName string) error {
+	if binding.Spec.PolicyName != fenceName {
+		return fmt.Errorf("fence binding %s policyName mismatch (%q != %q)", fenceName, binding.Spec.PolicyName, fenceName)
+	}
+	if binding.Spec.ParamRef != nil {
+		return fmt.Errorf("fence binding %s unexpected paramRef", fenceName)
+	}
+	if len(binding.Spec.ValidationActions) != 1 || binding.Spec.ValidationActions[0] != admissionv1.Deny {
+		return fmt.Errorf("fence binding %s validationActions must be [Deny]", fenceName)
+	}
+	if mr := binding.Spec.MatchResources; mr != nil {
+		if !isEmptyLabelSelector(mr.NamespaceSelector) ||
+			!isEmptyLabelSelector(mr.ObjectSelector) ||
+			len(mr.ResourceRules) != 0 ||
+			len(mr.ExcludeResourceRules) != 0 ||
+			(mr.MatchPolicy != nil && *mr.MatchPolicy != admissionv1.Equivalent) {
+			return fmt.Errorf("fence binding %s matchResources scope narrowed", fenceName)
+		}
+	}
+	return nil
+}
+
+func (k *KubeFenceClusterClient) VerifyPoolFence(ctx context.Context, poolName string, expected PoolFenceRef) error {
+	if !expected.Valid() {
+		return errors.New("expected fence policy and binding UIDs are required")
 	}
 	fenceName := PoolFenceName(poolName)
+	wantVAP, wantBind := BuildPoolFenceObjects(poolName, expected.IsTombstone, expected.Owner)
+
+	vap, err := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""})
+	if err != nil {
+		return err
+	}
+	if vap.UID != expected.PolicyUID || vap.DeletionTimestamp != nil {
+		return fmt.Errorf("fence %s policy UID mismatch or terminating (%s != %s)", fenceName, vap.UID, expected.PolicyUID)
+	}
+	if err := verifyFenceOwnershipLabels(vap.Labels, poolName, wantVAP.Labels); err != nil {
+		return err
+	}
+	if err := verifyFencePolicySpec(vap, wantVAP, fenceName); err != nil {
+		return err
+	}
+
+	binding, err := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""})
+	if err != nil {
+		return err
+	}
+	if binding.UID != expected.BindingUID || binding.DeletionTimestamp != nil {
+		return fmt.Errorf("fence %s binding UID mismatch or terminating (%s != %s)", fenceName, binding.UID, expected.BindingUID)
+	}
+	if err := verifyFenceOwnershipLabels(binding.Labels, poolName, wantBind.Labels); err != nil {
+		return err
+	}
+	return verifyFenceBindingSpec(binding, fenceName)
+}
+
+func (k *KubeFenceClusterClient) DeletePoolFenceIfUID(ctx context.Context, poolName string, expected PoolFenceRef) error {
+	if !expected.HasPolicyUID() {
+		return errors.New("fence policy UID is required for deletion")
+	}
+	fenceName := PoolFenceName(poolName)
+	wantVAP, wantBind := BuildPoolFenceObjects(poolName, expected.IsTombstone, expected.Owner)
 	vapClient := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicies()
 	bindClient := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
+
+	var bindErr error
+	b, bGetErr := bindClient.Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""})
+	if bGetErr == nil {
+		if expected.BindingUID != "" &&
+			b.UID == expected.BindingUID &&
+			b.Spec.PolicyName == fenceName &&
+			verifyFenceOwnershipLabels(b.Labels, poolName, wantBind.Labels) == nil {
+			bUID := expected.BindingUID
+			if dErr := bindClient.Delete(ctx, fenceName, metav1.DeleteOptions{
+				Preconditions: &metav1.Preconditions{UID: &bUID},
+			}); dErr != nil && !apierrors.IsNotFound(dErr) {
+				bindErr = dErr
+			}
+		} else {
+			bindErr = fmt.Errorf("refusing to delete fence binding %s: UID or ownership mismatch (%s != %s)", fenceName, b.UID, expected.BindingUID)
+		}
+	} else if !apierrors.IsNotFound(bGetErr) {
+		bindErr = bGetErr
+	}
 
 	existing, err := vapClient.Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		if b, bErr := bindClient.Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""}); bErr == nil && b.Labels[LabelManagedByArk] == "true" {
-			bUID := b.UID
-			if dErr := bindClient.Delete(ctx, fenceName, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{UID: &bUID},
-			}); dErr != nil && !apierrors.IsNotFound(dErr) {
-				return dErr
-			}
-		}
-		return nil
+		return bindErr
 	}
-	if existing.UID != expectedUID {
-		return fmt.Errorf("refusing to delete fence %s: UID mismatch (%s != %s)", fenceName, existing.UID, expectedUID)
+	if existing.UID != expected.PolicyUID {
+		return fmt.Errorf("refusing to delete fence %s: UID mismatch (%s != %s)", fenceName, existing.UID, expected.PolicyUID)
 	}
-	if b, bErr := bindClient.Get(ctx, fenceName, metav1.GetOptions{ResourceVersion: ""}); bErr == nil {
-		bUID := b.UID
-		if dErr := bindClient.Delete(ctx, fenceName, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &bUID},
-		}); dErr != nil && !apierrors.IsNotFound(dErr) {
-			return dErr
-		}
-	} else if !apierrors.IsNotFound(bErr) {
-		return bErr
+	if err := verifyFenceOwnershipLabels(existing.Labels, poolName, wantVAP.Labels); err != nil {
+		return fmt.Errorf("refusing to delete fence %s: %v", fenceName, err)
 	}
+	pUID := expected.PolicyUID
 	if err := vapClient.Delete(ctx, fenceName, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: &expectedUID},
+		Preconditions: &metav1.Preconditions{UID: &pUID},
 	}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	return nil
+	return bindErr
 }
 
 func (k *KubeFenceClusterClient) DryRunFenceAllEndpoints(ctx context.Context, baseline *QuiescenceScopeBaseline, poolName string) error {
@@ -1027,6 +1192,18 @@ func (k *KubeFenceClusterClient) ListPoolFences(ctx context.Context) ([]FenceObj
 	if err != nil {
 		return nil, err
 	}
+	bindList, err := k.kube.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{
+		LabelSelector:   LabelPoolFence,
+		ResourceVersion: "",
+	})
+	if err != nil {
+		return nil, err
+	}
+	bindByName := make(map[string]*admissionv1.ValidatingAdmissionPolicyBinding, len(bindList.Items))
+	for i := range bindList.Items {
+		b := &bindList.Items[i]
+		bindByName[b.Name] = b
+	}
 	out := make([]FenceObjectSummary, 0, len(list.Items))
 	for _, vap := range list.Items {
 		pool := vap.Labels[LabelPoolFence]
@@ -1035,11 +1212,20 @@ func (k *KubeFenceClusterClient) ListPoolFences(ctx context.Context) ([]FenceObj
 		}
 		_, isTomb := vap.Labels[LabelPoolTombstone]
 		_, isRes := vap.Labels[LabelPoolCreateReserve]
+		var bindUID types.UID
+		if b, ok := bindByName[vap.Name]; ok &&
+			b.Labels[LabelManagedByArk] == "true" &&
+			b.Labels[LabelPoolFence] == pool &&
+			b.Spec.PolicyName == vap.Name &&
+			(vap.Labels[LabelFenceOwner] == "" || b.Labels[LabelFenceOwner] == vap.Labels[LabelFenceOwner]) {
+			bindUID = b.UID
+		}
 		out = append(out, FenceObjectSummary{
 			PoolName:          pool,
 			IsTombstone:       isTomb,
 			IsReserved:        isRes,
 			UID:               vap.UID,
+			BindingUID:        bindUID,
 			Owner:             vap.Labels[LabelFenceOwner],
 			CreationTimestamp: vap.CreationTimestamp.Time,
 		})

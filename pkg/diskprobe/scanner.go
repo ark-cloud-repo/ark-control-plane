@@ -86,13 +86,14 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 			obsIncomplete = true
 		}
 		roVal, roOK := readUint64File(filepath.Join(blockDir, "ro"))
-		if !roOK {
+		if !roOK || (roVal != 0 && roVal != 1) {
 			obsIncomplete = true
 		}
 		rotVal, _ := readUint64File(filepath.Join(blockDir, "queue", "rotational"))
 		majorMinor := readTrimmedFile(filepath.Join(blockDir, "dev"))
-		if majorMinor == "" {
+		if !isValidMajorMinor(majorMinor) {
 			obsIncomplete = true
+			majorMinor = ""
 		}
 		model := readTrimmedFile(filepath.Join(devDir, "model"))
 		serial := readTrimmedFile(filepath.Join(devDir, "serial"))
@@ -230,8 +231,8 @@ func scanPartitions(blockDir, devName string) ([]string, []string, error) {
 			return nil, nil, pErr
 		}
 		pmm := readTrimmedFile(filepath.Join(blockDir, pName, "dev"))
-		if pmm == "" {
-			return nil, nil, fmt.Errorf("missing partition dev major:minor for %s", pName)
+		if !isValidMajorMinor(pmm) {
+			return nil, nil, fmt.Errorf("invalid partition dev major:minor %q for %s", pmm, pName)
 		}
 		names = append(names, pName)
 		majorMinors = append(majorMinors, pmm)
@@ -330,15 +331,18 @@ func parseMountinfo(mountPath, hostRoot string) (byMajorMinor map[string]string,
 	parsedCount := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := sc.Text()
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
 		left, right, ok := strings.Cut(line, " - ")
 		if !ok {
-			continue
+			return nil, nil, nil, fmt.Errorf("malformed mountinfo entry in %s", mountPath)
 		}
 		lFields := strings.Fields(left)
 		rFields := strings.Fields(right)
-		if len(lFields) < 5 || len(rFields) < 2 {
-			continue
+		if len(lFields) < 5 || len(rFields) < 2 || !isValidMajorMinor(lFields[2]) {
+			return nil, nil, nil, fmt.Errorf("invalid mountinfo fields in %s", mountPath)
 		}
 		parsedCount++
 		mm := lFields[2]
@@ -362,6 +366,50 @@ func parseMountinfo(mountPath, hostRoot string) (byMajorMinor map[string]string,
 	return byMajorMinor, byDevPath, osBacking, nil
 }
 
+func isValidMajorMinor(mm string) bool {
+	majStr, minStr, ok := strings.Cut(strings.TrimSpace(mm), ":")
+	if !ok || majStr == "" || minStr == "" {
+		return false
+	}
+	if _, err := strconv.ParseUint(majStr, 10, 32); err != nil {
+		return false
+	}
+	if _, err := strconv.ParseUint(minStr, 10, 32); err != nil {
+		return false
+	}
+	return true
+}
+
+func isValidUdevRecordPrefix(line string) bool {
+	if len(line) < 2 || line[1] != ':' {
+		return false
+	}
+	switch line[0] {
+	case 'N', 'S', 'W', 'I', 'E', 'G', 'Q', 'V', 'L':
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidUdevKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 func readUdevProperties(udevPath string) (map[string]string, error) {
 	out := make(map[string]string)
 	f, err := os.Open(udevPath)
@@ -370,19 +418,39 @@ func readUdevProperties(udevPath string) (map[string]string, error) {
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	nonEmptyProps := 0
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "E:") {
+		rawLine := sc.Text()
+		if strings.ContainsRune(rawLine, '\x00') {
+			return nil, fmt.Errorf("corrupted udev database %s contains NUL byte", udevPath)
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
 		}
-		kv := strings.TrimPrefix(line, "E:")
-		k, v, ok := strings.Cut(kv, "=")
-		if ok {
-			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		if !isValidUdevRecordPrefix(line) {
+			return nil, fmt.Errorf("corrupted udev database line in %s", udevPath)
+		}
+		if line[0] != 'E' {
+			continue
+		}
+		k, v, ok := strings.Cut(line[2:], "=")
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if !ok || !isValidUdevKey(key) {
+			return nil, fmt.Errorf("malformed udev property in %s", udevPath)
+		}
+		out[key] = val
+		if val != "" {
+			nonEmptyProps++
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
+	}
+	if len(out) == 0 || nonEmptyProps == 0 {
+		return nil, fmt.Errorf("udev database %s contained zero valid properties", udevPath)
 	}
 	return out, nil
 }

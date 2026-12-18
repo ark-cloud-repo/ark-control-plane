@@ -604,14 +604,14 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			Address: "192.168.200.72:6443", PodUID: "apiserver-uid-1", RestartCount: 0,
 			Metrics: &APIServerMetricsSnapshot{
 				ProcessStartTimeSeconds: 1700000100, ExecutingArkPVCCreate: 0,
-				HasFlowControlExecuting: true, HasRequestTotal: true, HasRequestTerminations: true, HasProcessStartTime: true,
+				HasFlowControlArkPVCCreate: true, HasFlowControlExempt: true, HasRequestTotal: true, HasRequestTerminations: true, HasProcessStartTime: true,
 			},
 		}}
 		pass2Err := []EndpointScrape{{
 			Address: "192.168.200.72:6443", PodUID: "apiserver-uid-1", RestartCount: 0,
 			Metrics: &APIServerMetricsSnapshot{
 				ProcessStartTimeSeconds: 1700000100, IndeterminatePVCWriteTotal: 1,
-				HasFlowControlExecuting: true, HasRequestTotal: true, HasRequestTerminations: true, HasProcessStartTime: true,
+				HasFlowControlArkPVCCreate: true, HasFlowControlExempt: true, HasRequestTotal: true, HasRequestTerminations: true, HasProcessStartTime: true,
 			},
 		}}
 		fc.scrapesQueue = [][]EndpointScrape{pass1Zero, pass2Err}
