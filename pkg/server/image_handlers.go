@@ -294,8 +294,15 @@ func imageConnectError(err error) error {
 		errors.Is(err, images.ErrUploadSessionExpired),
 		errors.Is(err, images.ErrChunkSequenceMismatch),
 		errors.Is(err, images.ErrChunkOffsetMismatch),
-		errors.Is(err, images.ErrUploadCompleteMismatch):
+		errors.Is(err, images.ErrUploadCompleteMismatch),
+		errors.Is(err, images.ErrCloudInitTenantNotReady),
+		errors.Is(err, images.ErrCloudInitSecretNotFound),
+		errors.Is(err, images.ErrCloudInitSecretUnapproved):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, images.ErrCloudInitSystemNamespaceForbidden):
+		return connect.NewError(connect.CodePermissionDenied, err)
+	case errors.Is(err, images.ErrUploadCleanupFailed):
+		return connect.NewError(connect.CodeInternal, err)
 	case errors.Is(err, images.ErrSSRFBlockedTarget),
 		errors.Is(err, images.ErrSSRFTooManyRedirects),
 		errors.Is(err, images.ErrInvalidImageURL),

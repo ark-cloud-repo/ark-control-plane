@@ -1726,6 +1726,53 @@ func (s *services) applyTransactionCoreWithCloudInit(
 		return nil, false, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage))
 	}
 
+	id := auth.FromContext(ctx)
+	sourceIP := sourceIPFromContext(ctx)
+
+	if len(cloudInitByOpID) > 0 && s.cloudInitMgr != nil {
+		ciTenantSet := make(map[string]struct{})
+		for _, op := range orderedOps {
+			if op == nil || op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				continue
+			}
+			if cloudInitByOpID[op.OperationId] != nil {
+				t := adapters.NormalizeTenant(op.TenantId)
+				if images.IsForbiddenCloudInitTenant(t) {
+					return nil, false, imageConnectError(fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", images.ErrCloudInitSystemNamespaceForbidden, t))
+				}
+				ciTenantSet[t] = struct{}{}
+			}
+		}
+		if len(ciTenantSet) > 0 {
+			ciTenants := make([]string, 0, len(ciTenantSet))
+			for t := range ciTenantSet {
+				ciTenants = append(ciTenants, t)
+			}
+			sort.Strings(ciTenants)
+
+			prereqExpectedHead := ""
+			if strings.TrimSpace(expectedHeadRev) != "" {
+				prereqExpectedHead = effectiveExpectedHead
+			}
+			prereqRev, updatedFiles, _, pErr := s.commitMissingTenantPolicies(ctx, ciTenants, approvedNS, id.Actor, sourceIP, prereqExpectedHead)
+			if pErr != nil {
+				if errors.Is(pErr, gitengine.ErrStaleHeadRevision) {
+					return nil, false, connect.NewError(connect.CodeAborted, pErr)
+				}
+				return nil, false, connect.NewError(connect.CodeInternal, pErr)
+			}
+			if prereqRev != nil {
+				effectiveExpectedHead = prereqRev.Id
+				preGitFiles = updatedFiles
+			}
+			for _, t := range ciTenants {
+				if wErr := s.cloudInitMgr.WaitTenantReady(ctx, t); wErr != nil {
+					return nil, false, imageConnectError(wErr)
+				}
+			}
+		}
+	}
+
 	ciRefByOpID := make(map[string]map[string]any)
 	enrichedByOpID := make(map[string]map[string]any)
 	for i, op := range orderedOps {
@@ -1765,8 +1812,6 @@ func (s *services) applyTransactionCoreWithCloudInit(
 	if title == "" {
 		title = fmt.Sprintf("Commit %d operation(s)", len(orderedOps))
 	}
-	id := auth.FromContext(ctx)
-	sourceIP := sourceIPFromContext(ctx)
 	origin := "UserStaged"
 	if ghostDraftID != "" {
 		origin = "JevGhost"
@@ -2766,6 +2811,85 @@ func (s *services) validateOpClusterNetworks(
 		}
 	}
 	return nil
+}
+
+var errNoTenantPrereqChanges = errors.New("no tenant prerequisite changes")
+
+func (s *services) commitMissingTenantPolicies(
+	ctx context.Context,
+	tenants []string,
+	approvedNS map[string]bool,
+	actor string,
+	sourceIP string,
+	expectedHead string,
+) (*arkv1.RevisionRef, map[string][]byte, []string, error) {
+	if s.engine == nil || len(tenants) == 0 {
+		return nil, nil, nil, nil
+	}
+	sortedTenants := make([]string, 0, len(tenants))
+	seen := make(map[string]bool, len(tenants))
+	for _, raw := range tenants {
+		t := adapters.NormalizeTenant(raw)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		sortedTenants = append(sortedTenants, t)
+	}
+	if len(sortedTenants) == 0 {
+		return nil, nil, nil, nil
+	}
+	sort.Strings(sortedTenants)
+
+	primaryTenant := sortedTenants[0]
+	var committedPaths []string
+	var updatedFiles map[string][]byte
+	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+		ctx,
+		actor,
+		sourceIP,
+		primaryTenant,
+		expectedHead,
+		fmt.Sprintf("Bootstrap tenant cloud-init RBAC and importer policy (%s)", strings.Join(sortedTenants, ", ")),
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		&arkv1.ValidationTiming{PreflightUs: 10, DryRunMs: 1, ReconcileMs: 1},
+		nil,
+		func(_ string, currentFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			var bundleOps []gitengine.BundleOp
+			committedPaths = nil
+			emittedNS := make(map[string]bool)
+			for _, t := range sortedTenants {
+				if nsErr := maybePrependNamespaceOp(t, currentFiles, approvedNS, s.store, emittedNS, &bundleOps, &committedPaths); nsErr != nil {
+					return nil, nsErr
+				}
+			}
+			if len(bundleOps) == 0 {
+				updatedFiles = currentFiles
+				return nil, errNoTenantPrereqChanges
+			}
+			return &gitengine.LeaseCommitResult{
+				Ops: bundleOps,
+				OnCommitted: func(_ string, postFiles map[string][]byte) {
+					updatedFiles = postFiles
+				},
+			}, nil
+		},
+	)
+	if errors.Is(err, errNoTenantPrereqChanges) {
+		return nil, updatedFiles, nil, nil
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if updatedFiles == nil {
+		updatedFiles, _ = s.engine.CurrentTreeFiles()
+	}
+	if s.store != nil && ev != nil {
+		s.store.RecordActivity(ev)
+	}
+	s.notifyPostCommit(ctx, rev.Id, primaryTenant, committedPaths)
+	return rev, updatedFiles, committedPaths, nil
 }
 
 func maybePrependNamespaceOp(

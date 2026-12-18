@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -63,10 +64,12 @@ type MemoryVolumeRecord struct {
 }
 
 type MemoryBackend struct {
-	mu           sync.Mutex
-	Volumes      map[string]*MemoryVolumeRecord
-	OCIConfigs   map[string]map[string]string
-	OnUploadHook func(ctx context.Context, id string, body io.Reader) ([]byte, error)
+	mu                 sync.Mutex
+	Volumes            map[string]*MemoryVolumeRecord
+	OCIConfigs         map[string]map[string]string
+	OnUploadHook       func(ctx context.Context, id string, body io.Reader) ([]byte, error)
+	OnMarkVerifiedHook func(ctx context.Context, id string) error
+	OnDeleteHook       func(ctx context.Context, id string, sourceType arkv1.ImageSourceType) error
 }
 
 func NewMemoryBackend() *MemoryBackend {
@@ -137,21 +140,34 @@ func (m *MemoryBackend) WaitDataSourceReady(_ context.Context, id string) error 
 	return nil
 }
 
-func (m *MemoryBackend) MarkImageVerified(_ context.Context, id, sha256Hex string, sizeBytes, virtualDiskGiB uint64) error {
+func (m *MemoryBackend) MarkImageVerified(ctx context.Context, id, sha256Hex string, sizeBytes, virtualDiskGiB uint64) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	hook := m.OnMarkVerifiedHook
 	rec, ok := m.Volumes[id]
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("DataVolume %s not found", id)
 	}
 	rec.Verified = true
 	rec.SHA256 = sha256Hex
 	rec.SizeBytes = sizeBytes
 	rec.VirtualDiskGiB = virtualDiskGiB
+	m.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, id)
+	}
 	return nil
 }
 
-func (m *MemoryBackend) DeleteImageObjects(_ context.Context, id string, sourceType arkv1.ImageSourceType) error {
+func (m *MemoryBackend) DeleteImageObjects(ctx context.Context, id string, sourceType arkv1.ImageSourceType) error {
+	m.mu.Lock()
+	hook := m.OnDeleteHook
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, id, sourceType); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if sourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI {
@@ -515,20 +531,21 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 		}
 		return nil
 	}
+	var errs []error
 	if k.dyn != nil {
 		if err := k.dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Delete(ctx, id, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return err
+			errs = append(errs, err)
 		}
 		if err := k.dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Delete(ctx, id, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if k.kube != nil {
 		if err := k.kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Delete(ctx, id, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (k *K8sBackend) CreateOciConfigMap(ctx context.Context, img *arkv1.CatalogImage) error {

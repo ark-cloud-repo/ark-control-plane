@@ -169,13 +169,13 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 	r.mu.Lock()
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
 	r.uploads[id] = sess
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 	obs := r.observer
 	r.mu.Unlock()
 
 	if obs != nil {
 		obs.OnInitImageUpload(id, token)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 
 	return &arkv1.InitImageUploadResponse{
 		Image:              img,
@@ -360,15 +360,13 @@ func (r *Registry) UploadImageChunk(ctx context.Context, actor string, req *arkv
 		img.ProgressPct = pct
 		img.Status = arkv1.ImageStatus_IMAGE_STATUS_UPLOADING
 		snapshot = proto.Clone(img).(*arkv1.CatalogImage)
+		r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	}
 	obs := r.observer
 	r.mu.Unlock()
 
 	if obs != nil {
 		obs.OnUploadChunk(req.ImageId, req.UploadSessionToken, req.SequenceNumber, firstChunk)
-	}
-	if snapshot != nil {
-		r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	}
 
 	return &arkv1.UploadImageChunkResponse{
@@ -537,43 +535,59 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 	if streamErr == nil {
 		streamErr = r.backend.MarkImageVerified(ctx, req.ImageId, actualSHA, req.TotalBytes, virtGiB)
 	}
-	r.releaseUploadSession(sess)
 
 	if streamErr != nil {
-		_ = r.backend.DeleteImageObjects(context.Background(), req.ImageId, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+		delErr := r.backend.DeleteImageObjects(context.Background(), req.ImageId, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
 		r.mu.Lock()
-		if img, ok := r.images[req.ImageId]; ok {
+		if r.uploads[req.ImageId] == sess {
+			delete(r.uploads, req.ImageId)
+		}
+		if delErr != nil {
+			r.pendingCleanups[req.ImageId] = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD
+		} else {
+			delete(r.pendingCleanups, req.ImageId)
+		}
+		if img, ok := r.images[req.ImageId]; ok && img != nil && img.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
 			img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
 			img.StatusMessage = SanitizePublicMessage(streamErr.Error())
 			img.ProgressPct = 0
+			snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+			r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 		}
-		snapshot := proto.Clone(r.images[req.ImageId]).(*arkv1.CatalogImage)
 		obs := r.observer
 		r.mu.Unlock()
+		r.releaseUploadSlot(sess)
 		if obs != nil {
 			obs.OnAbortImageUpload(req.ImageId)
-		}
-		if snapshot != nil {
-			r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 		}
 		return nil, streamErr
 	}
 
 	r.mu.Lock()
-	img := r.images[req.ImageId]
+	owned := r.uploads[req.ImageId] == sess
+	if owned {
+		delete(r.uploads, req.ImageId)
+	}
+	img, exists := r.images[req.ImageId]
+	if !owned || !exists || img == nil || img.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+		r.mu.Unlock()
+		r.releaseUploadSlot(sess)
+		return nil, fmt.Errorf("%w: upload session or image %s is no longer active", ErrImageNotFound, req.ImageId)
+	}
 	img.Status = arkv1.ImageStatus_IMAGE_STATUS_READY
 	img.ProgressPct = 100
 	img.StatusMessage = "Ready"
 	img.Sha256Checksum = actualSHA
 	img.SizeBytes = req.TotalBytes
 	snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	obs := r.observer
 	r.mu.Unlock()
+	r.releaseUploadSlot(sess)
 
 	if obs != nil {
 		obs.OnCompleteImageUpload(req.ImageId, req.UploadSessionToken, req.TotalChunks)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	return snapshot, nil
 }
 
@@ -623,18 +637,75 @@ func (r *Registry) SweepExpiredUploads(ctx context.Context) int {
 			count++
 		}
 	}
+
+	type pendingItem struct {
+		id         string
+		sourceType arkv1.ImageSourceType
+	}
+	r.mu.Lock()
+	var retries []pendingItem
+	for id, srcType := range r.pendingCleanups {
+		if r.uploads[id] != nil || r.activeImports[id] {
+			continue
+		}
+		if img, ok := r.images[id]; ok && img != nil && img.Status == arkv1.ImageStatus_IMAGE_STATUS_READY {
+			delete(r.pendingCleanups, id)
+			continue
+		}
+		retries = append(retries, pendingItem{id: id, sourceType: srcType})
+	}
+	r.mu.Unlock()
+
+	for _, item := range retries {
+		if err := r.backend.DeleteImageObjects(ctx, item.id, item.sourceType); err == nil {
+			r.mu.Lock()
+			delete(r.pendingCleanups, item.id)
+			r.mu.Unlock()
+			count++
+		}
+	}
 	return count
 }
 
 func (r *Registry) abortSession(ctx context.Context, sess *uploadSession, reason string) (*arkv1.CatalogImage, error) {
 	sess.mu.Lock()
 	if sess.closed {
+		doneCh := sess.abortDone
 		sess.mu.Unlock()
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			sess.mu.Lock()
+			prevErr := sess.abortErr
+			sess.mu.Unlock()
+			if prevErr != nil {
+				r.mu.Lock()
+				srcType, needsRetry := r.pendingCleanups[sess.imageID]
+				r.mu.Unlock()
+				if needsRetry {
+					if delErr := r.backend.DeleteImageObjects(ctx, sess.imageID, srcType); delErr == nil {
+						r.mu.Lock()
+						delete(r.pendingCleanups, sess.imageID)
+						r.mu.Unlock()
+						prevErr = nil
+					} else {
+						prevErr = fmt.Errorf("%w: %v", ErrUploadCleanupFailed, SanitizePublicError(delErr))
+					}
+				}
+			}
+			img, _ := r.GetImage(sess.imageID)
+			return img, prevErr
+		}
 		img, _ := r.GetImage(sess.imageID)
 		return img, nil
 	}
 	sess.closed = true
 	sess.token = ""
+	abortDone := make(chan struct{})
+	sess.abortDone = abortDone
 	sess.cancelOnce.Do(func() {
 		if sess.cancelCh != nil {
 			close(sess.cancelCh)
@@ -659,33 +730,50 @@ func (r *Registry) abortSession(ctx context.Context, sess *uploadSession, reason
 	if doneCh != nil {
 		<-doneCh
 	}
-	r.releaseUploadSession(sess)
-	_ = r.backend.DeleteImageObjects(ctx, sess.imageID, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+	delErr := r.backend.DeleteImageObjects(ctx, sess.imageID, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+
+	var finalErr error
+	if delErr != nil {
+		finalErr = fmt.Errorf("%w: %v", ErrUploadCleanupFailed, SanitizePublicError(delErr))
+	}
 
 	r.mu.Lock()
+	if r.uploads[sess.imageID] == sess {
+		delete(r.uploads, sess.imageID)
+	}
+	if delErr != nil {
+		r.pendingCleanups[sess.imageID] = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD
+	} else {
+		delete(r.pendingCleanups, sess.imageID)
+	}
 	var snapshot *arkv1.CatalogImage
-	if img, ok := r.images[sess.imageID]; ok {
+	if img, ok := r.images[sess.imageID]; ok && img != nil && img.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
 		img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
-		img.StatusMessage = SanitizePublicMessage(reason)
+		statusMsg := SanitizePublicMessage(reason)
+		if delErr != nil {
+			statusMsg = fmt.Sprintf("%s (cleanup pending retry)", statusMsg)
+		}
+		img.StatusMessage = statusMsg
 		img.ProgressPct = 0
 		snapshot = proto.Clone(img).(*arkv1.CatalogImage)
+		r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	}
 	obs := r.observer
 	r.mu.Unlock()
+	r.releaseUploadSlot(sess)
+
+	sess.mu.Lock()
+	sess.abortErr = finalErr
+	sess.mu.Unlock()
+	close(abortDone)
 
 	if obs != nil {
 		obs.OnAbortImageUpload(sess.imageID)
 	}
-	if snapshot != nil {
-		r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
-	}
-	return snapshot, nil
+	return snapshot, finalErr
 }
 
-func (r *Registry) releaseUploadSession(sess *uploadSession) {
-	r.mu.Lock()
-	delete(r.uploads, sess.imageID)
-	r.mu.Unlock()
+func (r *Registry) releaseUploadSlot(sess *uploadSession) {
 	sess.mu.Lock()
 	if sess.slotAcquired {
 		sess.slotAcquired = false
@@ -755,6 +843,7 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	r.mu.Lock()
 	r.activeImports[id] = true
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 	obs := r.observer
 	r.mu.Unlock()
 	defer func() {
@@ -765,7 +854,6 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	if obs != nil {
 		obs.OnCreateImageFromUrl(id, initialClass)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 
 	client := NewPinnedHTTPClient(r.ssrfPolicy, 30*time.Minute, func(hopClass IPClass) {
 		if obs != nil {
@@ -921,7 +1009,12 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	}
 
 	r.mu.Lock()
-	cur := r.images[id]
+	delete(r.activeImports, id)
+	cur, exists := r.images[id]
+	if !exists || cur == nil || cur.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: image %s is no longer active", ErrImageNotFound, id)
+	}
 	cur.SizeBytes = totalBytes
 	cur.VirtualDiskGib = virtGiB
 	cur.Sha256Checksum = actualSHA
@@ -929,34 +1022,38 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	cur.Status = arkv1.ImageStatus_IMAGE_STATUS_READY
 	cur.StatusMessage = "Ready"
 	snapshot := proto.Clone(cur).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	obs = r.observer
 	r.mu.Unlock()
 
 	if obs != nil {
 		obs.OnCompleteUrlImport(id)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	return snapshot, nil
 }
 
 func (r *Registry) failUrlImport(id, reason string) {
-	_ = r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
+	delErr := r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
 	cleanReason := SanitizePublicMessage(reason)
 	r.mu.Lock()
+	delete(r.activeImports, id)
+	if delErr != nil {
+		r.pendingCleanups[id] = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL
+	} else {
+		delete(r.pendingCleanups, id)
+	}
 	var snapshot *arkv1.CatalogImage
-	if img, ok := r.images[id]; ok {
+	if img, ok := r.images[id]; ok && img != nil && img.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
 		img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
 		img.StatusMessage = cleanReason
 		img.ProgressPct = 0
 		snapshot = proto.Clone(img).(*arkv1.CatalogImage)
+		r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	}
 	obs := r.observer
 	r.mu.Unlock()
 	if obs != nil {
 		obs.OnFailUrlImport(id)
-	}
-	if snapshot != nil {
-		r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	}
 }
 

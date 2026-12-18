@@ -487,6 +487,13 @@ func main() {
 	}
 
 	srv := server.NewServerWithOptions(store, engine, val, upg, proxy, opts)
+	bootCtx, bootCancel := context.WithTimeout(rootCtx, 15*time.Second)
+	if bootCount, bootErr := srv.BootstrapManagedTenantPolicies(bootCtx); bootErr != nil {
+		log.Printf("bootstrap managed tenant policies: %v", bootErr)
+	} else if bootCount > 0 {
+		log.Printf("bootstrapped %d tenant policy manifest(s)", bootCount)
+	}
+	bootCancel()
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

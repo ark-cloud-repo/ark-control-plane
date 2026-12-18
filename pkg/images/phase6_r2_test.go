@@ -19,6 +19,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func r2PoolExists(string) bool {
@@ -779,5 +781,348 @@ func TestR2WatchOverflowAndActiveClonesBroadcast(t *testing.T) {
 	}
 	if !closed {
 		t.Fatalf("expected non-draining slow watcher channel to be evicted and closed on overflow")
+	}
+}
+
+type blockingDeleteCloudInitStore struct {
+	*MemoryCloudInitSecretStore
+	enteredCh chan struct{}
+	resumeCh  chan struct{}
+	once      sync.Once
+}
+
+func (b *blockingDeleteCloudInitStore) DeleteSecret(ctx context.Context, tenant, name string, uid types.UID) error {
+	b.once.Do(func() {
+		close(b.enteredCh)
+		<-b.resumeCh
+	})
+	return b.MemoryCloudInitSecretStore.DeleteSecret(ctx, tenant, name, uid)
+}
+
+func TestR3CloudInitGCBlocksConcurrentRestoreAndTerminatingSecret(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryCloudInitSecretStore()
+	blocking := &blockingDeleteCloudInitStore{
+		MemoryCloudInitSecretStore: mem,
+		enteredCh:                  make(chan struct{}),
+		resumeCh:                   make(chan struct{}),
+	}
+	mgr := NewCloudInitManager(blocking)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+
+	ref, rel, err := mgr.PrepareSecret(ctx, "prod-core", "vm-1", &arkv1.CloudInitInput{
+		Username: "ark",
+		Password: "pw-gc-race",
+	}, false)
+	if err != nil {
+		t.Fatalf("PrepareSecret: %v", err)
+	}
+	rel(true)
+
+	gcErrCh := make(chan error, 1)
+	go func() {
+		_, gErr := mgr.GcUnreferencedSecretsWithEngine(ctx, "prod-core", eng)
+		gcErrCh <- gErr
+	}()
+
+	<-blocking.enteredCh
+
+	if _, err := mgr.VerifyAndReserveExistingSecret(ctx, "prod-core", "vm-1", ref.SecretName); !errors.Is(err, ErrCloudInitSecretNotFound) {
+		t.Fatalf("expected VerifyAndReserveExistingSecret rejected while DeleteSecret in flight, got %v", err)
+	}
+	if err := mgr.VerifyExistingSecret(ctx, "prod-core", "vm-1", ref.SecretName); !errors.Is(err, ErrCloudInitSecretNotFound) {
+		t.Fatalf("expected VerifyExistingSecret rejected while DeleteSecret in flight, got %v", err)
+	}
+
+	close(blocking.resumeCh)
+	if gErr := <-gcErrCh; gErr != nil {
+		t.Fatalf("GcUnreferencedSecretsWithEngine: %v", gErr)
+	}
+	if _, exists := mem.LookupSecret("prod-core", ref.SecretName); exists {
+		t.Fatalf("expected GC to finish deleting %s", ref.SecretName)
+	}
+
+	immutable := true
+	termTime := metav1.NewTime(time.Now())
+	mem.PutRawSecretForTest("prod-core", &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "vm-term-cloudinit-v1-11223344",
+			Namespace:         "prod-core",
+			DeletionTimestamp: &termTime,
+			Labels: map[string]string{
+				LabelCloudInitSecret: "true",
+				LabelCloudInitWork:   "vm-term",
+			},
+		},
+		Immutable: &immutable,
+		Data:      map[string][]byte{"userdata": []byte("#cloud-config\n")},
+	})
+	if err := mgr.VerifyExistingSecret(ctx, "prod-core", "vm-term", "vm-term-cloudinit-v1-11223344"); !errors.Is(err, ErrCloudInitSecretNotFound) {
+		t.Fatalf("expected terminating Secret rejected by VerifyExistingSecret, got %v", err)
+	}
+	if _, err := mgr.VerifyAndReserveExistingSecret(ctx, "prod-core", "vm-term", "vm-term-cloudinit-v1-11223344"); !errors.Is(err, ErrCloudInitSecretNotFound) {
+		t.Fatalf("expected terminating Secret rejected by VerifyAndReserveExistingSecret, got %v", err)
+	}
+}
+
+func TestR3K8sCloudInitStoreCheckTenantReady(t *testing.T) {
+	ctx := context.Background()
+	kube := kubefake.NewSimpleClientset()
+	store := NewK8sCloudInitSecretStore(kube)
+
+	var deniedVerb string
+	kube.PrependReactor("create", "selfsubjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		createAct := action.(k8stesting.CreateAction)
+		sar := createAct.GetObject().(*authorizationv1.SelfSubjectAccessReview).DeepCopy()
+		verb := sar.Spec.ResourceAttributes.Verb
+		sar.Status.Allowed = (verb != deniedVerb)
+		return true, sar, nil
+	})
+
+	if err := store.CheckTenantReady(ctx, "tenant-a"); !errors.Is(err, ErrCloudInitTenantNotReady) {
+		t.Fatalf("expected missing namespace rejected with ErrCloudInitTenantNotReady, got %v", err)
+	}
+
+	termTime := metav1.NewTime(time.Now())
+	_, _ = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-term", DeletionTimestamp: &termTime},
+	}, metav1.CreateOptions{})
+	if err := store.CheckTenantReady(ctx, "tenant-term"); !errors.Is(err, ErrCloudInitTenantNotReady) {
+		t.Fatalf("expected terminating namespace rejected, got %v", err)
+	}
+
+	_, _ = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-a"},
+		Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceActive},
+	}, metav1.CreateOptions{})
+	deniedVerb = "delete"
+	if err := store.CheckTenantReady(ctx, "tenant-a"); !errors.Is(err, ErrCloudInitTenantNotReady) {
+		t.Fatalf("expected partial RBAC denial on delete rejected, got %v", err)
+	}
+
+	deniedVerb = ""
+	if err := store.CheckTenantReady(ctx, "tenant-a"); err != nil {
+		t.Fatalf("expected active namespace with full 4-verb approval ready, got %v", err)
+	}
+}
+
+func TestR3CompleteUploadProtectedAgainstConcurrentDeleteAndInformer(t *testing.T) {
+	ctx := context.Background()
+	backend := NewMemoryBackend()
+	payload := makeQCOW2Bytes(2<<30, 4096)
+	sum := sha256.Sum256(payload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	var reg *Registry
+	var hookErr error
+	backend.OnMarkVerifiedHook = func(hCtx context.Context, id string) error {
+		reg.UpsertObservedImage(&arkv1.CatalogImage{
+			Id:     id,
+			Status: arkv1.ImageStatus_IMAGE_STATUS_READY,
+		})
+		if delErr := reg.DeleteImage(hCtx, id); !errors.Is(delErr, ErrImageInUse) {
+			hookErr = delErr
+		}
+		reg.RemoveObservedImage(id)
+		return nil
+	}
+
+	reg = NewRegistry(RegistryOptions{
+		Backend:        backend,
+		PoolExists:     r2PoolExists,
+		DefaultPool:    r2DefaultPool,
+		MaxUploadSlots: 1,
+	})
+	reg.SetLiveSynced(true)
+	reg.SyncGitReferences(nil)
+
+	initRes, err := reg.InitImageUpload(ctx, "ops@ark", &arkv1.InitImageUploadRequest{
+		Name:              "complete-race",
+		Format:            arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+		StoragePool:       "ceph-nvme-block",
+		ExpectedSizeBytes: uint64(len(payload)),
+		VirtualDiskGib:    10,
+		Sha256Checksum:    wantSHA,
+	})
+	if err != nil {
+		t.Fatalf("InitImageUpload: %v", err)
+	}
+	if _, err := reg.UploadImageChunk(ctx, "ops@ark", &arkv1.UploadImageChunkRequest{
+		ImageId:            initRes.Image.Id,
+		UploadSessionToken: initRes.UploadSessionToken,
+		SequenceNumber:     0,
+		ByteOffset:         0,
+		Data:               payload,
+	}); err != nil {
+		t.Fatalf("UploadImageChunk: %v", err)
+	}
+	doneImg, err := reg.CompleteImageUpload(ctx, "ops@ark", &arkv1.CompleteImageUploadRequest{
+		ImageId:            initRes.Image.Id,
+		UploadSessionToken: initRes.UploadSessionToken,
+		TotalChunks:        1,
+		TotalBytes:         uint64(len(payload)),
+		Sha256Checksum:     wantSHA,
+	})
+	if err != nil {
+		t.Fatalf("CompleteImageUpload: %v", err)
+	}
+	if hookErr != nil {
+		t.Fatalf("expected DeleteImage blocked with ErrImageInUse during upload completion, hook saw err=%v", hookErr)
+	}
+	if doneImg.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+		t.Fatalf("expected READY image, got %+v", doneImg)
+	}
+
+	backend.OnMarkVerifiedHook = nil
+	if err := reg.DeleteImage(ctx, initRes.Image.Id); err != nil {
+		t.Fatalf("expected DeleteImage to succeed once upload completed, got %v", err)
+	}
+
+	init2, err := reg.InitImageUpload(ctx, "ops@ark", &arkv1.InitImageUploadRequest{
+		Name:              "slot-released",
+		Format:            arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+		StoragePool:       "ceph-nvme-block",
+		ExpectedSizeBytes: uint64(len(payload)),
+		VirtualDiskGib:    10,
+	})
+	if err != nil {
+		t.Fatalf("InitImageUpload 2: %v", err)
+	}
+	if _, err := reg.UploadImageChunk(ctx, "ops@ark", &arkv1.UploadImageChunkRequest{
+		ImageId:            init2.Image.Id,
+		UploadSessionToken: init2.UploadSessionToken,
+		SequenceNumber:     0,
+		ByteOffset:         0,
+		Data:               payload,
+	}); err != nil {
+		t.Fatalf("expected upload slot released after CompleteImageUpload, got %v", err)
+	}
+}
+
+func TestR3WatchEventsMaintainFIFOOrderingWithSnapshot(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry(RegistryOptions{
+		Backend:     NewMemoryBackend(),
+		PoolExists:  r2PoolExists,
+		DefaultPool: r2DefaultPool,
+	})
+	reg.SetLiveSynced(true)
+	reg.SyncGitReferences(nil)
+
+	img, err := reg.RegisterOciImage(ctx, &arkv1.RegisterOciImageRequest{
+		Name:   "fifo-oci",
+		OciRef: "ghcr.io/ark/alpine:3.20",
+	})
+	if err != nil {
+		t.Fatalf("RegisterOciImage: %v", err)
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	for round := 0; round < 30; round++ {
+		_, rel, rErr := reg.ReserveClone(img.Id, "prod-core", "vm-fifo")
+		if rErr != nil {
+			t.Fatalf("ReserveClone round %d: %v", round, rErr)
+		}
+		subCh, snap := reg.SubscribeAndSnapshot(watchCtx)
+		if len(snap) != 1 || snap[0].ActiveClones != 1 {
+			t.Fatalf("round %d: expected snapshot ActiveClones=1, got %+v", round, snap)
+		}
+		reg.SyncLiveReferences(map[string]map[string]struct{}{
+			img.Id: {"prod-core/vm-live-extra": {}},
+		})
+		rel(false)
+		reg.SyncLiveReferences(nil)
+
+		ev1 := <-subCh
+		ev2 := <-subCh
+		ev3 := <-subCh
+		if ev1.Image.ActiveClones != 2 || ev2.Image.ActiveClones != 1 || ev3.Image.ActiveClones != 0 {
+			t.Fatalf("round %d: out-of-order ActiveClones watch events [%d, %d, %d]", round, ev1.Image.ActiveClones, ev2.Image.ActiveClones, ev3.Image.ActiveClones)
+		}
+	}
+}
+
+func TestR3AbortCleanupFailurePropagatedAndRetriedBySweep(t *testing.T) {
+	ctx := context.Background()
+	backend := NewMemoryBackend()
+	var failDelete atomic.Bool
+	failDelete.Store(true)
+	backend.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+		if failDelete.Load() {
+			return errors.New("simulated k8s apiserver transient error")
+		}
+		return nil
+	}
+
+	reg := NewRegistry(RegistryOptions{
+		Backend:     backend,
+		PoolExists:  r2PoolExists,
+		DefaultPool: r2DefaultPool,
+	})
+
+	payload := makeQCOW2Bytes(1<<30, 512)
+	initRes, err := reg.InitImageUpload(ctx, "ops@ark", &arkv1.InitImageUploadRequest{
+		Name:              "cleanup-retry",
+		Format:            arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+		StoragePool:       "ceph-nvme-block",
+		ExpectedSizeBytes: uint64(len(payload)),
+		VirtualDiskGib:    10,
+	})
+	if err != nil {
+		t.Fatalf("InitImageUpload: %v", err)
+	}
+
+	_, abortErr := reg.AbortImageUpload(ctx, "ops@ark", &arkv1.AbortImageUploadRequest{
+		ImageId:            initRes.Image.Id,
+		UploadSessionToken: initRes.UploadSessionToken,
+		Reason:             "operator cancel",
+	})
+	if !errors.Is(abortErr, ErrUploadCleanupFailed) {
+		t.Fatalf("expected ErrUploadCleanupFailed when DeleteImageObjects fails, got %v", abortErr)
+	}
+	if _, stillExists := backend.Volumes[initRes.Image.Id]; !stillExists {
+		t.Fatalf("expected backend volume retained while delete failing")
+	}
+
+	failDelete.Store(false)
+	swept := reg.SweepExpiredUploads(ctx)
+	if swept < 1 {
+		t.Fatalf("expected SweepExpiredUploads to retry pending cleanup and report >=1 swept, got %d", swept)
+	}
+	if _, stillExists := backend.Volumes[initRes.Image.Id]; stillExists {
+		t.Fatalf("expected SweepExpiredUploads to finish deleting leftover volume")
+	}
+
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), r2DynamicListKinds())
+	kube := kubefake.NewSimpleClientset()
+	_, _ = dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataSource", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace}},
+	}, metav1.CreateOptions{})
+	_, _ = dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataVolume", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace}},
+	}, metav1.CreateOptions{})
+	_, _ = kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "partial-id", Namespace: ImagesNamespace},
+	}, metav1.CreateOptions{})
+
+	dyn.PrependReactor("delete", "datasources", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("datasource delete blocked")
+	})
+
+	kb := NewK8sBackend(kube, dyn, "https://upload.cdi.local")
+	delErr := kb.DeleteImageObjects(ctx, "partial-id", arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+	if delErr == nil || !strings.Contains(delErr.Error(), "datasource delete blocked") {
+		t.Fatalf("expected datasource delete error propagated, got %v", delErr)
+	}
+	if _, dvErr := dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Get(ctx, "partial-id", metav1.GetOptions{}); dvErr == nil {
+		t.Fatalf("expected DataVolume deleted even when DataSource delete failed")
+	}
+	if _, pvcErr := kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Get(ctx, "partial-id", metav1.GetOptions{}); pvcErr == nil {
+		t.Fatalf("expected PVC deleted even when DataSource delete failed")
 	}
 }

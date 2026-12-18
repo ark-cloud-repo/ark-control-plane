@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"gopkg.in/yaml.v3"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,7 +33,12 @@ var (
 	ErrCloudInitSecretNotFound           = errors.New("CLOUD_INIT_SECRET_NOT_FOUND")
 	ErrCloudInitSecretUnapproved         = errors.New("CLOUD_INIT_SECRET_UNAPPROVED")
 	ErrCloudInitSystemNamespaceForbidden = errors.New("CLOUD_INIT_SYSTEM_NAMESPACE_FORBIDDEN")
+	ErrCloudInitTenantNotReady           = errors.New("CLOUD_INIT_TENANT_NOT_READY")
 )
+
+func IsForbiddenCloudInitTenant(tenant string) bool {
+	return isForbiddenCloudInitTenant(tenant)
+}
 
 func isForbiddenCloudInitTenant(tenant string) bool {
 	trimmed := strings.TrimSpace(tenant)
@@ -49,6 +56,10 @@ type CloudInitSecretStore interface {
 	GetSecret(ctx context.Context, tenant, name string) (*corev1.Secret, error)
 	ListCloudInitSecrets(ctx context.Context, tenant string) ([]corev1.Secret, error)
 	DeleteSecret(ctx context.Context, tenant, name string, uid types.UID) error
+}
+
+type TenantCloudInitReadyChecker interface {
+	CheckTenantReady(ctx context.Context, tenant string) error
 }
 
 type K8sCloudInitSecretStore struct {
@@ -112,6 +123,40 @@ func (k *K8sCloudInitSecretStore) DeleteSecret(ctx context.Context, tenant, name
 		return nil
 	}
 	return err
+}
+
+func (k *K8sCloudInitSecretStore) CheckTenantReady(ctx context.Context, tenant string) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	if k.kube == nil {
+		return fmt.Errorf("%w: kubernetes client unavailable", ErrCloudInitTenantNotReady)
+	}
+	ns, err := k.kube.CoreV1().Namespaces().Get(ctx, tenant, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("%w: namespace %q not ready: %v", ErrCloudInitTenantNotReady, tenant, err)
+	}
+	if ns.DeletionTimestamp != nil || (ns.Status.Phase != "" && ns.Status.Phase != corev1.NamespaceActive) {
+		return fmt.Errorf("%w: namespace %q is not active", ErrCloudInitTenantNotReady, tenant)
+	}
+	for _, verb := range []string{"get", "list", "create", "delete"} {
+		review, rErr := k.kube.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{
+			Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Namespace: tenant,
+					Verb:      verb,
+					Resource:  "secrets",
+				},
+			},
+		}, metav1.CreateOptions{})
+		if rErr != nil {
+			return fmt.Errorf("%w: check RBAC %s secrets in %q: %v", ErrCloudInitTenantNotReady, verb, tenant, rErr)
+		}
+		if review == nil || !review.Status.Allowed {
+			return fmt.Errorf("%w: cloud-init RBAC verb %q on secrets not yet allowed in %q", ErrCloudInitTenantNotReady, verb, tenant)
+		}
+	}
+	return nil
 }
 
 type MemoryCloudInitSecretStore struct {
@@ -191,6 +236,13 @@ func (m *MemoryCloudInitSecretStore) DeleteSecret(_ context.Context, tenant, nam
 	return nil
 }
 
+func (m *MemoryCloudInitSecretStore) CheckTenantReady(_ context.Context, tenant string) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	return nil
+}
+
 func (m *MemoryCloudInitSecretStore) PutRawSecretForTest(tenant string, sec *corev1.Secret) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -223,8 +275,11 @@ type CloudInitManager struct {
 	store                CloudInitSecretStore
 	seqByVM              map[string]uint64
 	inFlight             map[string]int
+	deleting             map[string]bool
 	liveRefs             map[string]map[string]struct{}
 	liveSynced           bool
+	readyPollInterval    time.Duration
+	readyTimeout         time.Duration
 	beforeVerifyDeleteFn func(tenant, secretName string)
 	observer             CloudInitObserver
 }
@@ -234,11 +289,69 @@ func NewCloudInitManager(store CloudInitSecretStore) *CloudInitManager {
 		store = NewMemoryCloudInitSecretStore()
 	}
 	return &CloudInitManager{
-		store:      store,
-		seqByVM:    make(map[string]uint64),
-		inFlight:   make(map[string]int),
-		liveRefs:   make(map[string]map[string]struct{}),
-		liveSynced: true,
+		store:             store,
+		seqByVM:           make(map[string]uint64),
+		inFlight:          make(map[string]int),
+		deleting:          make(map[string]bool),
+		liveRefs:          make(map[string]map[string]struct{}),
+		liveSynced:        true,
+		readyPollInterval: 150 * time.Millisecond,
+		readyTimeout:      30 * time.Second,
+	}
+}
+
+func (m *CloudInitManager) SetTenantReadyWaitConfig(pollInterval, timeout time.Duration) {
+	m.mu.Lock()
+	if pollInterval > 0 {
+		m.readyPollInterval = pollInterval
+	}
+	if timeout > 0 {
+		m.readyTimeout = timeout
+	}
+	m.mu.Unlock()
+}
+
+func (m *CloudInitManager) WaitTenantReady(ctx context.Context, tenant string) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	m.mu.Lock()
+	pollInterval := m.readyPollInterval
+	timeout := m.readyTimeout
+	m.mu.Unlock()
+	if pollInterval <= 0 {
+		pollInterval = 150 * time.Millisecond
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	checkOnce := func() error {
+		if checker, ok := m.store.(TenantCloudInitReadyChecker); ok {
+			return checker.CheckTenantReady(waitCtx, tenant)
+		}
+		_, err := m.store.ListCloudInitSecrets(waitCtx, tenant)
+		return err
+	}
+
+	var lastErr error
+	for {
+		lastErr = checkOnce()
+		if lastErr == nil {
+			return nil
+		}
+		if errors.Is(lastErr, ErrCloudInitSystemNamespaceForbidden) {
+			return lastErr
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: tenant %s cloud-init RBAC/namespace not ready: %v", ErrCloudInitTenantNotReady, tenant, lastErr)
+		case <-timer.C:
+		}
 	}
 }
 
@@ -364,17 +477,19 @@ func (m *CloudInitManager) PrepareSecret(
 	m.mu.Lock()
 	vmKey := tenant + "/" + vmName
 	existing, listErr := m.store.ListCloudInitSecrets(ctx, tenant)
+	if listErr != nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("list cloud-init secrets in %s: %w", tenant, listErr)
+	}
 	maxSeq := m.seqByVM[vmKey]
-	if listErr == nil {
-		prefix := vmName + "-cloudinit-v"
-		for _, sec := range existing {
-			if strings.HasPrefix(sec.Name, prefix) {
-				rest := strings.TrimPrefix(sec.Name, prefix)
-				if dash := strings.IndexByte(rest, '-'); dash > 0 {
-					var parsed uint64
-					if _, sErr := fmt.Sscanf(rest[:dash], "%d", &parsed); sErr == nil && parsed > maxSeq {
-						maxSeq = parsed
-					}
+	prefix := vmName + "-cloudinit-v"
+	for _, sec := range existing {
+		if strings.HasPrefix(sec.Name, prefix) {
+			rest := strings.TrimPrefix(sec.Name, prefix)
+			if dash := strings.IndexByte(rest, '-'); dash > 0 {
+				var parsed uint64
+				if _, sErr := fmt.Sscanf(rest[:dash], "%d", &parsed); sErr == nil && parsed > maxSeq {
+					maxSeq = parsed
 				}
 			}
 		}
@@ -461,12 +576,22 @@ func (m *CloudInitManager) VerifyExistingSecret(ctx context.Context, tenant, vmN
 	if isForbiddenCloudInitTenant(tenant) {
 		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
 	}
+	inFlightKey := tenant + "/" + trimmedName
+	m.mu.Lock()
+	deletingNow := m.deleting[inFlightKey]
+	m.mu.Unlock()
+	if deletingNow {
+		return fmt.Errorf("%w: cloud-init Secret %s/%s is being garbage-collected", ErrCloudInitSecretNotFound, tenant, trimmedName)
+	}
 	sec, err := m.store.GetSecret(ctx, tenant, trimmedName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("%w: cloud-init Secret %s/%s does not exist", ErrCloudInitSecretNotFound, tenant, trimmedName)
 		}
 		return err
+	}
+	if sec != nil && sec.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: cloud-init Secret %s/%s is terminating", ErrCloudInitSecretNotFound, tenant, trimmedName)
 	}
 	if sec == nil || sec.Immutable == nil || !*sec.Immutable ||
 		(sec.Namespace != "" && sec.Namespace != tenant) ||
@@ -483,8 +608,15 @@ func (m *CloudInitManager) VerifyAndReserveExistingSecret(ctx context.Context, t
 	if trimmedName == "" {
 		return func() {}, nil
 	}
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	inFlightKey := tenant + "/" + trimmedName
 	m.mu.Lock()
+	if m.deleting[inFlightKey] {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: cloud-init Secret %s/%s is being garbage-collected", ErrCloudInitSecretNotFound, tenant, trimmedName)
+	}
 	m.inFlight[inFlightKey]++
 	m.mu.Unlock()
 
@@ -544,15 +676,24 @@ func (m *CloudInitManager) GcUnreferencedSecretsWithEngine(ctx context.Context, 
 			if _, inGit := gitSecrets[sec.Name]; inGit {
 				return nil
 			}
+			inFlightKey := tenant + "/" + sec.Name
 			m.mu.Lock()
 			liveSynced := m.liveSynced
 			_, inLive := m.liveRefs[tenant][sec.Name]
-			pending := m.inFlight[tenant+"/"+sec.Name] > 0
+			pending := m.inFlight[inFlightKey] > 0
+			alreadyDeleting := m.deleting[inFlightKey]
 			obs := m.observer
-			m.mu.Unlock()
-			if !liveSynced || inLive || pending {
+			if !liveSynced || inLive || pending || alreadyDeleting {
+				m.mu.Unlock()
 				return nil
 			}
+			m.deleting[inFlightKey] = true
+			m.mu.Unlock()
+			defer func() {
+				m.mu.Lock()
+				delete(m.deleting, inFlightKey)
+				m.mu.Unlock()
+			}()
 			dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID)
 			if dErr != nil {
 				if apierrors.IsNotFound(dErr) || apierrors.IsConflict(dErr) {
@@ -595,16 +736,24 @@ func (m *CloudInitManager) GcUnreferencedSecrets(ctx context.Context, tenant str
 		if _, inGit := gitSecretRefs[sec.Name]; inGit {
 			continue
 		}
+		inFlightKey := tenant + "/" + sec.Name
 		m.mu.Lock()
 		liveSynced := m.liveSynced
 		_, inLive := m.liveRefs[tenant][sec.Name]
-		pending := m.inFlight[tenant+"/"+sec.Name] > 0
+		pending := m.inFlight[inFlightKey] > 0
+		alreadyDeleting := m.deleting[inFlightKey]
 		obs := m.observer
-		m.mu.Unlock()
-		if !liveSynced || inLive || pending {
+		if !liveSynced || inLive || pending || alreadyDeleting {
+			m.mu.Unlock()
 			continue
 		}
-		if dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID); dErr != nil {
+		m.deleting[inFlightKey] = true
+		m.mu.Unlock()
+		dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID)
+		m.mu.Lock()
+		delete(m.deleting, inFlightKey)
+		m.mu.Unlock()
+		if dErr != nil {
 			if apierrors.IsNotFound(dErr) || apierrors.IsConflict(dErr) {
 				continue
 			}

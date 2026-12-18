@@ -45,6 +45,7 @@ var (
 	ErrChecksumMismatch       = errors.New("CHECKSUM_MISMATCH")
 	ErrStoragePoolRequired    = errors.New("STORAGE_POOL_REQUIRED")
 	ErrStoragePoolNotFound    = errors.New("STORAGE_POOL_NOT_FOUND")
+	ErrUploadCleanupFailed    = errors.New("UPLOAD_CLEANUP_FAILED")
 )
 
 var imageIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
@@ -115,6 +116,8 @@ type uploadSession struct {
 	streamDone      chan error
 	hasher          hash.Hash
 	closed          bool
+	abortDone       chan struct{}
+	abortErr        error
 }
 
 type Registry struct {
@@ -123,6 +126,7 @@ type Registry struct {
 	images             map[string]*arkv1.CatalogImage
 	uploads            map[string]*uploadSession
 	activeImports      map[string]bool
+	pendingCleanups    map[string]arkv1.ImageSourceType
 	uploadSem          chan struct{}
 	watchers           map[uint64]chan *arkv1.WatchImagesResponse
 	nextWatchID        uint64
@@ -182,6 +186,7 @@ func NewRegistry(opts RegistryOptions) *Registry {
 		images:             make(map[string]*arkv1.CatalogImage),
 		uploads:            make(map[string]*uploadSession),
 		activeImports:      make(map[string]bool),
+		pendingCleanups:    make(map[string]arkv1.ImageSourceType),
 		uploadSem:          make(chan struct{}, slots),
 		watchers:           make(map[uint64]chan *arkv1.WatchImagesResponse),
 		recovering:         opts.StartRecovering,
@@ -218,9 +223,9 @@ func (r *Registry) BeginRestartRecovery() {
 	r.recovering = true
 	r.cloneReservations = make(map[string]map[uint64]string)
 	changed := r.recomputeActiveClonesLocked()
+	r.publishWatchListLocked(changed)
 	obs := r.observer
 	r.mu.Unlock()
-	r.publishWatchList(changed)
 	if obs != nil {
 		obs.OnRestartControlPlane()
 	}
@@ -275,8 +280,8 @@ func (r *Registry) SyncGitReferences(files map[string][]byte) {
 	r.gitRefs = refs
 	r.gitSynced = true
 	changed := r.recomputeActiveClonesLocked()
+	r.publishWatchListLocked(changed)
 	r.mu.Unlock()
-	r.publishWatchList(changed)
 }
 
 func (r *Registry) SyncGitReferencesAndRelease(files map[string][]byte, reservations []CloneReservation) {
@@ -308,8 +313,8 @@ func (r *Registry) SyncGitReferencesAndRelease(files map[string][]byte, reservat
 		}
 	}
 	changed := r.recomputeActiveClonesLocked()
+	r.publishWatchListLocked(changed)
 	r.mu.Unlock()
-	r.publishWatchList(changed)
 }
 
 func (r *Registry) SyncLiveReferences(refs map[string]map[string]struct{}) {
@@ -324,8 +329,8 @@ func (r *Registry) SyncLiveReferences(refs map[string]map[string]struct{}) {
 	r.mu.Lock()
 	r.liveRefs = copied
 	changed := r.recomputeActiveClonesLocked()
+	r.publishWatchListLocked(changed)
 	r.mu.Unlock()
-	r.publishWatchList(changed)
 }
 
 func ExtractGitImageReferences(files map[string][]byte) map[string]map[string]struct{} {
@@ -414,9 +419,9 @@ func (r *Registry) recomputeActiveClonesLocked() []*arkv1.CatalogImage {
 	return changed
 }
 
-func (r *Registry) publishWatchList(items []*arkv1.CatalogImage) {
+func (r *Registry) publishWatchListLocked(items []*arkv1.CatalogImage) {
 	for _, item := range items {
-		r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, item, "")
+		r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, item, "")
 	}
 }
 
@@ -485,8 +490,8 @@ func (r *Registry) UpsertObservedImage(img *arkv1.CatalogImage) {
 	r.images[cloned.Id] = cloned
 	r.recomputeActiveClonesLocked()
 	snapshot := proto.Clone(r.images[cloned.Id]).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 	r.mu.Unlock()
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
 }
 
 func (r *Registry) RemoveObservedImage(id string) {
@@ -504,8 +509,8 @@ func (r *Registry) RemoveObservedImage(id string) {
 		return
 	}
 	delete(r.images, trimmed)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, trimmed)
 	r.mu.Unlock()
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, trimmed)
 }
 
 func (r *Registry) ListImages(statusFilter arkv1.ImageStatus, formatFilter arkv1.ImageFormat, query string) []*arkv1.CatalogImage {
@@ -574,10 +579,10 @@ func (r *Registry) ReserveClone(imageID, tenant, vmName string) (CloneReservatio
 	}
 	r.cloneReservations[trimmedID][resID] = ownerKey
 	changed := r.recomputeActiveClonesLocked()
+	r.publishWatchListLocked(changed)
 	obs := r.observer
 	r.mu.Unlock()
 
-	r.publishWatchList(changed)
 	if obs != nil && !alreadyInGit && !alreadyReserved {
 		obs.OnReserveClone(vmName, trimmedID)
 	}
@@ -606,9 +611,9 @@ func (r *Registry) ReserveClone(imageID, tenant, vmName string) (CloneReservatio
 				}
 			}
 			relChanged := r.recomputeActiveClonesLocked()
+			r.publishWatchListLocked(relChanged)
 			relObs := r.observer
 			r.mu.Unlock()
-			r.publishWatchList(relChanged)
 			if !committed && !alreadyInGit && !stillReservedBySameOwner && relObs != nil {
 				relObs.OnAbortCloneReservation(vmName)
 			}
@@ -651,12 +656,12 @@ func (r *Registry) RegisterOciImage(ctx context.Context, req *arkv1.RegisterOciI
 		return nil, fmt.Errorf("%w: image %s already exists", ErrImageExists, id)
 	}
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 	obs := r.observer
 	r.mu.Unlock()
 	if obs != nil {
 		obs.OnRegisterOciImage(id)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 	return img, nil
 }
 
@@ -694,13 +699,13 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 	img.Status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
 	img.StatusMessage = "Deleting catalog image"
 	snap := proto.Clone(img).(*arkv1.CatalogImage)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snap, "")
 	obs := r.observer
 	r.mu.Unlock()
 
 	if obs != nil && prevStatus != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
 		obs.OnBeginDeleteImage(trimmedID)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snap, "")
 
 	if err := r.backend.DeleteImageObjects(ctx, trimmedID, sourceType); err != nil {
 		return err
@@ -708,12 +713,13 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 
 	r.mu.Lock()
 	delete(r.images, trimmedID)
+	delete(r.pendingCleanups, trimmedID)
+	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, trimmedID)
 	obs = r.observer
 	r.mu.Unlock()
 	if obs != nil {
 		obs.OnFinalizeDeleteImage(trimmedID)
 	}
-	r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, trimmedID)
 	return nil
 }
 
@@ -742,7 +748,7 @@ func (r *Registry) SubscribeAndSnapshot(ctx context.Context) (<-chan *arkv1.Watc
 	return ch, snapshot
 }
 
-func (r *Registry) publishWatchLockedOut(evType arkv1.WatchEventType, img *arkv1.CatalogImage, deletedID string) {
+func (r *Registry) publishWatchLocked(evType arkv1.WatchEventType, img *arkv1.CatalogImage, deletedID string) {
 	msg := &arkv1.WatchImagesResponse{
 		EventType: evType,
 		DeletedId: deletedID,
@@ -750,8 +756,6 @@ func (r *Registry) publishWatchLockedOut(evType arkv1.WatchEventType, img *arkv1
 	if img != nil {
 		msg.Image = proto.Clone(img).(*arkv1.CatalogImage)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for id, ch := range r.watchers {
 		select {
 		case ch <- msg:

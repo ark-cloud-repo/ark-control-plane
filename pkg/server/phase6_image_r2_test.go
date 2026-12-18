@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,10 @@ import (
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"google.golang.org/protobuf/types/known/structpb"
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func newPhase6ServerR2Harness(t *testing.T) (
@@ -411,5 +417,235 @@ func TestR2ServerWatchImagesSentinelAndOverflow(t *testing.T) {
 	}
 	if connect.CodeOf(slowStream.Err()) != connect.CodeAborted {
 		t.Fatalf("expected connect.CodeAborted on WatchImages overflow, got code=%v err=%v", connect.CodeOf(slowStream.Err()), slowStream.Err())
+	}
+}
+
+type rbacGatedSecretStore struct {
+	mu      sync.Mutex
+	inner   *images.MemoryCloudInitSecretStore
+	enabled map[string]bool
+}
+
+func newRbacGatedSecretStore() *rbacGatedSecretStore {
+	return &rbacGatedSecretStore{
+		inner:   images.NewMemoryCloudInitSecretStore(),
+		enabled: make(map[string]bool),
+	}
+}
+
+func (s *rbacGatedSecretStore) EnableTenant(tenant string) {
+	s.mu.Lock()
+	s.enabled[adapters.NormalizeTenant(tenant)] = true
+	s.mu.Unlock()
+}
+
+func (s *rbacGatedSecretStore) isAllowed(tenant string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.enabled[adapters.NormalizeTenant(tenant)]
+}
+
+func (s *rbacGatedSecretStore) forbiddenErr(tenant, verb string) error {
+	return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, tenant, fmt.Errorf("missing ark-cloudinit-secret-manager RoleBinding for verb %s in %s", verb, tenant))
+}
+
+func (s *rbacGatedSecretStore) CheckTenantReady(_ context.Context, tenant string) error {
+	if !s.isAllowed(tenant) {
+		return fmt.Errorf("%w: tenant %s RBAC RoleBinding not yet reconciled", images.ErrCloudInitTenantNotReady, tenant)
+	}
+	return nil
+}
+
+func (s *rbacGatedSecretStore) CreateImmutableSecret(ctx context.Context, tenant string, sec *corev1.Secret) error {
+	if !s.isAllowed(tenant) {
+		return s.forbiddenErr(tenant, "create")
+	}
+	return s.inner.CreateImmutableSecret(ctx, tenant, sec)
+}
+
+func (s *rbacGatedSecretStore) GetSecret(ctx context.Context, tenant, name string) (*corev1.Secret, error) {
+	if !s.isAllowed(tenant) {
+		return nil, s.forbiddenErr(tenant, "get")
+	}
+	return s.inner.GetSecret(ctx, tenant, name)
+}
+
+func (s *rbacGatedSecretStore) ListCloudInitSecrets(ctx context.Context, tenant string) ([]corev1.Secret, error) {
+	if !s.isAllowed(tenant) {
+		return nil, s.forbiddenErr(tenant, "list")
+	}
+	return s.inner.ListCloudInitSecrets(ctx, tenant)
+}
+
+func (s *rbacGatedSecretStore) DeleteSecret(ctx context.Context, tenant, name string, uid types.UID) error {
+	if !s.isAllowed(tenant) {
+		return s.forbiddenErr(tenant, "delete")
+	}
+	return s.inner.DeleteSecret(ctx, tenant, name, uid)
+}
+
+func TestR3FirstCloudInitRequestBootstrapsPoliciesAndWaitsForRBAC(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	store.UpsertStoragePool(&arkv1.StoragePool{Name: "ceph-nvme-block", DefaultPool: true})
+	store.UpsertVpc(&arkv1.Vpc{Id: "ovn-cluster", TenantId: "system", Name: "ovn-cluster", CidrBlock: "10.20.0.0/16", Synced: true})
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-app", TenantId: "existing-managed", VpcId: "ovn-cluster", Name: "sub-app", CidrBlock: "10.20.1.0/24", GatewayIp: "10.20.1.1", Synced: true})
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-fresh", TenantId: "fresh-tenant", VpcId: "ovn-cluster", Name: "sub-fresh", CidrBlock: "10.20.2.0/24", GatewayIp: "10.20.2.1", Synced: true})
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-unready", TenantId: "unready-tenant", VpcId: "ovn-cluster", Name: "sub-unready", CidrBlock: "10.20.3.0/24", GatewayIp: "10.20.3.1", Synced: true})
+	store.UpsertNode(&arkv1.Node{Name: "ark-lab-01", InternalIp: "192.168.200.72", CpuCores: 16, MemoryTotalMib: 65536, Ready: true})
+
+	for _, existing := range []string{"existing-managed", "legacy-tenant"} {
+		nsBytes, nErr := adapters.BuildNamespaceYAML(existing)
+		if nErr != nil {
+			t.Fatalf("BuildNamespaceYAML %s: %v", existing, nErr)
+		}
+		if _, _, cErr := eng.CommitBundle(ctx, "seed", "127.0.0.1", existing, "seed legacy namespace", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: adapters.NamespaceManifestPath(existing), Content: nsBytes},
+		}); cErr != nil {
+			t.Fatalf("seed %s: %v", existing, cErr)
+		}
+	}
+
+	reg := images.NewRegistry(images.RegistryOptions{
+		Backend:     images.NewMemoryBackend(),
+		PoolExists:  func(name string) bool { _, ok := store.GetStoragePool(name); return ok },
+		DefaultPool: func() string { return "ceph-nvme-block" },
+	})
+	reg.SetLiveSynced(true)
+	reg.SyncGitReferences(nil)
+
+	gatedStore := newRbacGatedSecretStore()
+	ciMgr := images.NewCloudInitManager(gatedStore)
+	ciMgr.SetLiveSynced(true)
+	ciMgr.SetTenantReadyWaitConfig(10*time.Millisecond, 350*time.Millisecond)
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	val.SetImageLookup(reg.GetImage)
+
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		DisableBatchWatchdog: true,
+		ImageRegistry:        reg,
+		CloudInitManager:     ciMgr,
+		PostCommitHook: func(_ context.Context, _ string, _ string, paths []string) {
+			files, fErr := eng.CurrentTreeFiles()
+			if fErr != nil {
+				return
+			}
+			for _, candidate := range []string{"existing-managed", "fresh-tenant", "legacy-tenant"} {
+				_, hasRBAC := files[adapters.TenantCloudInitRBACPath(candidate)]
+				_, hasNetPol := files[adapters.TenantCDIImporterDenyEgressPath(candidate)]
+				_, hasNS := files[adapters.NamespaceManifestPath(candidate)]
+				if hasRBAC && hasNetPol && hasNS {
+					for _, p := range paths {
+						if strings.HasPrefix(p, "tenants/"+candidate+"/") {
+							go func(tName string) {
+								time.Sleep(25 * time.Millisecond)
+								gatedStore.EnableTenant(tName)
+							}(candidate)
+							break
+						}
+					}
+				}
+			}
+		},
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	imgCli := arkv1connect.NewImageServiceClient(ts.Client(), ts.URL)
+	wkCli := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
+
+	oci, err := imgCli.RegisterOciImage(ctx, connect.NewRequest(&arkv1.RegisterOciImageRequest{
+		Name:   "r3-ci-oci",
+		OciRef: "ghcr.io/ark/ubuntu:24.04",
+	}))
+	if err != nil {
+		t.Fatalf("RegisterOciImage: %v", err)
+	}
+
+	c1, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		TenantId: "existing-managed",
+		Name:     "vm-first-existing",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 2048,
+			ImageId:   oci.Msg.Image.Id,
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-app", IpAddress: "10.20.1.71"}},
+		},
+		CloudInitInput: &arkv1.CloudInitInput{Username: "ark", Password: "first-request-pw"},
+	}))
+	if err != nil {
+		t.Fatalf("expected first CreateWorkload on upgraded tenant to bootstrap RBAC and succeed: %v", err)
+	}
+	sec1 := c1.Msg.Workload.GetSpec().GetCloudInit().GetSecretName()
+	if _, ok := gatedStore.inner.LookupSecret("existing-managed", sec1); !ok {
+		t.Fatalf("expected immutable Secret %s created in existing-managed", sec1)
+	}
+
+	c2, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		TenantId: "fresh-tenant",
+		Name:     "vm-first-fresh",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 2048,
+			ImageId:   oci.Msg.Image.Id,
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-fresh", IpAddress: "10.20.2.72"}},
+		},
+		CloudInitInput: &arkv1.CloudInitInput{
+			Username:          "ark",
+			SshAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKey ark@lab"},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("expected first CreateWorkload on fresh tenant to bootstrap namespace+RBAC+NetPol and succeed: %v", err)
+	}
+	sec2 := c2.Msg.Workload.GetSpec().GetCloudInit().GetSecretName()
+	if _, ok := gatedStore.inner.LookupSecret("fresh-tenant", sec2); !ok {
+		t.Fatalf("expected immutable Secret %s created in fresh-tenant", sec2)
+	}
+
+	bootCount, bootErr := srv.BootstrapManagedTenantPolicies(ctx)
+	if bootErr != nil || bootCount == 0 {
+		t.Fatalf("expected BootstrapManagedTenantPolicies to commit legacy-tenant policies, count=%d err=%v", bootCount, bootErr)
+	}
+	files, _ := eng.CurrentTreeFiles()
+	if _, ok := files[adapters.TenantCloudInitRBACPath("legacy-tenant")]; !ok {
+		t.Fatalf("expected legacy-tenant cloudinit-rbac.yaml bootstrapped on startup")
+	}
+	if _, ok := files[adapters.TenantCDIImporterDenyEgressPath("legacy-tenant")]; !ok {
+		t.Fatalf("expected legacy-tenant cdi-importer-deny-egress.yaml bootstrapped on startup")
+	}
+	secondCount, secondErr := srv.BootstrapManagedTenantPolicies(ctx)
+	if secondErr != nil || secondCount != 0 {
+		t.Fatalf("expected idempotent second BootstrapManagedTenantPolicies count=0, got %d err=%v", secondCount, secondErr)
+	}
+
+	_, failErr := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		TenantId: "unready-tenant",
+		Name:     "vm-unready",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 2048,
+			ImageId:   oci.Msg.Image.Id,
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-unready", IpAddress: "10.20.3.73"}},
+		},
+		CloudInitInput: &arkv1.CloudInitInput{Username: "ark", Password: "blocked-unready"},
+	}))
+	if failErr == nil || connect.CodeOf(failErr) != connect.CodeFailedPrecondition || !strings.Contains(failErr.Error(), "CLOUD_INIT_TENANT_NOT_READY") {
+		t.Fatalf("expected CodeFailedPrecondition CLOUD_INIT_TENANT_NOT_READY when RBAC never reconciles, got %v", failErr)
+	}
+	filesAfterFail, _ := eng.CurrentTreeFiles()
+	if _, exists := filesAfterFail["tenants/unready-tenant/virtual-machine/vm-unready/manifest.yaml"]; exists {
+		t.Fatalf("unready tenant VM manifest must not be committed when RBAC readiness times out")
 	}
 }
