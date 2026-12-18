@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -31,6 +32,7 @@ var (
 	reAllZeroUUID    = regexp.MustCompile(`^nvme-uuid\.0+(-0+)*$`)
 	reAllZeroWWN     = regexp.MustCompile(`^wwn-0x0+$`)
 	reAllZeroEUI     = regexp.MustCompile(`^nvme-eui\.0+$`)
+	reArkMountPath   = regexp.MustCompile(`^/var/mnt/ark-[0-9a-f]{8}$`)
 	placeholderToken = map[string]bool{
 		"unknown":     true,
 		"none":        true,
@@ -71,8 +73,17 @@ type RawDisk struct {
 	ReadOnly              bool
 	BackingOS             bool
 	HasProtectedPartLabel bool
+	ObservationIncomplete bool
 	ObservedAt            time.Time
 	ReportGeneration      uint64
+}
+
+func IsExactArkMountPath(mp string) bool {
+	trimmed := strings.TrimSpace(mp)
+	if trimmed == "" || path.Clean(trimmed) != trimmed {
+		return false
+	}
+	return reArkMountPath.MatchString(trimmed)
 }
 
 func IsPlaceholderValue(raw string) bool {
@@ -233,6 +244,9 @@ func NormalizeAndClassifyDisks(rawDisks []RawDisk) []*arkv1.NodeDisk {
 	out := make([]*arkv1.NodeDisk, 0, len(rawDisks))
 	for i, d := range rawDisks {
 		sid := candidates[i]
+		if d.ObservationIncomplete {
+			sid = ""
+		}
 		if sid != "" {
 			if stableCounts[sid] != 1 {
 				sid = ""
@@ -250,6 +264,12 @@ func NormalizeAndClassifyDisks(rawDisks []RawDisk) []*arkv1.NodeDisk {
 			if !IsValidHardwareSerial(s) ||
 				serialCounts[strings.ToLower(s)] != 1 ||
 				!strings.HasSuffix(strings.ToLower(suffix), "_"+strings.ToLower(s)) {
+				sid = ""
+			}
+		}
+		if sid != "" && !IsValidHardwareWWN(d.WWN) {
+			s := strings.TrimSpace(d.Serial)
+			if s != "" && serialCounts[strings.ToLower(s)] != 1 {
 				sid = ""
 			}
 		}
@@ -289,8 +309,11 @@ func classifyDisk(d RawDisk, totalDisks int) arkv1.DiskClassification {
 	if d.BackingOS || d.HasProtectedPartLabel || d.ReadOnly || d.SizeBytes < MinHCIDiskBytes || totalDisks <= 1 {
 		return arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED
 	}
+	if d.ObservationIncomplete {
+		return arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE
+	}
 	mp := strings.TrimSpace(d.Mountpoint)
-	if strings.HasPrefix(mp, "/var/mnt/ark-") {
+	if IsExactArkMountPath(mp) {
 		return arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK
 	}
 	if d.PartitionCount > 0 || strings.TrimSpace(d.Filesystem) != "" || mp != "" {

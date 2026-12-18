@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -47,10 +48,22 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 		return nil, gen, now, fmt.Errorf("read %s: %w", sysBlockDir, err)
 	}
 
-	mountsByMajorMinor, mountsByDevPath, osParentMajorMinor := parseMountinfo(mountPath)
-	byIDMap := scanSymlinkDir(filepath.Join(hostRoot, "dev-disk", "by-id"))
-	byPathMap := scanSymlinkDir(filepath.Join(hostRoot, "dev-disk", "by-path"))
-	protectedDevs := scanProtectedLabelDevs(filepath.Join(hostRoot, "dev-disk"))
+	mountsByMajorMinor, mountsByDevPath, osParentMajorMinor, err := parseMountinfo(mountPath, hostRoot)
+	if err != nil {
+		return nil, gen, now, fmt.Errorf("read mountinfo %s: %w", mountPath, err)
+	}
+	byIDMap, err := scanSymlinkDir(filepath.Join(hostRoot, "dev-disk", "by-id"))
+	if err != nil {
+		return nil, gen, now, fmt.Errorf("scan dev-disk by-id: %w", err)
+	}
+	byPathMap, err := scanSymlinkDir(filepath.Join(hostRoot, "dev-disk", "by-path"))
+	if err != nil {
+		return nil, gen, now, fmt.Errorf("scan dev-disk by-path: %w", err)
+	}
+	protectedDevs, err := scanProtectedLabelDevs(filepath.Join(hostRoot, "dev-disk"))
+	if err != nil {
+		return nil, gen, now, fmt.Errorf("scan protected disk labels: %w", err)
+	}
 
 	var raws []RawDisk
 	for _, entry := range entries {
@@ -61,18 +74,41 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 		blockDir := filepath.Join(sysBlockDir, name)
 		devDir := filepath.Join(blockDir, "device")
 		if _, statErr := os.Stat(devDir); statErr != nil {
-			continue
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			return nil, gen, now, fmt.Errorf("stat %s: %w", devDir, statErr)
 		}
 
-		sectors, _ := readUint64File(filepath.Join(blockDir, "size"))
-		roVal, _ := readUint64File(filepath.Join(blockDir, "ro"))
+		obsIncomplete := false
+		sectors, sizeOK := readUint64File(filepath.Join(blockDir, "size"))
+		if !sizeOK {
+			obsIncomplete = true
+		}
+		roVal, roOK := readUint64File(filepath.Join(blockDir, "ro"))
+		if !roOK {
+			obsIncomplete = true
+		}
 		rotVal, _ := readUint64File(filepath.Join(blockDir, "queue", "rotational"))
 		majorMinor := readTrimmedFile(filepath.Join(blockDir, "dev"))
+		if majorMinor == "" {
+			obsIncomplete = true
+		}
 		model := readTrimmedFile(filepath.Join(devDir, "model"))
 		serial := readTrimmedFile(filepath.Join(devDir, "serial"))
 		wwn := readTrimmedFile(filepath.Join(devDir, "wwid"))
 
-		udev := readUdevProperties(filepath.Join(hostRoot, "udev", "b"+majorMinor))
+		var udev map[string]string
+		if majorMinor == "" {
+			obsIncomplete = true
+		} else {
+			var udevErr error
+			udev, udevErr = readUdevProperties(filepath.Join(hostRoot, "udev", "b"+majorMinor))
+			if udevErr != nil {
+				obsIncomplete = true
+				udev = map[string]string{}
+			}
+		}
 		if udev["ID_WWN_WITH_EXTENSION"] != "" {
 			wwn = udev["ID_WWN_WITH_EXTENSION"]
 		} else if udev["ID_WWN"] != "" && wwn == "" {
@@ -85,13 +121,14 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 			model = udev["ID_MODEL"]
 		}
 
-		partNames, partMajorMinors := scanPartitions(blockDir, name)
+		partNames, partMajorMinors, partErr := scanPartitions(blockDir, name)
+		if partErr != nil {
+			obsIncomplete = true
+		}
 		backingOS := osParentMajorMinor[majorMinor]
 		hasProtectedLabel := protectedDevs[name]
-		mountpoint := mountsByMajorMinor[majorMinor]
-		if mountpoint == "" {
-			mountpoint = mountsByDevPath["/dev/"+name]
-		}
+		mountpoint := pickMountpoint("", mountsByMajorMinor[majorMinor])
+		mountpoint = pickMountpoint(mountpoint, mountsByDevPath["/dev/"+name])
 		for i, pName := range partNames {
 			pmm := partMajorMinors[i]
 			if osParentMajorMinor[pmm] {
@@ -100,13 +137,8 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 			if protectedDevs[pName] {
 				hasProtectedLabel = true
 			}
-			if mountpoint == "" {
-				if mp := mountsByMajorMinor[pmm]; mp != "" {
-					mountpoint = mp
-				} else if mp := mountsByDevPath["/dev/"+pName]; mp != "" {
-					mountpoint = mp
-				}
-			}
+			mountpoint = pickMountpoint(mountpoint, mountsByMajorMinor[pmm])
+			mountpoint = pickMountpoint(mountpoint, mountsByDevPath["/dev/"+pName])
 		}
 
 		busPath := ""
@@ -131,6 +163,7 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 			ReadOnly:              roVal == 1,
 			BackingOS:             backingOS,
 			HasProtectedPartLabel: hasProtectedLabel,
+			ObservationIncomplete: obsIncomplete,
 			ObservedAt:            now,
 			ReportGeneration:      gen,
 		})
@@ -165,10 +198,23 @@ func detectTransport(devName string, rotational bool, bus string) arkv1.DiskTran
 	}
 }
 
-func scanPartitions(blockDir, devName string) ([]string, []string) {
+func pickMountpoint(cur, cand string) string {
+	if cand == "" {
+		return cur
+	}
+	if cur == "" {
+		return cand
+	}
+	if !IsExactArkMountPath(cur) && IsExactArkMountPath(cand) {
+		return cand
+	}
+	return cur
+}
+
+func scanPartitions(blockDir, devName string) ([]string, []string, error) {
 	entries, err := os.ReadDir(blockDir)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	var names []string
 	var majorMinors []string
@@ -178,25 +224,35 @@ func scanPartitions(blockDir, devName string) ([]string, []string) {
 			continue
 		}
 		if _, pErr := os.Stat(filepath.Join(blockDir, pName, "partition")); pErr != nil {
-			continue
+			if os.IsNotExist(pErr) {
+				continue
+			}
+			return nil, nil, pErr
+		}
+		pmm := readTrimmedFile(filepath.Join(blockDir, pName, "dev"))
+		if pmm == "" {
+			return nil, nil, fmt.Errorf("missing partition dev major:minor for %s", pName)
 		}
 		names = append(names, pName)
-		majorMinors = append(majorMinors, readTrimmedFile(filepath.Join(blockDir, pName, "dev")))
+		majorMinors = append(majorMinors, pmm)
 	}
-	return names, majorMinors
+	return names, majorMinors, nil
 }
 
-func scanSymlinkDir(dir string) map[string][]string {
+func scanSymlinkDir(dir string) (map[string][]string, error) {
 	out := make(map[string][]string)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return out
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
 	}
 	prefix := filepath.Base(dir)
 	for _, e := range entries {
 		target, rErr := os.Readlink(filepath.Join(dir, e.Name()))
 		if rErr != nil {
-			continue
+			return nil, rErr
 		}
 		base := filepath.Base(target)
 		if prefix == "by-id" {
@@ -205,16 +261,19 @@ func scanSymlinkDir(dir string) map[string][]string {
 			out[base] = append(out[base], e.Name())
 		}
 	}
-	return out
+	return out, nil
 }
 
-func scanProtectedLabelDevs(devDiskRoot string) map[string]bool {
+func scanProtectedLabelDevs(devDiskRoot string) (map[string]bool, error) {
 	out := make(map[string]bool)
 	for _, sub := range []string{"by-partlabel", "by-label"} {
 		dir := filepath.Join(devDiskRoot, sub)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
 		for _, e := range entries {
 			if !IsProtectedPartitionLabel(e.Name()) {
@@ -222,25 +281,53 @@ func scanProtectedLabelDevs(devDiskRoot string) map[string]bool {
 			}
 			target, rErr := os.Readlink(filepath.Join(dir, e.Name()))
 			if rErr != nil {
-				continue
+				return nil, rErr
 			}
 			out[filepath.Base(target)] = true
 		}
 	}
-	return out
+	return out, nil
 }
 
-func parseMountinfo(path string) (byMajorMinor map[string]string, byDevPath map[string]string, osBacking map[string]bool) {
+func normalizeHostMountPoint(rawMP, hostRoot string) string {
+	cleaned := path.Clean(strings.TrimSpace(rawMP))
+	cleanHostRoot := path.Clean(filepath.ToSlash(strings.TrimSpace(hostRoot)))
+	if cleanHostRoot != "" && cleanHostRoot != "/" && cleanHostRoot != "." {
+		if cleaned == cleanHostRoot {
+			return "/"
+		}
+		if strings.HasPrefix(cleaned, cleanHostRoot+"/") {
+			return strings.TrimPrefix(cleaned, cleanHostRoot)
+		}
+	}
+	if cleaned == "/host" {
+		return "/"
+	}
+	if strings.HasPrefix(cleaned, "/host/") {
+		return strings.TrimPrefix(cleaned, "/host")
+	}
+	return cleaned
+}
+
+func isOSBackingMountPoint(normMP string) bool {
+	if normMP == "/" || normMP == "/var" || normMP == "/system/state" || normMP == "/boot" {
+		return true
+	}
+	return strings.HasPrefix(normMP, "/system/state/") || strings.HasPrefix(normMP, "/boot/")
+}
+
+func parseMountinfo(mountPath, hostRoot string) (byMajorMinor map[string]string, byDevPath map[string]string, osBacking map[string]bool, err error) {
 	byMajorMinor = make(map[string]string)
 	byDevPath = make(map[string]string)
 	osBacking = make(map[string]bool)
 
-	f, err := os.Open(path)
+	f, err := os.Open(mountPath)
 	if err != nil {
-		return byMajorMinor, byDevPath, osBacking
+		return nil, nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 
+	parsedCount := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
@@ -253,30 +340,33 @@ func parseMountinfo(path string) (byMajorMinor map[string]string, byDevPath map[
 		if len(lFields) < 5 || len(rFields) < 2 {
 			continue
 		}
+		parsedCount++
 		mm := lFields[2]
-		mountPoint := lFields[4]
+		normMP := normalizeHostMountPoint(lFields[4], hostRoot)
 		source := rFields[1]
 
-		if strings.HasPrefix(mountPoint, "/host/var") || mountPoint == "/var" || strings.HasPrefix(mountPoint, "/system/state") {
+		if isOSBackingMountPoint(normMP) {
 			osBacking[mm] = true
 		}
-		if _, exists := byMajorMinor[mm]; !exists {
-			byMajorMinor[mm] = mountPoint
-		}
+		byMajorMinor[mm] = pickMountpoint(byMajorMinor[mm], normMP)
 		if strings.HasPrefix(source, "/dev/") {
-			if _, exists := byDevPath[source]; !exists {
-				byDevPath[source] = mountPoint
-			}
+			byDevPath[source] = pickMountpoint(byDevPath[source], normMP)
 		}
 	}
-	return byMajorMinor, byDevPath, osBacking
+	if err := sc.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	if parsedCount == 0 {
+		return nil, nil, nil, fmt.Errorf("mountinfo %s contained zero valid mount entries", mountPath)
+	}
+	return byMajorMinor, byDevPath, osBacking, nil
 }
 
-func readUdevProperties(path string) map[string]string {
+func readUdevProperties(udevPath string) (map[string]string, error) {
 	out := make(map[string]string)
-	f, err := os.Open(path)
+	f, err := os.Open(udevPath)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
@@ -291,7 +381,10 @@ func readUdevProperties(path string) map[string]string {
 			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	return out
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func readTrimmedFile(path string) string {

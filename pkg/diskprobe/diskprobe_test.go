@@ -318,3 +318,155 @@ type staticScannerStub struct {
 func (s staticScannerStub) Scan(_ context.Context) ([]*arkv1.NodeDisk, uint64, time.Time, error) {
 	return s.disks, 1, time.Now().UTC(), nil
 }
+
+func TestWaitForCAPEM(t *testing.T) {
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	ctxTimeout, cancelTimeout := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancelTimeout()
+	if _, err := WaitForCAPEM(ctxTimeout, caPath, 10*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when CA missing, got %v", err)
+	}
+
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	now := time.Now().UTC()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ark-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	if err := os.WriteFile(caPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_ = os.WriteFile(caPath, caPEM, 0o644)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := WaitForCAPEM(ctx, caPath, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForCAPEM failed after CA populated: %v", err)
+	}
+	if string(got) != string(caPEM) {
+		t.Fatal("returned CA PEM mismatch")
+	}
+}
+
+func TestFailClosedScannerDuplicateSerialPriority1AndMountNormalization(t *testing.T) {
+	now := time.Now().UTC()
+	dupEUI := NormalizeAndClassifyDisks([]RawDisk{
+		{NodeName: "n1", DevPath: "/dev/sda", ByIDLinks: []string{"/dev/disk/by-id/scsi-0QEMU_OS"}, Serial: "OS-01", SizeBytes: 32 * MinHCIDiskBytes, BackingOS: true, ObservedAt: now},
+		{NodeName: "n1", DevPath: "/dev/nvme0n1", ByIDLinks: []string{"/dev/disk/by-id/nvme-eui.0025388901001111"}, Serial: "DUP-SER-01", SizeBytes: 100 * MinHCIDiskBytes, ObservedAt: now},
+		{NodeName: "n1", DevPath: "/dev/nvme1n1", ByIDLinks: []string{"/dev/disk/by-id/nvme-eui.0025388901002222"}, Serial: "DUP-SER-01", SizeBytes: 100 * MinHCIDiskBytes, ObservedAt: now},
+	})
+	for _, d := range dupEUI {
+		if d.DevPath != "/dev/sda" && d.StableId != "" {
+			t.Fatalf("expected duplicate serial without WWN to clear stable_id on %s, got %q", d.DevPath, d.StableId)
+		}
+	}
+
+	buildSynthetic := func(t *testing.T, writeUdev, writeRO bool, mountContent string) (*HostScanner, string) {
+		t.Helper()
+		root := t.TempDir()
+		hostRoot := filepath.Join(root, "host")
+		for _, dir := range []string{
+			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "queue"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "queue"),
+			filepath.Join(hostRoot, "udev"),
+			filepath.Join(hostRoot, "dev-disk", "by-id"),
+			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF := func(p, content string) {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "partition"), "1\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "dev"), "8:1\n")
+		_ = os.Symlink("../../sda1", filepath.Join(hostRoot, "dev-disk", "by-partlabel", "EPHEMERAL"))
+
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), "8:16\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "209715200\n")
+		if writeRO {
+			writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), "0\n")
+		}
+		if writeUdev {
+			writeF(filepath.Join(hostRoot, "udev", "b8:16"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3d9\nE:ID_SERIAL_SHORT=SN-SDB\n")
+		}
+		_ = os.Symlink("../../sdb", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3d9"))
+
+		mp := filepath.Join(root, "mountinfo")
+		if mountContent != "" {
+			writeF(mp, mountContent)
+		}
+		return &HostScanner{HostRoot: hostRoot, MountinfoPath: mp, NodeName: "n1"}, mp
+	}
+
+	sNoUdev, _ := buildSynthetic(t, false, true, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+	disks, _, _, err := sNoUdev.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan with missing udev: %v", err)
+	}
+	if disks[1].Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW || disks[1].StableId != "" {
+		t.Fatalf("missing udev must never classify as FREE_RAW or keep stable_id: %+v", disks[1])
+	}
+
+	sNoRO, _ := buildSynthetic(t, true, false, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+	disksNoRO, _, _, err := sNoRO.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan with missing ro: %v", err)
+	}
+	if disksNoRO[1].Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW || disksNoRO[1].StableId != "" {
+		t.Fatalf("missing ro must never classify as FREE_RAW or keep stable_id: %+v", disksNoRO[1])
+	}
+
+	sNoMountinfo, mpPath := buildSynthetic(t, true, true, "")
+	_ = os.Remove(mpPath)
+	if _, _, _, err := sNoMountinfo.Scan(context.Background()); err == nil {
+		t.Fatal("missing mountinfo must fail closed with error")
+	}
+
+	mountinfoWithData := "22 1 8:1 / /host/var rw,relatime - ext4 /dev/sda1 rw\n" +
+		"23 1 8:16 / /host/var/mnt/ark-59f851b2 rw,relatime - xfs /dev/sdb rw\n"
+	sMounted, _ := buildSynthetic(t, true, true, mountinfoWithData)
+	disksMounted, _, _, err := sMounted.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan mounted ark disk: %v", err)
+	}
+	if disksMounted[0].Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED {
+		t.Fatalf("sda must remain OS_PROTECTED, got %v", disksMounted[0].Classification)
+	}
+	if disksMounted[1].Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK ||
+		disksMounted[1].Mountpoint != "/var/mnt/ark-59f851b2" {
+		t.Fatalf("mounted /host/var/mnt/ark-59f851b2 must normalize to MOUNTED_ARK /var/mnt/ark-59f851b2, got %+v", disksMounted[1])
+	}
+
+	mountinfoSimilarPrefix := "22 1 8:1 / /host/var rw,relatime - ext4 /dev/sda1 rw\n" +
+		"23 1 8:16 / /host/var/mnt/ark-59f851b20 rw,relatime - xfs /dev/sdb rw\n"
+	sSimilar, _ := buildSynthetic(t, true, true, mountinfoSimilarPrefix)
+	disksSim, _, _, err := sSimilar.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan similar prefix: %v", err)
+	}
+	if disksSim[1].Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE {
+		t.Fatalf("similar-prefix mount must be IN_USE, not MOUNTED_ARK: %+v", disksSim[1])
+	}
+}

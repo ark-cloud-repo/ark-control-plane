@@ -31,9 +31,13 @@ func main() {
 	if strings.TrimSpace(*nodeName) == "" {
 		log.Fatal("ark-disk-probe: --node-name or ARK_NODE_NAME is required")
 	}
-	caPEM, err := os.ReadFile(*caFile)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	caPEM, err := diskprobe.WaitForCAPEM(ctx, *caFile, time.Second)
 	if err != nil {
-		log.Fatalf("ark-disk-probe: read ca-file %s: %v", *caFile, err)
+		log.Fatalf("ark-disk-probe: wait ca-file %s: %v", *caFile, err)
 	}
 
 	scanner := &diskprobe.HostScanner{
@@ -65,9 +69,6 @@ func main() {
 		TLSConfig:         srv.TLSConfig(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 
 	go func() {
 		tlsLn := tls.NewListener(ln, srv.TLSConfig())

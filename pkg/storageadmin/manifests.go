@@ -19,13 +19,15 @@ import (
 )
 
 const (
-	StorageInfraPrefix       = "storage/infra/"
-	StorageClustersPrefix    = "storage/clusters/"
-	LocalPathConfigGitPath   = "storage/infra/backends/local-path-config.yaml"
-	LocalPathPoolGitPath     = "storage/infra/pools/local-path.yaml"
-	ClustersGitKeepPath      = "storage/clusters/.gitkeep"
-	RookCephClusterGitPath   = "storage/clusters/rook-ceph-cluster.yaml"
-	LonghornNodeDisksGitPath = "storage/clusters/longhorn-disks.yaml"
+	StorageInfraPrefix      = "storage/infra/"
+	StorageClustersPrefix   = "storage/clusters/"
+	LocalPathConfigGitPath  = "storage/infra/backends/local-path-config.yaml"
+	LocalPathPoolGitPath    = "storage/infra/pools/local-path.yaml"
+	ClustersGitKeepPath     = "storage/clusters/.gitkeep"
+	RookCephClusterGitPath  = "storage/clusters/rook-ceph-cluster.yaml"
+	LocalPathSetupScript    = "#!/bin/sh\nset -eu\nmkdir -m 0777 -p \"$VOL_DIR\"\n"
+	LocalPathTeardownScript = "#!/bin/sh\nset -eu\nrm -rf \"$VOL_DIR\"\n"
+	LocalPathHelperPodYAML  = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: helper-pod\nspec:\n  priorityClassName: system-node-critical\n  tolerations:\n    - key: node.kubernetes.io/disk-pressure\n      operator: Exists\n      effect: NoSchedule\n  containers:\n    - name: helper-pod\n      image: busybox:1.36\n      imagePullPolicy: IfNotPresent\n"
 )
 
 var (
@@ -207,6 +209,10 @@ func ClaimGitPath(nodeName, stableID string) string {
 	return fmt.Sprintf("storage/infra/claims/%s--%s.yaml", nodeName, hex.EncodeToString(sum[:])[:12])
 }
 
+func LonghornNodeGitPath(nodeName string) string {
+	return "storage/clusters/longhorn-node-" + strings.TrimSpace(nodeName) + ".yaml"
+}
+
 func ValidateAndNormalizeLocalPathEntries(entries []*arkv1.LocalPathNodeEntry) ([]*arkv1.LocalPathNodeEntry, error) {
 	if len(entries) == 0 {
 		return nil, fmt.Errorf("%w: at least one node_path_map entry is required", ErrInvalidLocalPath)
@@ -318,14 +324,22 @@ func validateNFSServerHost(
 	}
 	ips, err := lookupIP(ctx, server)
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: DNS lookup failed for %q: %v", ErrInvalidNFSEndpoint, server, err)
 	}
+	if len(ips) == 0 {
+		return fmt.Errorf("%w: DNS lookup returned zero IP addresses for %q", ErrInvalidNFSEndpoint, server)
+	}
+	checked := 0
 	for _, item := range ips {
 		if addr, ok := netip.AddrFromSlice(item.IP); ok {
+			checked++
 			if err := validateNFSAddr(addr.Unmap(), clusterNodeIPs); err != nil {
 				return err
 			}
 		}
+	}
+	if checked == 0 {
+		return fmt.Errorf("%w: DNS lookup yielded no valid IP addresses for %q", ErrInvalidNFSEndpoint, server)
 	}
 	return nil
 }
@@ -364,7 +378,12 @@ func isAllowedNFSMountOption(opt string) bool {
 	}
 }
 
-func ValidateISCSIConfig(cfg *arkv1.IscsiPoolConfig, clusterNodeIPs []net.IP) error {
+func ValidateISCSIConfig(
+	ctx context.Context,
+	cfg *arkv1.IscsiPoolConfig,
+	clusterNodeIPs []net.IP,
+	lookupIP func(context.Context, string) ([]net.IPAddr, error),
+) error {
 	if cfg == nil {
 		return fmt.Errorf("%w: iscsi configuration is required", ErrInvalidISCSIConfig)
 	}
@@ -380,13 +399,8 @@ func ValidateISCSIConfig(cfg *arkv1.IscsiPoolConfig, clusterNodeIPs []net.IP) er
 	if h, _, err := net.SplitHostPort(portal); err == nil {
 		host = h
 	}
-	if strings.EqualFold(host, "localhost") {
-		return fmt.Errorf("%w: localhost iSCSI portal forbidden", ErrInvalidISCSIConfig)
-	}
-	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-		if err := validateNFSAddr(addr, clusterNodeIPs); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidISCSIConfig, err)
-		}
+	if err := validateNFSServerHost(ctx, host, clusterNodeIPs, lookupIP); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidISCSIConfig, err)
 	}
 	fsType := strings.TrimSpace(cfg.FsType)
 	if fsType != "" && fsType != "ext4" && fsType != "xfs" {
@@ -396,6 +410,10 @@ func ValidateISCSIConfig(cfg *arkv1.IscsiPoolConfig, clusterNodeIPs []net.IP) er
 }
 
 func RenderLocalPathConfigYAML(entries []*arkv1.LocalPathNodeEntry) ([]byte, error) {
+	return RenderLocalPathConfigYAMLPreserving(entries, nil)
+}
+
+func RenderLocalPathConfigYAMLPreserving(entries []*arkv1.LocalPathNodeEntry, existingYAML []byte) ([]byte, error) {
 	norm, err := ValidateAndNormalizeLocalPathEntries(entries)
 	if err != nil {
 		return nil, err
@@ -420,6 +438,26 @@ func RenderLocalPathConfigYAML(entries []*arkv1.LocalPathNodeEntry) ([]byte, err
 	}
 	jsonBuf.WriteString("  ]\n}")
 
+	setup := LocalPathSetupScript
+	teardown := LocalPathTeardownScript
+	helperPod := LocalPathHelperPodYAML
+	if len(existingYAML) > 0 {
+		var prev map[string]any
+		if yaml.Unmarshal(existingYAML, &prev) == nil {
+			if data, ok := prev["data"].(map[string]any); ok {
+				if v, _ := data["setup"].(string); strings.TrimSpace(v) != "" {
+					setup = v
+				}
+				if v, _ := data["teardown"].(string); strings.TrimSpace(v) != "" {
+					teardown = v
+				}
+				if v, _ := data["helperPod.yaml"].(string); strings.TrimSpace(v) != "" {
+					helperPod = v
+				}
+			}
+		}
+	}
+
 	doc := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -429,7 +467,10 @@ func RenderLocalPathConfigYAML(entries []*arkv1.LocalPathNodeEntry) ([]byte, err
 			"annotations": map[string]any{AnnotationFluxPrune: "disabled"},
 		},
 		"data": map[string]any{
-			"config.json": jsonBuf.String(),
+			"config.json":    jsonBuf.String(),
+			"setup":          setup,
+			"teardown":       teardown,
+			"helperPod.yaml": helperPod,
 		},
 	}
 	return yaml.Marshal(doc)
@@ -514,7 +555,7 @@ func RenderStorageClassYAML(
 }
 
 func RenderTombstoneYAML(poolName string) ([]byte, error) {
-	vap, binding := BuildPoolFenceObjects(poolName, true)
+	vap, binding := BuildPoolFenceObjects(poolName, true, "")
 	b1, err := yaml.Marshal(vap)
 	if err != nil {
 		return nil, err
@@ -600,6 +641,39 @@ func RenderDiskClaimYAML(
 		},
 	}
 	return yaml.Marshal(doc)
+}
+
+func ValidateTalosSelectorUniqueness(target *arkv1.NodeDisk, liveList []*arkv1.NodeDisk) error {
+	if target == nil {
+		return fmt.Errorf("%w: target disk is required", diskprobe.ErrDiskStableIDUnavailable)
+	}
+	wwn := strings.TrimSpace(target.Wwn)
+	if diskprobe.IsValidHardwareWWN(wwn) {
+		matches := 0
+		for _, d := range liveList {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.Wwn), wwn) {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("%w: WWN selector %q matched %d live disks (must be 1)", diskprobe.ErrDiskStableIDUnavailable, wwn, matches)
+		}
+		return nil
+	}
+	serial := strings.TrimSpace(target.Serial)
+	if diskprobe.IsValidHardwareSerial(serial) {
+		matches := 0
+		for _, d := range liveList {
+			if d != nil && strings.EqualFold(strings.TrimSpace(d.Serial), serial) {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("%w: serial selector %q matched %d live disks (must be 1)", diskprobe.ErrDiskStableIDUnavailable, serial, matches)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: disk lacks verified WWN or unique hardware serial", diskprobe.ErrDiskStableIDUnavailable)
 }
 
 func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn, serial string) (yamlText string, talosctlCmd string, mountPath string, err error) {
@@ -748,26 +822,46 @@ func RenderRookCephBlockPoolYAML(poolName string, singleNode bool) ([]byte, erro
 	return yaml.Marshal(doc)
 }
 
-func RenderLonghornDisksConfigMapYAML(disksByNode map[string][]string) ([]byte, error) {
+func RenderLonghornNodeYAML(nodeName string, mountPaths []string) ([]byte, error) {
+	trimmedNode := strings.TrimSpace(nodeName)
+	if trimmedNode == "" {
+		return nil, fmt.Errorf("%w: node name is required for Longhorn Node", ErrInvalidLocalPath)
+	}
+	sorted := append([]string(nil), mountPaths...)
+	sort.Strings(sorted)
+	disksMap := make(map[string]any, len(sorted))
+	for _, mp := range sorted {
+		clean := path.Clean(strings.TrimSpace(mp))
+		if !diskprobe.IsExactArkMountPath(clean) {
+			return nil, fmt.Errorf("%w: Longhorn disk path %q must be a verified /var/mnt/ark-<id8> mount", ErrInvalidLocalPath, mp)
+		}
+		diskKey := path.Base(clean)
+		disksMap[diskKey] = map[string]any{
+			"allowScheduling":   true,
+			"diskType":          "filesystem",
+			"evictionRequested": false,
+			"path":              clean,
+			"storageReserved":   0,
+			"tags":              []string{},
+		}
+	}
 	doc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
+		"apiVersion": "longhorn.io/v1beta2",
+		"kind":       "Node",
 		"metadata": map[string]any{
-			"name":      "ark-longhorn-node-disks",
-			"namespace": "longhorn-system",
-			"labels":    map[string]any{LabelManagedByArk: "true"},
+			"name":        trimmedNode,
+			"namespace":   "longhorn-system",
+			"labels":      map[string]any{LabelManagedByArk: "true"},
+			"annotations": map[string]any{AnnotationFluxPrune: "disabled"},
 		},
-		"data": encodeNodeDisksMap(disksByNode),
+		"spec": map[string]any{
+			"name":                      trimmedNode,
+			"allowScheduling":           true,
+			"evictionRequested":         false,
+			"instanceManagerCPURequest": 0,
+			"tags":                      []string{},
+			"disks":                     disksMap,
+		},
 	}
 	return yaml.Marshal(doc)
-}
-
-func encodeNodeDisksMap(m map[string][]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for nodeName, paths := range m {
-		sorted := append([]string(nil), paths...)
-		sort.Strings(sorted)
-		out[nodeName] = strings.Join(sorted, ",")
-	}
-	return out
 }

@@ -2,7 +2,9 @@ package storageadmin
 
 import (
 	"bufio"
+	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -56,19 +58,33 @@ func ParseAPIServerMetrics(r io.Reader) (*APIServerMetricsSnapshot, error) {
 		if strings.HasPrefix(line, "#") {
 			fields := strings.Fields(line)
 			if len(fields) >= 3 && fields[1] == "TYPE" {
-				markFamilyObserved(snap, fields[2])
+				markOptionalCounterFamilyDeclared(snap, fields[2])
 			}
 			continue
 		}
+		candName := extractCandidateMetricName(line)
 		name, labels, val, ok := parsePrometheusSampleLine(line)
 		if !ok {
+			if isWatchedMetricFamily(candName) {
+				return nil, fmt.Errorf("malformed prometheus sample for %s", candName)
+			}
 			continue
 		}
-		markFamilyObserved(snap, name)
+		if !isWatchedMetricFamily(name) {
+			continue
+		}
+		if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+			return nil, fmt.Errorf("invalid prometheus value for %s", name)
+		}
 		switch name {
 		case "process_start_time_seconds":
+			if val <= 0 {
+				return nil, fmt.Errorf("invalid process_start_time_seconds value %v", val)
+			}
+			snap.HasProcessStartTime = true
 			snap.ProcessStartTimeSeconds = val
 		case "apiserver_flowcontrol_current_executing_requests":
+			snap.HasFlowControlExecuting = true
 			switch labels["priority_level"] {
 			case "ark-pvc-create":
 				snap.ExecutingArkPVCCreate += val
@@ -76,6 +92,7 @@ func ParseAPIServerMetrics(r io.Reader) (*APIServerMetricsSnapshot, error) {
 				snap.ExecutingExempt += val
 			}
 		case "apiserver_request_terminations_total":
+			snap.HasRequestTerminations = true
 			if isPVCWriteVerb(labels["verb"]) &&
 				labels["group"] == "" &&
 				labels["resource"] == "persistentvolumeclaims" &&
@@ -83,6 +100,7 @@ func ParseAPIServerMetrics(r io.Reader) (*APIServerMetricsSnapshot, error) {
 				snap.IndeterminatePVCWriteTotal += val
 			}
 		case "apiserver_request_total":
+			snap.HasRequestTotal = true
 			if isPVCWriteVerb(labels["verb"]) &&
 				labels["group"] == "" &&
 				labels["version"] == "v1" &&
@@ -105,15 +123,32 @@ func ParseAPIServerMetrics(r io.Reader) (*APIServerMetricsSnapshot, error) {
 	return snap, nil
 }
 
-func markFamilyObserved(snap *APIServerMetricsSnapshot, name string) {
+func isWatchedMetricFamily(name string) bool {
 	switch name {
-	case "process_start_time_seconds":
-		snap.HasProcessStartTime = true
-	case "apiserver_flowcontrol_current_executing_requests":
-		snap.HasFlowControlExecuting = true
-	case "apiserver_request_total":
-		snap.HasRequestTotal = true
-	case "apiserver_request_terminations_total":
+	case "process_start_time_seconds",
+		"apiserver_flowcontrol_current_executing_requests",
+		"apiserver_request_total",
+		"apiserver_request_terminations_total",
+		"etcd_request_errors_total":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractCandidateMetricName(line string) string {
+	if braceIdx := strings.IndexByte(line, '{'); braceIdx >= 0 {
+		return strings.TrimSpace(line[:braceIdx])
+	}
+	fields := strings.Fields(line)
+	if len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+func markOptionalCounterFamilyDeclared(snap *APIServerMetricsSnapshot, name string) {
+	if name == "apiserver_request_terminations_total" {
 		snap.HasRequestTerminations = true
 	}
 }
@@ -141,25 +176,51 @@ func parsePrometheusSampleLine(line string) (string, map[string]string, float64,
 		rest = strings.TrimSpace(line[endBrace+1:])
 	} else {
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		if len(fields) < 2 || len(fields) > 3 {
 			return "", nil, 0, false
 		}
 		name = fields[0]
-		rest = fields[1]
+		rest = strings.Join(fields[1:], " ")
 	}
-	if name == "" || rest == "" {
+	if !isValidMetricIdent(name) || rest == "" {
 		return "", nil, 0, false
 	}
 	valFields := strings.Fields(rest)
-	if len(valFields) == 0 {
+	if len(valFields) == 0 || len(valFields) > 2 {
 		return "", nil, 0, false
 	}
 	val, err := strconv.ParseFloat(valFields[0], 64)
 	if err != nil {
 		return "", nil, 0, false
 	}
-	labels := parsePrometheusLabels(labelBody)
+	if len(valFields) == 2 {
+		if _, tsErr := strconv.ParseInt(valFields[1], 10, 64); tsErr != nil {
+			return "", nil, 0, false
+		}
+	}
+	labels, ok := parsePrometheusLabels(labelBody)
+	if !ok {
+		return "", nil, 0, false
+	}
 	return name, labels, val, true
+}
+
+func isValidMetricIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func findClosingBrace(s string, start int) int {
@@ -186,12 +247,12 @@ func findClosingBrace(s string, start int) int {
 	return -1
 }
 
-func parsePrometheusLabels(raw string) map[string]string {
+func parsePrometheusLabels(raw string) (map[string]string, bool) {
 	out := make(map[string]string)
 	i := 0
 	n := len(raw)
 	for i < n {
-		for i < n && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\t') {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
 			i++
 		}
 		if i >= n {
@@ -199,16 +260,23 @@ func parsePrometheusLabels(raw string) map[string]string {
 		}
 		eq := strings.IndexByte(raw[i:], '=')
 		if eq <= 0 {
-			break
+			return nil, false
 		}
 		key := strings.TrimSpace(raw[i : i+eq])
+		if !isValidMetricIdent(key) {
+			return nil, false
+		}
 		i += eq + 1
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
 		if i >= n || raw[i] != '"' {
-			break
+			return nil, false
 		}
 		i++
 		var val strings.Builder
 		escaped := false
+		closed := false
 		for i < n {
 			c := raw[i]
 			i++
@@ -229,11 +297,24 @@ func parsePrometheusLabels(raw string) map[string]string {
 				continue
 			}
 			if c == '"' {
+				closed = true
 				break
 			}
 			val.WriteByte(c)
 		}
+		if !closed {
+			return nil, false
+		}
 		out[key] = val.String()
+		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i < n {
+			if raw[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
 	}
-	return out
+	return out, true
 }

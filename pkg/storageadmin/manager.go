@@ -2,6 +2,7 @@ package storageadmin
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var (
@@ -97,35 +99,38 @@ type TraceObserver interface {
 }
 
 type ManagerOptions struct {
-	Store           *cache.Store
-	Engine          *gitengine.Engine
-	FenceClient     FenceClusterClient
-	ProbeClient     ProbeLiveClient
-	TalosClient     TalosApplyClient
-	PostCommit      PostCommitNotifyFunc
-	LegacyStamper   func(ctx context.Context) error
-	LookupIP        func(ctx context.Context, host string) ([]net.IPAddr, error)
-	PollTimeout     time.Duration
-	LiveSCWaitLimit time.Duration
-	SingleNode      bool
-	Trace           TraceObserver
+	Store            *cache.Store
+	Engine           *gitengine.Engine
+	FenceClient      FenceClusterClient
+	ProbeClient      ProbeLiveClient
+	TalosClient      TalosApplyClient
+	PostCommit       PostCommitNotifyFunc
+	LegacyStamper    func(ctx context.Context) error
+	LookupIP         func(ctx context.Context, host string) ([]net.IPAddr, error)
+	PollTimeout      time.Duration
+	LiveSCWaitLimit  time.Duration
+	OrphanFenceGrace time.Duration
+	SingleNode       bool
+	Trace            TraceObserver
 }
 
 type Manager struct {
-	mu              sync.Mutex
-	invMu           sync.RWMutex
-	store           *cache.Store
-	engine          *gitengine.Engine
-	fenceClient     FenceClusterClient
-	probeClient     ProbeLiveClient
-	talosClient     TalosApplyClient
-	postCommit      PostCommitNotifyFunc
-	legacyStamper   func(ctx context.Context) error
-	lookupIP        func(ctx context.Context, host string) ([]net.IPAddr, error)
-	pollTimeout     time.Duration
-	liveSCWaitLimit time.Duration
-	singleNode      bool
-	trace           TraceObserver
+	mu               sync.Mutex
+	invMu            sync.RWMutex
+	instanceID       string
+	store            *cache.Store
+	engine           *gitengine.Engine
+	fenceClient      FenceClusterClient
+	probeClient      ProbeLiveClient
+	talosClient      TalosApplyClient
+	postCommit       PostCommitNotifyFunc
+	legacyStamper    func(ctx context.Context) error
+	lookupIP         func(ctx context.Context, host string) ([]net.IPAddr, error)
+	pollTimeout      time.Duration
+	liveSCWaitLimit  time.Duration
+	orphanFenceGrace time.Duration
+	singleNode       bool
+	trace            TraceObserver
 
 	disksByNode    map[string][]*arkv1.NodeDisk
 	probeEndpoints map[string]VerifiedProbeEndpoint
@@ -166,6 +171,14 @@ type parsedClaimDoc struct {
 	ClaimPhase        arkv1.DiskClaimPhase
 }
 
+func newManagerInstanceID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(raw[:])
+}
+
 func NewManager(opts ManagerOptions) *Manager {
 	pollTimeout := opts.PollTimeout
 	if pollTimeout <= 0 {
@@ -175,22 +188,28 @@ func NewManager(opts ManagerOptions) *Manager {
 	if scWait <= 0 {
 		scWait = 2 * time.Second
 	}
+	orphanGrace := opts.OrphanFenceGrace
+	if orphanGrace <= 0 {
+		orphanGrace = 5 * time.Minute
+	}
 	return &Manager{
-		store:           opts.Store,
-		engine:          opts.Engine,
-		fenceClient:     opts.FenceClient,
-		probeClient:     opts.ProbeClient,
-		talosClient:     opts.TalosClient,
-		postCommit:      opts.PostCommit,
-		legacyStamper:   opts.LegacyStamper,
-		lookupIP:        opts.LookupIP,
-		pollTimeout:     pollTimeout,
-		liveSCWaitLimit: scWait,
-		singleNode:      opts.SingleNode,
-		trace:           opts.Trace,
-		disksByNode:     make(map[string][]*arkv1.NodeDisk),
-		probeEndpoints:  make(map[string]VerifiedProbeEndpoint),
-		lastGenByNode:   make(map[string]uint64),
+		instanceID:       newManagerInstanceID(),
+		store:            opts.Store,
+		engine:           opts.Engine,
+		fenceClient:      opts.FenceClient,
+		probeClient:      opts.ProbeClient,
+		talosClient:      opts.TalosClient,
+		postCommit:       opts.PostCommit,
+		legacyStamper:    opts.LegacyStamper,
+		lookupIP:         opts.LookupIP,
+		pollTimeout:      pollTimeout,
+		liveSCWaitLimit:  scWait,
+		orphanFenceGrace: orphanGrace,
+		singleNode:       opts.SingleNode,
+		trace:            opts.Trace,
+		disksByNode:      make(map[string][]*arkv1.NodeDisk),
+		probeEndpoints:   make(map[string]VerifiedProbeEndpoint),
+		lastGenByNode:    make(map[string]uint64),
 		backendStates: map[string]backendRuntimeState{
 			"local-path": {
 				Status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY,
@@ -299,7 +318,12 @@ func (m *Manager) reconcileOrphanCreateFencesLocked(ctx context.Context) error {
 		}
 		_, activeInGit := files[PoolGitPath(f.PoolName)]
 		if !activeInGit {
-			if err := m.fenceClient.DeletePoolFence(ctx, f.PoolName); err != nil {
+			isOwnedOrLegacy := f.Owner == "" || f.Owner == m.instanceID
+			isExpired := !f.CreationTimestamp.IsZero() && time.Since(f.CreationTimestamp) >= m.orphanFenceGrace
+			if !isOwnedOrLegacy && !isExpired {
+				continue
+			}
+			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, f.UID); err != nil {
 				return err
 			}
 			continue
@@ -309,7 +333,7 @@ func (m *Manager) reconcileOrphanCreateFencesLocked(ctx context.Context) error {
 			return err
 		}
 		if exists {
-			if err := m.fenceClient.DeletePoolFence(ctx, f.PoolName); err != nil {
+			if err := m.fenceClient.DeletePoolFenceIfUID(ctx, f.PoolName, f.UID); err != nil {
 				return err
 			}
 			if m.trace != nil {
@@ -617,7 +641,25 @@ func (m *Manager) SetStorageBackendEnabled(
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if !req.Enabled {
+				for _, p := range parseAllPoolsFromFiles(cur) {
+					if p.BackendID == spec.ID {
+						return nil, fmt.Errorf("%w: backend %s still owns pool %s", ErrBackendHasActivePools, spec.ID, p.Name)
+					}
+				}
+				for _, c := range parseAllClaimsFromFiles(cur) {
+					if (spec.ID == "longhorn" && c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN) ||
+						(spec.ID == "rook-ceph" && c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH) {
+						return nil, fmt.Errorf("%w: backend %s still has claimed HCI disk %s", ErrBackendHasClaimedDisks, spec.ID, c.StableID)
+					}
+				}
+				if spec.ID == "rook-ceph" {
+					if _, hasCluster := cur[RookCephClusterGitPath]; hasCluster {
+						return nil, fmt.Errorf("%w: CephCluster still exists in state.git", ErrBackendHasClaimedDisks)
+					}
+				}
+			}
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{{Path: BackendGitPath(spec.ID), Content: hrBytes}},
 				Actions: []*arkv1.ActionItem{{
@@ -683,6 +725,9 @@ func (m *Manager) CreateStoragePool(
 	if !ok {
 		return nil, fmt.Errorf("%w: unsupported storage backend kind %v", ErrInvalidStorageArg, req.BackendKind)
 	}
+	if req.SetDefault {
+		return nil, fmt.Errorf("%w: newly created pool %q cannot become default before backend and live StorageClass are ready", ErrBackendNotReady, poolName)
+	}
 	files, err := m.engine.CurrentTreeFiles()
 	if err != nil {
 		return nil, err
@@ -706,9 +751,10 @@ func (m *Manager) CreateStoragePool(
 	clusterNodeIPs := m.clusterNodeIPs()
 	var poolParams map[string]string
 	var mountOpts []string
-	var extraOps []gitengine.BundleOp
+	var localPathMap []*arkv1.LocalPathNodeEntry
 	var createdSecretName string
 	var createdSecretNS string
+	var createdSecretUID types.UID
 
 	switch req.BackendKind {
 	case arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS:
@@ -722,7 +768,7 @@ func (m *Manager) CreateStoragePool(
 		}
 		mountOpts = nfsCfg.MountOptions
 	case arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_ISCSI:
-		if err := ValidateISCSIConfig(req.Iscsi, clusterNodeIPs); err != nil {
+		if err := ValidateISCSIConfig(ctx, req.Iscsi, clusterNodeIPs, m.lookupIP); err != nil {
 			return nil, err
 		}
 		secName, secData, err := RenderISCSISecretData(poolName, req.Iscsi)
@@ -732,9 +778,11 @@ func (m *Manager) CreateStoragePool(
 		createdSecretName = secName
 		createdSecretNS = "democratic-csi"
 		if m.fenceClient != nil {
-			if err := m.fenceClient.UpsertSecret(ctx, createdSecretNS, createdSecretName, secData); err != nil {
+			secUID, err := m.fenceClient.CreateManagedSecret(ctx, createdSecretNS, createdSecretName, poolName, secData)
+			if err != nil {
 				return nil, err
 			}
+			createdSecretUID = secUID
 		}
 		fsType := strings.TrimSpace(req.Iscsi.FsType)
 		if fsType == "" {
@@ -747,11 +795,10 @@ func (m *Manager) CreateStoragePool(
 		}
 	case arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_LOCAL_PATH:
 		if req.LocalPath != nil && len(req.LocalPath.NodePathMap) > 0 {
-			lpBytes, err := RenderLocalPathConfigYAML(req.LocalPath.NodePathMap)
-			if err != nil {
+			if _, err := ValidateAndNormalizeLocalPathEntries(req.LocalPath.NodePathMap); err != nil {
 				return nil, err
 			}
-			extraOps = append(extraOps, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
+			localPathMap = req.LocalPath.NodePathMap
 		}
 	case arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_LONGHORN:
 		reps := uint32(1)
@@ -777,43 +824,39 @@ func (m *Manager) CreateStoragePool(
 		}
 	}
 
-	if err := m.runPreCreateFenceProtocolLocked(ctx, poolName); err != nil {
-		if createdSecretName != "" && m.fenceClient != nil {
-			_ = m.fenceClient.DeleteSecret(ctx, createdSecretNS, createdSecretName)
+	cleanupSecret := func() {
+		if createdSecretName != "" && createdSecretUID != "" && m.fenceClient != nil {
+			_ = m.fenceClient.DeleteManagedSecretByUID(context.Background(), createdSecretNS, createdSecretName, poolName, createdSecretUID)
 		}
+	}
+
+	fenceUID, err := m.runPreCreateFenceProtocolLocked(ctx, poolName)
+	if err != nil {
+		cleanupSecret()
 		return nil, err
 	}
 
 	scBytes, err := RenderStorageClassYAML(
 		poolName, spec.CSIDriver, spec.ID, req.ReclaimPolicy, "WaitForFirstConsumer",
-		req.SetDefault, false, poolParams, mountOpts,
+		false, false, poolParams, mountOpts,
 	)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName)
+		m.abortCreateFenceLocked(poolName, fenceUID)
+		cleanupSecret()
 		return nil, err
 	}
-	ops := make([]gitengine.BundleOp, 0, len(extraOps)+4)
-	ops = append(ops, extraOps...)
-	ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
-
+	var hrBytes []byte
 	if spec.ID != "local-path" {
-		hrBytes, err := RenderHelmReleaseYAML(spec, true)
+		hrBytes, err = RenderHelmReleaseYAML(spec, true)
 		if err != nil {
-			m.abortCreateFenceLocked(poolName)
+			m.abortCreateFenceLocked(poolName, fenceUID)
+			cleanupSecret()
 			return nil, err
 		}
-		ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(spec.ID), Content: hrBytes})
-	}
-	if req.SetDefault {
-		demoteOps, err := buildDemoteDefaultPoolOps(files, poolName)
-		if err != nil {
-			m.abortCreateFenceLocked(poolName)
-			return nil, err
-		}
-		ops = append(ops, demoteOps...)
 	}
 
 	summary := fmt.Sprintf("Create storage pool %s (%s)", poolName, spec.ID)
+	var preCommitEnabled bool
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
@@ -824,6 +867,24 @@ func (m *Manager) CreateStoragePool(
 			if _, exists := cur[PoolGitPath(poolName)]; exists {
 				return nil, ErrPoolAlreadyExists
 			}
+			if m.fenceClient != nil {
+				if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); err != nil {
+					return nil, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, err)
+				}
+			}
+			ops := make([]gitengine.BundleOp, 0, 4)
+			if len(localPathMap) > 0 {
+				lpBytes, err := RenderLocalPathConfigYAMLPreserving(localPathMap, cur[LocalPathConfigGitPath])
+				if err != nil {
+					return nil, err
+				}
+				ops = append(ops, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
+			}
+			ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
+			if len(hrBytes) > 0 {
+				ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(spec.ID), Content: hrBytes})
+			}
+			preCommitEnabled = isBackendEnabledInFiles(cur, spec.ID)
 			return &gitengine.LeaseCommitResult{
 				Ops: ops,
 				Actions: []*arkv1.ActionItem{{
@@ -836,13 +897,11 @@ func (m *Manager) CreateStoragePool(
 		},
 	)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName)
-		if createdSecretName != "" && m.fenceClient != nil {
-			_ = m.fenceClient.DeleteSecret(context.Background(), createdSecretNS, createdSecretName)
-		}
+		m.abortCreateFenceLocked(poolName, fenceUID)
+		cleanupSecret()
 		return nil, err
 	}
-	if spec.ID != "local-path" && !isBackendEnabledInFiles(files, spec.ID) {
+	if spec.ID != "local-path" && !preCommitEnabled {
 		m.UpdateBackendRuntimeState(spec.ID, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING, "Deploying HelmRelease", 0, 1)
 	}
 	if m.trace != nil {
@@ -851,7 +910,7 @@ func (m *Manager) CreateStoragePool(
 	if m.postCommit != nil && rev != nil {
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
 	}
-	m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName)
+	m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceUID)
 
 	resp, err := m.ListStorageBackends(ctx)
 	if err != nil {
@@ -907,37 +966,25 @@ func (m *Manager) UpdateStoragePool(
 		return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
 	}
 
-	var ops []gitengine.BundleOp
-	if req.LocalPath != nil {
-		if parsed.BackendID != "local-path" {
-			return nil, fmt.Errorf("%w: local_path update requires local-path pool", ErrInvalidStorageArg)
-		}
-		lpBytes, err := RenderLocalPathConfigYAML(req.LocalPath.NodePathMap)
-		if err != nil {
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
-	}
+	var nfsCfg *arkv1.NfsPoolConfig
 	if req.Nfs != nil {
 		if parsed.BackendID != "csi-driver-nfs" {
 			return nil, fmt.Errorf("%w: nfs update requires NFS pool", ErrInvalidStorageArg)
 		}
-		nfsCfg, err := ValidateAndNormalizeNFSConfig(ctx, req.Nfs, m.clusterNodeIPs(), m.lookupIP)
+		nfsCfg, err = ValidateAndNormalizeNFSConfig(ctx, req.Nfs, m.clusterNodeIPs(), m.lookupIP)
 		if err != nil {
 			return nil, err
 		}
-		scBytes, err := RenderStorageClassYAML(
-			poolName, parsed.Provisioner, parsed.BackendID, parsed.ReclaimPolicy, parsed.BindingMode,
-			parsed.DefaultPool, false,
-			map[string]string{"server": nfsCfg.Server, "share": nfsCfg.Share},
-			nfsCfg.MountOptions,
-		)
-		if err != nil {
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
 	}
-	if len(ops) == 0 {
+	if req.LocalPath != nil {
+		if parsed.BackendID != "local-path" {
+			return nil, fmt.Errorf("%w: local_path update requires local-path pool", ErrInvalidStorageArg)
+		}
+		if _, err := ValidateAndNormalizeLocalPathEntries(req.LocalPath.NodePathMap); err != nil {
+			return nil, err
+		}
+	}
+	if req.LocalPath == nil && req.Nfs == nil {
 		return nil, fmt.Errorf("%w: no updatable fields supplied", ErrInvalidStorageArg)
 	}
 
@@ -945,7 +992,38 @@ func (m *Manager) UpdateStoragePool(
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+				return nil, ErrPoolTombstoned
+			}
+			curRaw, exists := cur[PoolGitPath(poolName)]
+			if !exists {
+				return nil, ErrPoolNotFound
+			}
+			curParsed := parsePoolDoc(poolName, curRaw)
+			if curParsed.Draining {
+				return nil, ErrPoolHasActivePVCs
+			}
+			var ops []gitengine.BundleOp
+			if req.LocalPath != nil {
+				lpBytes, err := RenderLocalPathConfigYAMLPreserving(req.LocalPath.NodePathMap, cur[LocalPathConfigGitPath])
+				if err != nil {
+					return nil, err
+				}
+				ops = append(ops, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
+			}
+			if nfsCfg != nil {
+				scBytes, err := RenderStorageClassYAML(
+					poolName, curParsed.Provisioner, curParsed.BackendID, curParsed.ReclaimPolicy, curParsed.BindingMode,
+					curParsed.DefaultPool, false,
+					map[string]string{"server": nfsCfg.Server, "share": nfsCfg.Share},
+					nfsCfg.MountOptions,
+				)
+				if err != nil {
+					return nil, err
+				}
+				ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
+			}
 			return &gitengine.LeaseCommitResult{
 				Ops: ops,
 				Actions: []*arkv1.ActionItem{{
@@ -1029,30 +1107,60 @@ func (m *Manager) DeleteStoragePool(
 			return nil, fmt.Errorf("%w: CephCluster still active for pool %q", ErrBackendHasClaimedDisks, poolName)
 		}
 	}
-	if m.fenceClient != nil {
-		if _, liveSC, err := m.fenceClient.LiveStorageClassExists(ctx, poolName); err == nil && liveSC != nil && liveSC.Default {
-			return nil, fmt.Errorf("%w: live StorageClass %q still marked default", ErrCannotDeleteDefaultPool, poolName)
-		}
-		pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if countPVCsForPool(pvcs, poolName) > 0 {
-			return nil, fmt.Errorf("%w: pool %q still has bound/pending/terminating PVCs", ErrPoolHasActivePVCs, poolName)
-		}
+	if m.fenceClient == nil {
+		return nil, fmt.Errorf("%w: Kubernetes fence client unavailable", ErrPoolQuiescenceUnsupported)
 	}
-
-	drainingSC, err := RenderStorageClassYAML(
-		poolName, parsed.Provisioner, parsed.BackendID, parsed.ReclaimPolicy, parsed.BindingMode,
-		false, true, parsed.Parameters, parsed.MountOptions,
-	)
+	if _, liveSC, err := m.fenceClient.LiveStorageClassExists(ctx, poolName); err == nil && liveSC != nil && liveSC.Default {
+		return nil, fmt.Errorf("%w: live StorageClass %q still marked default", ErrCannotDeleteDefaultPool, poolName)
+	}
+	pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if countPVCsForPool(pvcs, poolName) > 0 {
+		return nil, fmt.Errorf("%w: pool %q still has bound/pending/terminating PVCs", ErrPoolHasActivePVCs, poolName)
+	}
+	baseline, err := m.fenceClient.VerifyQuiescenceScopeAndCaptureBaseline(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	if _, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", fmt.Sprintf("Drain storage pool %s", poolName),
 		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+				return nil, fmt.Errorf("%w: pool %q already tombstoned", ErrPoolTombstoned, poolName)
+			}
+			curRaw, exists := cur[PoolGitPath(poolName)]
+			if !exists {
+				return nil, fmt.Errorf("%w: pool %q not found", ErrPoolNotFound, poolName)
+			}
+			curParsed := parsePoolDoc(poolName, curRaw)
+			if curParsed.DefaultPool {
+				return nil, fmt.Errorf("%w: switch default pool before deleting %q", ErrCannotDeleteDefaultPool, poolName)
+			}
+			if curParsed.Draining {
+				return nil, fmt.Errorf("%w: pool %q is already draining", ErrPoolHasActivePVCs, poolName)
+			}
+			for _, c := range parseAllClaimsFromFiles(cur) {
+				if c.PoolName == poolName {
+					return nil, fmt.Errorf("%w: pool %q still owns HCI disk claim %s", ErrBackendHasClaimedDisks, poolName, c.StableID)
+				}
+			}
+			if curParsed.BackendID == "rook-ceph" {
+				if _, hasCluster := cur[RookCephClusterGitPath]; hasCluster {
+					return nil, fmt.Errorf("%w: CephCluster still active for pool %q", ErrBackendHasClaimedDisks, poolName)
+				}
+			}
+			drainingSC, rErr := RenderStorageClassYAML(
+				poolName, curParsed.Provisioner, curParsed.BackendID, curParsed.ReclaimPolicy, curParsed.BindingMode,
+				false, true, curParsed.Parameters, curParsed.MountOptions,
+			)
+			if rErr != nil {
+				return nil, rErr
+			}
+			parsed = curParsed
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{{Path: PoolGitPath(poolName), Content: drainingSC}},
 			}, nil
@@ -1067,26 +1175,27 @@ func (m *Manager) DeleteStoragePool(
 	}
 
 	cb := m.quiescenceCallbacks(poolName)
-	if err := ActivateAndVerifyPoolFenceQuiescence(ctx, m.fenceClient, poolName, m.pollTimeout, true, cb); err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+	tombFenceUID, err := activateAndVerifyPoolFenceWithBaseline(ctx, m.fenceClient, baseline, poolName, m.pollTimeout, true, m.instanceID, cb)
+	if err != nil {
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, err
 	}
 
 	if err := m.fenceClient.DeleteLiveStorageClass(ctx, poolName); err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, err
 	}
 	if m.trace != nil {
 		m.trace.OnFenceLiveSC(poolName)
 	}
 
-	pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
+	pvcs, err = m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, err
 	}
 	if countPVCsForPool(pvcs, poolName) > 0 {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, fmt.Errorf("%w: external PVC admitted before fence quiescence on %q", ErrPoolHasActivePVCs, poolName)
 	}
 	if m.trace != nil {
@@ -1095,14 +1204,43 @@ func (m *Manager) DeleteStoragePool(
 
 	tombYAML, err := RenderTombstoneYAML(poolName)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, err
 	}
 	delSummary := fmt.Sprintf("Delete storage pool %s and record permanent tombstone", poolName)
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", delSummary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+				return nil, ErrPoolTombstoned
+			}
+			curRaw, exists := cur[PoolGitPath(poolName)]
+			if !exists {
+				return nil, ErrPoolNotFound
+			}
+			curParsed := parsePoolDoc(poolName, curRaw)
+			if curParsed.DefaultPool {
+				return nil, ErrCannotDeleteDefaultPool
+			}
+			if !curParsed.Draining {
+				return nil, fmt.Errorf("%w: pool %q is no longer draining", ErrPoolHasActivePVCs, poolName)
+			}
+			if tombFenceUID != "" {
+				if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, tombFenceUID); err != nil {
+					return nil, fmt.Errorf("%w: tombstone fence lost (%v)", ErrAPIServerFencePropagation, err)
+				}
+			}
+			for _, c := range parseAllClaimsFromFiles(cur) {
+				if c.PoolName == poolName {
+					return nil, ErrBackendHasClaimedDisks
+				}
+			}
+			if curParsed.BackendID == "rook-ceph" {
+				if _, hasCluster := cur[RookCephClusterGitPath]; hasCluster {
+					return nil, fmt.Errorf("%w: CephCluster still active for pool %q", ErrBackendHasClaimedDisks, poolName)
+				}
+			}
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{
 					{Path: PoolGitPath(poolName), Delete: true},
@@ -1118,12 +1256,12 @@ func (m *Manager) DeleteStoragePool(
 		},
 	)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed)
+		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceUID)
 		return nil, err
 	}
 	if parsed.BackendID == "democratic-csi" {
 		if secName := parsed.Parameters["existingConfigSecret"]; secName != "" {
-			_ = m.fenceClient.DeleteSecret(ctx, "democratic-csi", secName)
+			_ = m.fenceClient.DeleteManagedSecretByUID(ctx, "democratic-csi", secName, poolName, "")
 		}
 	}
 	if m.trace != nil {
@@ -1134,6 +1272,55 @@ func (m *Manager) DeleteStoragePool(
 	}
 	m.emitBackendEvent(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, nil, poolName)
 	return &arkv1.DeleteStoragePoolResponse{Receipt: receiptFromCommit(ev, rev)}, nil
+}
+
+func (m *Manager) verifyPoolReadyForDefault(ctx context.Context, cur map[string][]byte, target parsedPoolDoc) error {
+	if target.Draining {
+		return fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, target.Name)
+	}
+	if m.fenceClient != nil {
+		exists, _, err := m.fenceClient.LiveStorageClassExists(ctx, target.Name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: live StorageClass %q does not exist yet", ErrBackendNotReady, target.Name)
+		}
+	}
+	m.invMu.RLock()
+	rt := m.backendStates[target.BackendID]
+	m.invMu.RUnlock()
+	if rt.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
+		return fmt.Errorf("%w: backend %s is %s (must be READY)", ErrBackendNotReady, target.BackendID, rt.Status.String())
+	}
+	switch target.BackendID {
+	case "longhorn":
+		hasReadyDisk := false
+		for _, c := range parseAllClaimsFromFiles(cur) {
+			if c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN && c.ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+				hasReadyDisk = true
+				break
+			}
+		}
+		if !hasReadyDisk {
+			return fmt.Errorf("%w: Longhorn requires at least one READY mounted disk before becoming default", ErrBackendNotReady)
+		}
+		if m.fenceClient != nil {
+			if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "longhorn"); err != nil {
+				return err
+			}
+		}
+	case "rook-ceph":
+		if _, hasCluster := cur[RookCephClusterGitPath]; !hasCluster {
+			return fmt.Errorf("%w: CephCluster/rook-ceph not configured in state.git", ErrBackendNotReady)
+		}
+		if m.fenceClient != nil {
+			if err := m.fenceClient.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *Manager) SetDefaultStoragePool(
@@ -1148,47 +1335,35 @@ func (m *Manager) SetDefaultStoragePool(
 		return nil, fmt.Errorf("%w: pool name is required", ErrInvalidStorageArg)
 	}
 	poolName := strings.TrimSpace(req.Name)
-	files, err := m.engine.CurrentTreeFiles()
-	if err != nil {
-		return nil, err
-	}
-	if _, tomb := files[TombstoneGitPath(poolName)]; tomb {
-		return nil, fmt.Errorf("%w: pool %q is tombstoned", ErrPoolTombstoned, poolName)
-	}
-	raw, exists := files[PoolGitPath(poolName)]
-	if !exists {
-		return nil, fmt.Errorf("%w: pool %q not found", ErrPoolNotFound, poolName)
-	}
-	target := parsePoolDoc(poolName, raw)
-	if target.Draining {
-		return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
-	}
-
-	m.invMu.RLock()
-	rt := m.backendStates[target.BackendID]
-	m.invMu.RUnlock()
-	if rt.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
-		return nil, fmt.Errorf("%w: backend %s is %s (must be READY)", ErrBackendNotReady, target.BackendID, rt.Status.String())
-	}
-
-	ops, err := buildDemoteDefaultPoolOps(files, poolName)
-	if err != nil {
-		return nil, err
-	}
-	promoteBytes, err := RenderStorageClassYAML(
-		target.Name, target.Provisioner, target.BackendID, target.ReclaimPolicy, target.BindingMode,
-		true, false, target.Parameters, target.MountOptions,
-	)
-	if err != nil {
-		return nil, err
-	}
-	ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: promoteBytes})
 
 	summary := fmt.Sprintf("Set default storage pool to %s", poolName)
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+				return nil, fmt.Errorf("%w: pool %q is tombstoned", ErrPoolTombstoned, poolName)
+			}
+			raw, exists := cur[PoolGitPath(poolName)]
+			if !exists {
+				return nil, fmt.Errorf("%w: pool %q not found", ErrPoolNotFound, poolName)
+			}
+			target := parsePoolDoc(poolName, raw)
+			if err := m.verifyPoolReadyForDefault(ctx, cur, target); err != nil {
+				return nil, err
+			}
+			ops, err := buildDemoteDefaultPoolOps(cur, poolName)
+			if err != nil {
+				return nil, err
+			}
+			promoteBytes, err := RenderStorageClassYAML(
+				target.Name, target.Provisioner, target.BackendID, target.ReclaimPolicy, target.BindingMode,
+				true, false, target.Parameters, target.MountOptions,
+			)
+			if err != nil {
+				return nil, err
+			}
+			ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: promoteBytes})
 			return &gitengine.LeaseCommitResult{
 				Ops: ops,
 				Actions: []*arkv1.ActionItem{{
@@ -1323,6 +1498,90 @@ func (m *Manager) ReportNodeDisks(
 	}, nil
 }
 
+func backendSpecForHCITarget(target arkv1.HciProvisionTarget) (BackendSpec, bool) {
+	switch target {
+	case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH:
+		return BackendSpecByID("local-path")
+	case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN:
+		return BackendSpecByID("longhorn")
+	case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH:
+		return BackendSpecByID("rook-ceph")
+	default:
+		return BackendSpec{}, false
+	}
+}
+
+func buildHCIPoolStorageClassBytes(
+	poolName string,
+	target arkv1.HciProvisionTarget,
+	targetBackend BackendSpec,
+	singleNode, isDefault bool,
+) ([]byte, error) {
+	params := map[string]string{}
+	if target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN {
+		reps := "1"
+		if !singleNode {
+			reps = "3"
+		}
+		params["numberOfReplicas"] = reps
+	} else if target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH {
+		params["pool"] = poolName
+		params["imageFormat"] = "2"
+		params["imageFeatures"] = "layering"
+	}
+	return RenderStorageClassYAML(
+		poolName, targetBackend.CSIDriver, targetBackend.ID, "Delete", "WaitForFirstConsumer",
+		isDefault, false, params, nil,
+	)
+}
+
+func (m *Manager) validateProvisionPoolInTreeLocked(
+	ctx context.Context,
+	cur map[string][]byte,
+	poolName string,
+	targetBackend BackendSpec,
+	claimKey string,
+	setDefault bool,
+	createdFence bool,
+	fenceUID types.UID,
+) (poolExists bool, existingPool parsedPoolDoc, err error) {
+	if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+		return false, parsedPoolDoc{}, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
+	}
+	claims := parseAllClaimsFromFiles(cur)
+	if _, already := claims[claimKey]; already {
+		return false, parsedPoolDoc{}, fmt.Errorf("%w: disk already claimed", ErrDiskAlreadyClaimed)
+	}
+	raw, exists := cur[PoolGitPath(poolName)]
+	if exists {
+		if createdFence {
+			return true, parsedPoolDoc{}, fmt.Errorf("%w: pool %q created concurrently", ErrPoolAlreadyExists, poolName)
+		}
+		parsed := parsePoolDoc(poolName, raw)
+		if parsed.BackendID != targetBackend.ID {
+			return true, parsed, fmt.Errorf("%w: pool %q belongs to backend %s, incompatible with %s", ErrInvalidStorageArg, poolName, parsed.BackendID, targetBackend.ID)
+		}
+		if parsed.Draining {
+			return true, parsed, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
+		}
+		if setDefault {
+			if err := m.verifyPoolReadyForDefault(ctx, cur, parsed); err != nil {
+				return true, parsed, err
+			}
+		}
+		return true, parsed, nil
+	}
+	if setDefault {
+		return false, parsedPoolDoc{}, fmt.Errorf("%w: newly created pool %q cannot become default before backend and live StorageClass are ready", ErrBackendNotReady, poolName)
+	}
+	if createdFence && m.fenceClient != nil {
+		if err := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); err != nil {
+			return false, parsedPoolDoc{}, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, err)
+		}
+	}
+	return false, parsedPoolDoc{}, nil
+}
+
 func (m *Manager) ProvisionNodeDisk(
 	ctx context.Context,
 	actor, sourceIP string,
@@ -1339,9 +1598,8 @@ func (m *Manager) ProvisionNodeDisk(
 	if err := ValidatePoolName(poolName); err != nil {
 		return nil, err
 	}
-	if req.Target != arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH &&
-		req.Target != arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN &&
-		req.Target != arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH {
+	targetBackend, ok := backendSpecForHCITarget(req.Target)
+	if !ok {
 		return nil, fmt.Errorf("%w: unsupported target %v", ErrInvalidStorageArg, req.Target)
 	}
 	if err := diskprobe.ValidateHardwareStableID(req.StableId); err != nil {
@@ -1361,118 +1619,74 @@ func (m *Manager) ProvisionNodeDisk(
 		return nil, fmt.Errorf("%w: disk %s on %s is already claimed", ErrDiskAlreadyClaimed, req.StableId, nodeName)
 	}
 
-	liveDisk, err := m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
+	if poolRaw, poolExistsPre := files[PoolGitPath(poolName)]; poolExistsPre {
+		prePool := parsePoolDoc(poolName, poolRaw)
+		if prePool.BackendID != targetBackend.ID {
+			return nil, fmt.Errorf("%w: pool %q belongs to backend %s, incompatible with %s", ErrInvalidStorageArg, poolName, prePool.BackendID, targetBackend.ID)
+		}
+		if prePool.Draining {
+			return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
+		}
+		if req.SetDefault {
+			if err := m.verifyPoolReadyForDefault(ctx, files, prePool); err != nil {
+				return nil, err
+			}
+		}
+	} else if req.SetDefault {
+		return nil, fmt.Errorf("%w: newly created pool %q cannot become default before backend and live StorageClass are ready", ErrBackendNotReady, poolName)
+	}
+
+	liveDisk, liveList, err := m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
 	if err != nil {
 		return nil, err
+	}
+	isTalosTarget := req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH ||
+		req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN
+	if isTalosTarget {
+		if err := ValidateTalosSelectorUniqueness(liveDisk, liveList); err != nil {
+			return nil, err
+		}
 	}
 
 	_, poolExists := files[PoolGitPath(poolName)]
 	createdFence := false
+	var fenceUID types.UID
 	if !poolExists {
-		if err := m.runPreCreateFenceProtocolLocked(ctx, poolName); err != nil {
+		fenceUID, err = m.runPreCreateFenceProtocolLocked(ctx, poolName)
+		if err != nil {
 			return nil, err
 		}
 		createdFence = true
-		liveDisk, err = m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
+		liveDisk, liveList, err = m.liveVerifyFreeDisk(ctx, nodeName, req.StableId, req.ExpectedSizeBytes)
 		if err != nil {
-			m.abortCreateFenceLocked(poolName)
+			m.abortCreateFenceLocked(poolName, fenceUID)
 			return nil, err
+		}
+		if isTalosTarget {
+			if err := ValidateTalosSelectorUniqueness(liveDisk, liveList); err != nil {
+				m.abortCreateFenceLocked(poolName, fenceUID)
+				return nil, err
+			}
 		}
 	}
 
-	var ops []gitengine.BundleOp
-	var targetBackend BackendSpec
 	var talosPatchApplied bool
 	var guidedYAML, guidedCmd string
 	claimPhase := arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING
 	mountPath := ""
+	autoTalos := isTalosTarget && m.talosClient != nil && m.talosClient.Configured()
 
-	switch req.Target {
-	case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH, arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN:
-		if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH {
-			targetBackend, _ = BackendSpecByID("local-path")
-		} else {
-			targetBackend, _ = BackendSpecByID("longhorn")
-		}
+	if isTalosTarget {
 		guidedYAML, guidedCmd, mountPath, err = RenderTalosUserVolumePatch(nodeName, liveDisk.StableId, liveDisk.SizeBytes, liveDisk.Wwn, liveDisk.Serial)
 		if err != nil {
 			if createdFence {
-				m.abortCreateFenceLocked(poolName)
+				m.abortCreateFenceLocked(poolName, fenceUID)
 			}
 			return nil, err
 		}
-		if m.talosClient != nil && m.talosClient.Configured() {
-			if err := m.talosClient.ApplyConfigurationNoReboot(ctx, nodeName, guidedYAML); err != nil {
-				if createdFence {
-					m.abortCreateFenceLocked(poolName)
-				}
-				return nil, fmt.Errorf("%w: %v", ErrTalosPatchFailed, err)
-			}
-			talosPatchApplied = true
-		} else {
+		if !autoTalos {
 			claimPhase = arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT
 		}
-		if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN {
-			hrBytes, err := RenderHelmReleaseYAML(targetBackend, true)
-			if err != nil {
-				if createdFence {
-					m.abortCreateFenceLocked(poolName)
-				}
-				return nil, err
-			}
-			ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
-			lhMap := parseLonghornDisksFromFiles(files)
-			lhMap[nodeName] = appendUniqueString(lhMap[nodeName], mountPath)
-			lhBytes, err := RenderLonghornDisksConfigMapYAML(lhMap)
-			if err != nil {
-				if createdFence {
-					m.abortCreateFenceLocked(poolName)
-				}
-				return nil, err
-			}
-			ops = append(ops, gitengine.BundleOp{Path: LonghornNodeDisksGitPath, Content: lhBytes})
-		} else {
-			lpEntries := appendNodePathToLocalPath(parseLocalPathMapFromFiles(files), nodeName, mountPath)
-			lpBytes, err := RenderLocalPathConfigYAML(lpEntries)
-			if err != nil {
-				if createdFence {
-					m.abortCreateFenceLocked(poolName)
-				}
-				return nil, err
-			}
-			ops = append(ops, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
-		}
-	case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH:
-		targetBackend, _ = BackendSpecByID("rook-ceph")
-		hrBytes, err := RenderHelmReleaseYAML(targetBackend, true)
-		if err != nil {
-			if createdFence {
-				m.abortCreateFenceLocked(poolName)
-			}
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
-
-		cephDevs := parseRookCephDevicesFromFiles(files)
-		cephDevs[nodeName] = appendUniqueString(cephDevs[nodeName], liveDisk.StableId)
-		singleNode := m.isSingleNodeCluster()
-		clusterBytes, err := RenderRookCephClusterYAML(cephDevs, singleNode)
-		if err != nil {
-			if createdFence {
-				m.abortCreateFenceLocked(poolName)
-			}
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: RookCephClusterGitPath, Content: clusterBytes})
-
-		poolCRBytes, err := RenderRookCephBlockPoolYAML(poolName, singleNode)
-		if err != nil {
-			if createdFence {
-				m.abortCreateFenceLocked(poolName)
-			}
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: "storage/clusters/rook-ceph-pool-" + poolName + ".yaml", Content: poolCRBytes})
 	}
 
 	claimBytes, err := RenderDiskClaimYAML(
@@ -1481,70 +1695,218 @@ func (m *Manager) ProvisionNodeDisk(
 	)
 	if err != nil {
 		if createdFence {
-			m.abortCreateFenceLocked(poolName)
+			m.abortCreateFenceLocked(poolName, fenceUID)
 		}
 		return nil, err
-	}
-	ops = append(ops, gitengine.BundleOp{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: claimBytes})
-
-	if !poolExists {
-		params := map[string]string{}
-		if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN {
-			reps := "1"
-			if !m.isSingleNodeCluster() {
-				reps = "3"
-			}
-			params["numberOfReplicas"] = reps
-		} else if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH {
-			params["pool"] = poolName
-			params["imageFormat"] = "2"
-			params["imageFeatures"] = "layering"
-		}
-		scBytes, err := RenderStorageClassYAML(
-			poolName, targetBackend.CSIDriver, targetBackend.ID, "Delete", "WaitForFirstConsumer",
-			req.SetDefault, false, params, nil,
-		)
-		if err != nil {
-			if createdFence {
-				m.abortCreateFenceLocked(poolName)
-			}
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
-		if req.SetDefault {
-			demoteOps, err := buildDemoteDefaultPoolOps(files, poolName)
-			if err != nil {
-				if createdFence {
-					m.abortCreateFenceLocked(poolName)
-				}
-				return nil, err
-			}
-			ops = append(ops, demoteOps...)
-		}
 	}
 
 	summary := fmt.Sprintf("Provision HCI disk %s on %s for %s (%s)", liveDisk.DevPath, nodeName, poolName, req.Target.String())
-	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
-		ctx, actor, sourceIP, "system", "", summary,
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
-			return &gitengine.LeaseCommitResult{
-				Ops: ops,
-				Actions: []*arkv1.ActionItem{{
-					ActionType: arkv1.ActionType_ACTION_TYPE_PROVISION_NODE_DISK,
-					TargetKind: "NodeDisk",
-					TargetName: nodeName + ":" + liveDisk.DevPath,
-					Summary:    summary,
-				}},
-			}, nil
-		},
-	)
-	if err != nil {
-		if createdFence {
-			m.abortCreateFenceLocked(poolName)
+	var ev *arkv1.ActivityEvent
+	var rev *arkv1.RevisionRef
+
+	if autoTalos {
+		ev, rev, _, err = m.engine.CommitWithLeaseCheck(
+			ctx, actor, sourceIP, "system", "", summary+" (reserve claim)",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				if _, _, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceUID); vErr != nil {
+					return nil, vErr
+				}
+				return &gitengine.LeaseCommitResult{
+					Ops: []gitengine.BundleOp{{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: claimBytes}},
+					Actions: []*arkv1.ActionItem{{
+						ActionType: arkv1.ActionType_ACTION_TYPE_PROVISION_NODE_DISK,
+						TargetKind: "NodeDisk",
+						TargetName: nodeName + ":" + liveDisk.DevPath,
+						Summary:    summary,
+					}},
+				}, nil
+			},
+		)
+		if err != nil {
+			if createdFence {
+				m.abortCreateFenceLocked(poolName, fenceUID)
+			}
+			return nil, err
 		}
-		return nil, err
+
+		if tErr := m.talosClient.ApplyConfigurationNoReboot(ctx, nodeName, guidedYAML); tErr != nil {
+			if degBytes, dErr := RenderDiskClaimYAML(
+				nodeName, liveDisk.StableId, liveDisk.Wwn, liveDisk.Serial,
+				liveDisk.SizeBytes, req.Target, poolName, mountPath, arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_DEGRADED,
+			); dErr == nil {
+				_, _, _, _ = m.engine.CommitWithLeaseCheck(
+					context.Background(), actor, sourceIP, "system", "",
+					fmt.Sprintf("Mark disk claim %s degraded after Talos patch failure", liveDisk.StableId),
+					arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, tErr.Error(), nil, nil,
+					func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+						if _, ok := cur[ClaimGitPath(nodeName, liveDisk.StableId)]; !ok {
+							return &gitengine.LeaseCommitResult{}, nil
+						}
+						return &gitengine.LeaseCommitResult{
+							Ops: []gitengine.BundleOp{{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: degBytes}},
+						}, nil
+					},
+				)
+			}
+			if createdFence {
+				m.abortCreateFenceLocked(poolName, fenceUID)
+			}
+			return nil, fmt.Errorf("%w: %v", ErrTalosPatchFailed, tErr)
+		}
+		talosPatchApplied = true
+
+		needPoolCommit := req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN || createdFence || req.SetDefault
+		if needPoolCommit {
+			ev2, rev2, _, cErr := m.engine.CommitWithLeaseCheck(
+				ctx, actor, sourceIP, "system", "", summary,
+				arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+				func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+					if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+						return nil, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
+					}
+					var ops []gitengine.BundleOp
+					if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN {
+						hrBytes, hrErr := RenderHelmReleaseYAML(targetBackend, true)
+						if hrErr != nil {
+							return nil, hrErr
+						}
+						ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
+					}
+					if raw, exists := cur[PoolGitPath(poolName)]; !exists {
+						if createdFence && m.fenceClient != nil {
+							if fErr := m.fenceClient.VerifyPoolFenceUID(ctx, poolName, fenceUID); fErr != nil {
+								return nil, fmt.Errorf("%w: reservation fence lost (%v)", ErrAPIServerFencePropagation, fErr)
+							}
+						}
+						scBytes, scErr := buildHCIPoolStorageClassBytes(poolName, req.Target, targetBackend, m.isSingleNodeCluster(), false)
+						if scErr != nil {
+							return nil, scErr
+						}
+						ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
+					} else {
+						parsed := parsePoolDoc(poolName, raw)
+						if parsed.BackendID != targetBackend.ID {
+							return nil, fmt.Errorf("%w: pool %q belongs to backend %s, incompatible with %s", ErrInvalidStorageArg, poolName, parsed.BackendID, targetBackend.ID)
+						}
+						if parsed.Draining {
+							return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
+						}
+						if req.SetDefault {
+							if vErr := m.verifyPoolReadyForDefault(ctx, cur, parsed); vErr != nil {
+								return nil, vErr
+							}
+							demoteOps, dErr := buildDemoteDefaultPoolOps(cur, poolName)
+							if dErr != nil {
+								return nil, dErr
+							}
+							ops = append(ops, demoteOps...)
+							promoteBytes, pErr := RenderStorageClassYAML(
+								parsed.Name, parsed.Provisioner, parsed.BackendID, parsed.ReclaimPolicy, parsed.BindingMode,
+								true, false, parsed.Parameters, parsed.MountOptions,
+							)
+							if pErr != nil {
+								return nil, pErr
+							}
+							ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: promoteBytes})
+						}
+					}
+					return &gitengine.LeaseCommitResult{Ops: ops}, nil
+				},
+			)
+			if cErr != nil {
+				if createdFence {
+					m.abortCreateFenceLocked(poolName, fenceUID)
+				}
+				return nil, cErr
+			}
+			if ev2 != nil {
+				ev = ev2
+			}
+			if rev2 != nil {
+				rev = rev2
+			}
+		}
+	} else {
+		ev, rev, _, err = m.engine.CommitWithLeaseCheck(
+			ctx, actor, sourceIP, "system", "", summary,
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				curPoolExists, curPool, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceUID)
+				if vErr != nil {
+					return nil, vErr
+				}
+				var ops []gitengine.BundleOp
+				switch req.Target {
+				case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN:
+					hrBytes, hrErr := RenderHelmReleaseYAML(targetBackend, true)
+					if hrErr != nil {
+						return nil, hrErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
+				case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH:
+					hrBytes, hrErr := RenderHelmReleaseYAML(targetBackend, true)
+					if hrErr != nil {
+						return nil, hrErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(targetBackend.ID), Content: hrBytes})
+
+					cephDevs := parseRookCephDevicesFromFiles(cur)
+					cephDevs[nodeName] = appendUniqueString(cephDevs[nodeName], liveDisk.StableId)
+					singleNode := m.isSingleNodeCluster()
+					clusterBytes, cErr := RenderRookCephClusterYAML(cephDevs, singleNode)
+					if cErr != nil {
+						return nil, cErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: RookCephClusterGitPath, Content: clusterBytes})
+
+					poolCRBytes, pErr := RenderRookCephBlockPoolYAML(poolName, singleNode)
+					if pErr != nil {
+						return nil, pErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: "storage/clusters/rook-ceph-pool-" + poolName + ".yaml", Content: poolCRBytes})
+				}
+				ops = append(ops, gitengine.BundleOp{Path: ClaimGitPath(nodeName, liveDisk.StableId), Content: claimBytes})
+				if !curPoolExists {
+					scBytes, scErr := buildHCIPoolStorageClassBytes(poolName, req.Target, targetBackend, m.isSingleNodeCluster(), false)
+					if scErr != nil {
+						return nil, scErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
+				} else if req.SetDefault {
+					demoteOps, dErr := buildDemoteDefaultPoolOps(cur, poolName)
+					if dErr != nil {
+						return nil, dErr
+					}
+					ops = append(ops, demoteOps...)
+					promoteBytes, pErr := RenderStorageClassYAML(
+						curPool.Name, curPool.Provisioner, curPool.BackendID, curPool.ReclaimPolicy, curPool.BindingMode,
+						true, false, curPool.Parameters, curPool.MountOptions,
+					)
+					if pErr != nil {
+						return nil, pErr
+					}
+					ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: promoteBytes})
+				}
+				return &gitengine.LeaseCommitResult{
+					Ops: ops,
+					Actions: []*arkv1.ActionItem{{
+						ActionType: arkv1.ActionType_ACTION_TYPE_PROVISION_NODE_DISK,
+						TargetKind: "NodeDisk",
+						TargetName: nodeName + ":" + liveDisk.DevPath,
+						Summary:    summary,
+					}},
+				}, nil
+			},
+		)
+		if err != nil {
+			if createdFence {
+				m.abortCreateFenceLocked(poolName, fenceUID)
+			}
+			return nil, err
+		}
 	}
+
 	if m.trace != nil {
 		if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH {
 			m.trace.OnProvisionDiskRookCeph(nodeName, liveDisk.StableId, poolName)
@@ -1556,7 +1918,7 @@ func (m *Manager) ProvisionNodeDisk(
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix, StorageClustersPrefix})
 	}
 	if createdFence {
-		m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName)
+		m.releaseCreateFenceIfLiveSCReadyLocked(ctx, poolName, fenceUID)
 	}
 
 	m.invMu.Lock()
@@ -1600,48 +1962,51 @@ func (m *Manager) ProvisionNodeDisk(
 	}, nil
 }
 
-func (m *Manager) runPreCreateFenceProtocolLocked(ctx context.Context, poolName string) error {
+func (m *Manager) runPreCreateFenceProtocolLocked(ctx context.Context, poolName string) (types.UID, error) {
 	if m.trace != nil {
 		m.trace.OnBeginCreatePool(poolName)
 	}
 	cb := m.quiescenceCallbacks(poolName)
-	if err := ActivateAndVerifyPoolFenceQuiescence(ctx, m.fenceClient, poolName, m.pollTimeout, false, cb); err != nil {
-		m.abortCreateFenceLocked(poolName)
-		return err
+	fenceUID, err := ActivateAndVerifyPoolFenceQuiescence(ctx, m.fenceClient, poolName, m.pollTimeout, false, m.instanceID, cb)
+	if err != nil {
+		if fenceUID != "" {
+			m.abortCreateFenceLocked(poolName, fenceUID)
+		}
+		return "", err
 	}
 	pvcs, err := m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
-		m.abortCreateFenceLocked(poolName)
-		return err
+		m.abortCreateFenceLocked(poolName, fenceUID)
+		return "", err
 	}
 	if countPVCsForPool(pvcs, poolName) > 0 {
-		m.abortCreateFenceLocked(poolName)
-		return fmt.Errorf("%w: orphan PVCs exist targeting %q", ErrPoolHasOrphanPVCs, poolName)
+		m.abortCreateFenceLocked(poolName, fenceUID)
+		return "", fmt.Errorf("%w: orphan PVCs exist targeting %q", ErrPoolHasOrphanPVCs, poolName)
 	}
 	if m.trace != nil {
 		m.trace.OnVerifyZeroOrphanPVCs(poolName)
 	}
-	return nil
+	return fenceUID, nil
 }
 
-func (m *Manager) abortCreateFenceLocked(poolName string) {
-	if m.fenceClient != nil {
-		_ = m.fenceClient.DeletePoolFence(context.Background(), poolName)
+func (m *Manager) abortCreateFenceLocked(poolName string, fenceUID types.UID) {
+	if m.fenceClient != nil && fenceUID != "" {
+		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceUID)
 	}
 	if m.trace != nil {
 		m.trace.OnAbortCreatePool(poolName)
 	}
 }
 
-func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poolName string) {
-	if m.fenceClient == nil {
+func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poolName string, fenceUID types.UID) {
+	if m.fenceClient == nil || fenceUID == "" {
 		return
 	}
 	deadline := time.Now().Add(m.liveSCWaitLimit)
 	for {
 		exists, _, err := m.fenceClient.LiveStorageClassExists(ctx, poolName)
 		if err == nil && exists {
-			if delErr := m.fenceClient.DeletePoolFence(ctx, poolName); delErr == nil && m.trace != nil {
+			if delErr := m.fenceClient.DeletePoolFenceIfUID(ctx, poolName, fenceUID); delErr == nil && m.trace != nil {
 				m.trace.OnReleaseCreateFence(poolName)
 			}
 			return
@@ -1657,29 +2022,41 @@ func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poo
 	}
 }
 
-func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, parsed parsedPoolDoc) {
-	if m.fenceClient != nil {
-		_ = m.fenceClient.DeletePoolFence(context.Background(), poolName)
+func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, _ parsedPoolDoc, fenceUID types.UID) {
+	if m.fenceClient != nil && fenceUID != "" {
+		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceUID)
 	}
 	if m.engine != nil {
-		restoredSC, err := RenderStorageClassYAML(
-			parsed.Name, parsed.Provisioner, parsed.BackendID, parsed.ReclaimPolicy, parsed.BindingMode,
-			false, false, parsed.Parameters, parsed.MountOptions,
+		_, rev, _, _ := m.engine.CommitWithLeaseCheck(
+			context.Background(), actor, sourceIP, "system", "",
+			fmt.Sprintf("Abort drain and restore pool %s", poolName),
+			arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, "drain aborted fail-closed", nil, nil,
+			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+					return &gitengine.LeaseCommitResult{}, nil
+				}
+				curRaw, ok := cur[PoolGitPath(poolName)]
+				if !ok {
+					return &gitengine.LeaseCommitResult{}, nil
+				}
+				curParsed := parsePoolDoc(poolName, curRaw)
+				if !curParsed.Draining {
+					return &gitengine.LeaseCommitResult{}, nil
+				}
+				restoredSC, err := RenderStorageClassYAML(
+					curParsed.Name, curParsed.Provisioner, curParsed.BackendID, curParsed.ReclaimPolicy, curParsed.BindingMode,
+					false, false, curParsed.Parameters, curParsed.MountOptions,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return &gitengine.LeaseCommitResult{
+					Ops: []gitengine.BundleOp{{Path: PoolGitPath(poolName), Content: restoredSC}},
+				}, nil
+			},
 		)
-		if err == nil {
-			_, rev, _, _ := m.engine.CommitWithLeaseCheck(
-				context.Background(), actor, sourceIP, "system", "",
-				fmt.Sprintf("Abort drain and restore pool %s", poolName),
-				arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, "drain aborted fail-closed", nil, nil,
-				func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
-					return &gitengine.LeaseCommitResult{
-						Ops: []gitengine.BundleOp{{Path: PoolGitPath(poolName), Content: restoredSC}},
-					}, nil
-				},
-			)
-			if m.postCommit != nil && rev != nil {
-				m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
-			}
+		if m.postCommit != nil && rev != nil {
+			m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
 		}
 	}
 	if m.trace != nil {
@@ -1687,18 +2064,18 @@ func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, parsed 
 	}
 }
 
-func (m *Manager) liveVerifyFreeDisk(ctx context.Context, nodeName, stableID string, expectedSize uint64) (*arkv1.NodeDisk, error) {
+func (m *Manager) liveVerifyFreeDisk(ctx context.Context, nodeName, stableID string, expectedSize uint64) (*arkv1.NodeDisk, []*arkv1.NodeDisk, error) {
 	m.invMu.RLock()
 	ep, hasEp := m.probeEndpoints[nodeName]
 	m.invMu.RUnlock()
 	if !hasEp || m.probeClient == nil {
-		return nil, fmt.Errorf("%w: live probe for node %s unavailable", ErrDiskVerificationUnavailable, nodeName)
+		return nil, nil, fmt.Errorf("%w: live probe for node %s unavailable", ErrDiskVerificationUnavailable, nodeName)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	liveList, err := m.probeClient.ProbeNodeDisks(probeCtx, nodeName, ep)
 	if err != nil {
-		return nil, fmt.Errorf("%w: live ProbeNodeDisks on %s failed: %v", ErrDiskVerificationUnavailable, nodeName, err)
+		return nil, nil, fmt.Errorf("%w: live ProbeNodeDisks on %s failed: %v", ErrDiskVerificationUnavailable, nodeName, err)
 	}
 
 	var matched []*arkv1.NodeDisk
@@ -1708,25 +2085,25 @@ func (m *Manager) liveVerifyFreeDisk(ctx context.Context, nodeName, stableID str
 		}
 	}
 	if len(matched) != 1 {
-		return nil, fmt.Errorf("%w: expected 1 live disk with stable_id %s on %s, found %d", ErrDiskIdentityChanged, stableID, nodeName, len(matched))
+		return nil, nil, fmt.Errorf("%w: expected 1 live disk with stable_id %s on %s, found %d", ErrDiskIdentityChanged, stableID, nodeName, len(matched))
 	}
 	disk := matched[0]
 	if expectedSize > 0 && disk.SizeBytes != expectedSize {
-		return nil, fmt.Errorf("%w: disk size changed (%d != %d)", ErrDiskIdentityChanged, disk.SizeBytes, expectedSize)
+		return nil, nil, fmt.Errorf("%w: disk size changed (%d != %d)", ErrDiskIdentityChanged, disk.SizeBytes, expectedSize)
 	}
 	if disk.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED || len(liveList) <= 1 {
-		return nil, fmt.Errorf("%w: disk %s is OS-protected", ErrDiskOSProtected, disk.DevPath)
+		return nil, nil, fmt.Errorf("%w: disk %s is OS-protected", ErrDiskOSProtected, disk.DevPath)
 	}
 	if disk.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW ||
 		disk.PartitionCount > 0 ||
 		strings.TrimSpace(disk.Filesystem) != "" ||
 		strings.TrimSpace(disk.Mountpoint) != "" {
-		return nil, fmt.Errorf("%w: disk %s is no longer FREE_RAW", ErrDiskAlreadyClaimed, disk.DevPath)
+		return nil, nil, fmt.Errorf("%w: disk %s is no longer FREE_RAW", ErrDiskAlreadyClaimed, disk.DevPath)
 	}
 	if err := diskprobe.ValidateHardwareStableID(disk.StableId); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return cloneNodeDisk(disk), nil
+	return cloneNodeDisk(disk), liveList, nil
 }
 
 func (m *Manager) reconcileClaimsAgainstReport(ctx context.Context, nodeName string, reported []*arkv1.NodeDisk) {
@@ -1756,7 +2133,10 @@ func (m *Manager) reconcileClaimsAgainstReport(ctx context.Context, nodeName str
 						ctx, "system", "127.0.0.1", "system", "",
 						fmt.Sprintf("Mark disk claim %s degraded after hardware swap/loss", c.StableID),
 						arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, "hardware identity mismatch", nil, nil,
-						func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+						func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+							if _, exists := parseAllClaimsFromFiles(cur)[c.NodeName+"::"+c.StableID]; !exists {
+								return &gitengine.LeaseCommitResult{}, nil
+							}
 							return &gitengine.LeaseCommitResult{
 								Ops: []gitengine.BundleOp{{Path: ClaimGitPath(c.NodeName, c.StableID), Content: degradedBytes}},
 							}, nil
@@ -1769,26 +2149,64 @@ func (m *Manager) reconcileClaimsAgainstReport(ctx context.Context, nodeName str
 			}
 			continue
 		}
-		if c.ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT &&
-			c.MountPath != "" &&
-			strings.HasPrefix(liveDisk.Mountpoint, c.MountPath) {
-			if readyBytes, err := RenderDiskClaimYAML(
-				c.NodeName, c.StableID, c.WWN, c.Serial, c.ExpectedSizeBytes,
-				c.Target, c.PoolName, c.MountPath, arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY,
-			); err == nil {
-				_, _, _, _ = m.engine.CommitWithLeaseCheck(
-					ctx, "system", "127.0.0.1", "system", "",
-					fmt.Sprintf("Promote disk claim %s to READY after Talos mount", c.StableID),
-					arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
-					func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
-						return &gitengine.LeaseCommitResult{
-							Ops: []gitengine.BundleOp{{Path: ClaimGitPath(c.NodeName, c.StableID), Content: readyBytes}},
-						}, nil
-					},
-				)
-				if m.trace != nil {
-					m.trace.OnDiskMountedReady(c.NodeName, c.StableID)
+		awaitingMount := c.ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT ||
+			c.ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING
+		if !awaitingMount ||
+			c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH ||
+			!diskprobe.IsExactArkMountPath(c.MountPath) ||
+			liveDisk.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK ||
+			path.Clean(strings.TrimSpace(liveDisk.Mountpoint)) != path.Clean(strings.TrimSpace(c.MountPath)) {
+			continue
+		}
+
+		readyBytes, err := RenderDiskClaimYAML(
+			c.NodeName, c.StableID, c.WWN, c.Serial, c.ExpectedSizeBytes,
+			c.Target, c.PoolName, c.MountPath, arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY,
+		)
+		if err != nil {
+			continue
+		}
+		var promoted bool
+		_, rev, _, cErr := m.engine.CommitWithLeaseCheck(
+			ctx, "system", "127.0.0.1", "system", "",
+			fmt.Sprintf("Promote disk claim %s to READY after Talos mount", c.StableID),
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				curClaims := parseAllClaimsFromFiles(cur)
+				curClaim, ok := curClaims[c.NodeName+"::"+c.StableID]
+				if !ok || (curClaim.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT &&
+					curClaim.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING) {
+					return &gitengine.LeaseCommitResult{}, nil
 				}
+				ops := []gitengine.BundleOp{
+					{Path: ClaimGitPath(c.NodeName, c.StableID), Content: readyBytes},
+				}
+				switch c.Target {
+				case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH:
+					lpEntries := appendNodePathToLocalPath(parseLocalPathMapFromFiles(cur), c.NodeName, c.MountPath)
+					lpBytes, err := RenderLocalPathConfigYAMLPreserving(lpEntries, cur[LocalPathConfigGitPath])
+					if err != nil {
+						return nil, err
+					}
+					ops = append(ops, gitengine.BundleOp{Path: LocalPathConfigGitPath, Content: lpBytes})
+				case arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN:
+					lhPaths := appendUniqueString(parseLonghornNodeDisksFromFiles(cur, c.NodeName), c.MountPath)
+					lhBytes, err := RenderLonghornNodeYAML(c.NodeName, lhPaths)
+					if err != nil {
+						return nil, err
+					}
+					ops = append(ops, gitengine.BundleOp{Path: LonghornNodeGitPath(c.NodeName), Content: lhBytes})
+				}
+				promoted = true
+				return &gitengine.LeaseCommitResult{Ops: ops}, nil
+			},
+		)
+		if cErr == nil && promoted {
+			if m.postCommit != nil && rev != nil {
+				m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix, StorageClustersPrefix})
+			}
+			if m.trace != nil {
+				m.trace.OnDiskMountedReady(c.NodeName, c.StableID)
 			}
 		}
 	}
@@ -2063,9 +2481,9 @@ func parseClaimPhase(raw string) arkv1.DiskClaimPhase {
 	return arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_UNCLAIMED
 }
 
-func parseLonghornDisksFromFiles(files map[string][]byte) map[string][]string {
-	out := make(map[string][]string)
-	raw, ok := files[LonghornNodeDisksGitPath]
+func parseLonghornNodeDisksFromFiles(files map[string][]byte, nodeName string) []string {
+	var out []string
+	raw, ok := files[LonghornNodeGitPath(nodeName)]
 	if !ok {
 		return out
 	}
@@ -2073,15 +2491,15 @@ func parseLonghornDisksFromFiles(files map[string][]byte) map[string][]string {
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return out
 	}
-	if data, ok := doc["data"].(map[string]any); ok {
-		for k, v := range data {
-			for _, part := range strings.Split(fmt.Sprint(v), ",") {
-				if trimmed := strings.TrimSpace(part); trimmed != "" {
-					out[k] = appendUniqueString(out[k], trimmed)
-				}
-			}
+	spec, _ := doc["spec"].(map[string]any)
+	disks, _ := spec["disks"].(map[string]any)
+	for _, rawCfg := range disks {
+		cfg, _ := rawCfg.(map[string]any)
+		if p, _ := cfg["path"].(string); strings.TrimSpace(p) != "" {
+			out = appendUniqueString(out, strings.TrimSpace(p))
 		}
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -2193,6 +2611,11 @@ func sanitizeReportedDisks(nodeName string, disks []*arkv1.NodeDisk, obsAt *time
 		if d.StableId != "" {
 			byIDs = []string{d.StableId}
 		}
+		incomplete := d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_UNSPECIFIED ||
+			(d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE &&
+				d.PartitionCount == 0 &&
+				strings.TrimSpace(d.Filesystem) == "" &&
+				strings.TrimSpace(d.Mountpoint) == "")
 		raws = append(raws, diskprobe.RawDisk{
 			NodeName:              nodeName,
 			DevPath:               d.DevPath,
@@ -2210,6 +2633,7 @@ func sanitizeReportedDisks(nodeName string, disks []*arkv1.NodeDisk, obsAt *time
 			ReadOnly:              d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED && d.SizeBytes >= diskprobe.MinHCIDiskBytes && len(disks) > 1,
 			BackingOS:             d.Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
 			HasProtectedPartLabel: false,
+			ObservationIncomplete: incomplete,
 			ObservedAt:            ts,
 			ReportGeneration:      gen,
 		})

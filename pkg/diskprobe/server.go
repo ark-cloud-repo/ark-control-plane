@@ -33,6 +33,39 @@ const (
 	HeaderProbePort               = "X-Ark-Probe-Port"
 )
 
+func WaitForCAPEM(ctx context.Context, caPath string, pollInterval time.Duration) ([]byte, error) {
+	if b, ok := readValidCAPEM(caPath); ok {
+		return b, nil
+	}
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if b, ok := readValidCAPEM(caPath); ok {
+				return b, nil
+			}
+		}
+	}
+}
+
+func readValidCAPEM(caPath string) ([]byte, bool) {
+	b, err := os.ReadFile(caPath)
+	if err != nil || len(strings.TrimSpace(string(b))) == 0 {
+		return nil, false
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, false
+	}
+	return b, true
+}
+
 type DiskScanner interface {
 	Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time.Time, error)
 }
