@@ -1,0 +1,3216 @@
+package storageadmin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/diskprobe"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+type fakeSecretRecord struct {
+	UID      types.UID
+	Managed  bool
+	PoolName string
+	Data     map[string][]byte
+}
+
+type fakeFenceClient struct {
+	mu                     sync.Mutex
+	uidSeq                 int
+	unsupportedReason      error
+	dryRunErr              error
+	failInstallFence       error
+	listFencesErr          error
+	baseline               *QuiescenceScopeBaseline
+	scrapesQueue           [][]EndpointScrape
+	scrapesDefault         []EndpointScrape
+	fences                 map[string]FenceObjectSummary
+	liveSCs                map[string]*StorageClassSummary
+	liveSCGetErr           map[string]error
+	liveSCGetHook          func(poolName string)
+	beforeDeleteLiveSC     func(poolName string)
+	pvcs                   []PVCStatusSummary
+	secrets                map[string]*fakeSecretRecord
+	workloadReadyErr       map[string]error
+	tokenPodByToken        map[string]VerifiedProbePod
+	legacyStamped          bool
+	failDeleteFence        bool
+	autoCreateLiveSCOnList bool
+	onAfterInstallFence    func(poolName string, ref PoolFenceRef)
+}
+
+func newFakeFenceClient() *fakeFenceClient {
+	return &fakeFenceClient{
+		baseline: &QuiescenceScopeBaseline{
+			Endpoints: []APIServerEndpointBaseline{
+				{Address: "192.168.200.72:6443", NodeIP: "192.168.200.72", PodUID: "apiserver-uid-1", RestartCount: 0, ProcessStartTimeSeconds: 1700000100},
+			},
+		},
+		scrapesDefault: []EndpointScrape{
+			{
+				Address:      "192.168.200.72:6443",
+				PodUID:       "apiserver-uid-1",
+				RestartCount: 0,
+				Metrics: &APIServerMetricsSnapshot{
+					ProcessStartTimeSeconds:    1700000100,
+					HasFlowControlArkPVCCreate: true,
+					HasFlowControlExempt:       true,
+					HasRequestTotal:            true,
+					HasRequestTerminations:     true,
+					HasProcessStartTime:        true,
+				},
+			},
+		},
+		fences: map[string]FenceObjectSummary{},
+		liveSCs: map[string]*StorageClassSummary{
+			"local-path": {
+				Name:            "local-path",
+				UID:             "sc-uid-local-path",
+				ResourceVersion: "1",
+				Provisioner:     "rancher.io/local-path",
+				Default:         true,
+				Labels:          map[string]string{LabelManagedByArk: "true"},
+				Annotations:     map[string]string{AnnotationStorageBackend: "local-path"},
+			},
+		},
+		liveSCGetErr:     map[string]error{},
+		secrets:          map[string]*fakeSecretRecord{},
+		workloadReadyErr: map[string]error{},
+		tokenPodByToken:  map[string]VerifiedProbePod{},
+	}
+}
+
+func (f *fakeFenceClient) VerifyQuiescenceScopeAndCaptureBaseline(_ context.Context) (*QuiescenceScopeBaseline, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unsupportedReason != nil {
+		return nil, f.unsupportedReason
+	}
+	return f.baseline, nil
+}
+
+func (f *fakeFenceClient) InstallPoolFence(_ context.Context, poolName string, isTombstone bool, ownerToken string) (PoolFenceRef, error) {
+	f.mu.Lock()
+	if f.failInstallFence != nil {
+		f.mu.Unlock()
+		return PoolFenceRef{}, f.failInstallFence
+	}
+	if _, exists := f.fences[poolName]; exists {
+		f.mu.Unlock()
+		return PoolFenceRef{}, fmt.Errorf("%w: fence %s already exists", ErrPoolAlreadyExists, poolName)
+	}
+	f.uidSeq++
+	uid := types.UID("fence-uid-" + strconv.Itoa(f.uidSeq))
+	bindUID := types.UID("bind-uid-" + strconv.Itoa(f.uidSeq))
+	f.fences[poolName] = FenceObjectSummary{
+		PoolName:          poolName,
+		IsTombstone:       isTombstone,
+		IsReserved:        !isTombstone,
+		UID:               uid,
+		BindingUID:        bindUID,
+		Owner:             ownerToken,
+		CreationTimestamp: time.Now(),
+	}
+	ref := PoolFenceRef{
+		PolicyUID:   uid,
+		BindingUID:  bindUID,
+		IsTombstone: isTombstone,
+		Owner:       strings.TrimSpace(ownerToken),
+	}
+	cb := f.onAfterInstallFence
+	f.mu.Unlock()
+	if cb != nil {
+		cb(poolName, ref)
+	}
+	return ref, nil
+}
+
+func (f *fakeFenceClient) VerifyPoolFence(_ context.Context, poolName string, expected PoolFenceRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !expected.Valid() {
+		return errors.New("expected fence UIDs are empty")
+	}
+	cur, ok := f.fences[poolName]
+	if !ok {
+		return errors.New("fence missing")
+	}
+	if cur.UID != expected.PolicyUID {
+		return fmt.Errorf("fence UID mismatch (%s != %s)", cur.UID, expected.PolicyUID)
+	}
+	if cur.BindingUID != "" && cur.BindingUID != expected.BindingUID {
+		return fmt.Errorf("fence binding UID mismatch (%s != %s)", cur.BindingUID, expected.BindingUID)
+	}
+	return nil
+}
+
+func (f *fakeFenceClient) DeletePoolFenceIfUID(_ context.Context, poolName string, expected PoolFenceRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failDeleteFence {
+		return errors.New("delete fence failed")
+	}
+	if !expected.HasPolicyUID() {
+		return errors.New("fence UID is required for deletion")
+	}
+	cur, ok := f.fences[poolName]
+	if !ok {
+		return nil
+	}
+	if cur.UID != expected.PolicyUID {
+		return fmt.Errorf("refusing to delete fence %s: UID mismatch (%s != %s)", poolName, cur.UID, expected.PolicyUID)
+	}
+	if expected.BindingUID != "" && cur.BindingUID != "" && cur.BindingUID != expected.BindingUID {
+		return fmt.Errorf("refusing to delete fence binding %s: UID mismatch (%s != %s)", poolName, cur.BindingUID, expected.BindingUID)
+	}
+	delete(f.fences, poolName)
+	return nil
+}
+
+func (f *fakeFenceClient) DryRunFenceAllEndpoints(_ context.Context, _ *QuiescenceScopeBaseline, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dryRunErr
+}
+
+func (f *fakeFenceClient) ScrapeAllEndpoints(_ context.Context, _ *QuiescenceScopeBaseline) ([]EndpointScrape, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.scrapesQueue) > 0 {
+		next := f.scrapesQueue[0]
+		f.scrapesQueue = f.scrapesQueue[1:]
+		return next, nil
+	}
+	return f.scrapesDefault, nil
+}
+
+func (f *fakeFenceClient) UncachedListPVCs(_ context.Context) ([]PVCStatusSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]PVCStatusSummary(nil), f.pvcs...), nil
+}
+
+func cloneSCSummary(sc *StorageClassSummary) *StorageClassSummary {
+	if sc == nil {
+		return nil
+	}
+	cp := *sc
+	if sc.Labels != nil {
+		cp.Labels = make(map[string]string, len(sc.Labels))
+		for k, v := range sc.Labels {
+			cp.Labels[k] = v
+		}
+	}
+	if sc.Annotations != nil {
+		cp.Annotations = make(map[string]string, len(sc.Annotations))
+		for k, v := range sc.Annotations {
+			cp.Annotations[k] = v
+		}
+	}
+	return &cp
+}
+
+func fakeAutoCreatedSCSummary(poolName string) *StorageClassSummary {
+	prov := "nfs.csi.k8s.io"
+	backend := "csi-driver-nfs"
+	switch {
+	case strings.HasPrefix(poolName, "local"):
+		prov = "rancher.io/local-path"
+		backend = "local-path"
+	case strings.HasPrefix(poolName, "longhorn") || strings.HasPrefix(poolName, "lh-"):
+		prov = "driver.longhorn.io"
+		backend = "longhorn"
+	case strings.HasPrefix(poolName, "ceph"):
+		prov = "rook-ceph.rbd.csi.ceph.com"
+		backend = "rook-ceph"
+	case strings.HasPrefix(poolName, "iscsi") || strings.HasPrefix(poolName, "san"):
+		prov = "org.democratic-csi.iscsi"
+		backend = "democratic-csi"
+	}
+	return &StorageClassSummary{
+		Name:            poolName,
+		UID:             types.UID("sc-uid-" + poolName),
+		ResourceVersion: "1",
+		Provisioner:     prov,
+		Labels:          map[string]string{LabelManagedByArk: "true"},
+		Annotations:     map[string]string{AnnotationStorageBackend: backend},
+	}
+}
+
+func (f *fakeFenceClient) LiveStorageClassExists(_ context.Context, poolName string) (bool, *StorageClassSummary, error) {
+	f.mu.Lock()
+	hook := f.liveSCGetHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(poolName)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.liveSCGetErr[poolName]; err != nil {
+		return false, nil, err
+	}
+	sc, ok := f.liveSCs[poolName]
+	if !ok && f.autoCreateLiveSCOnList {
+		sc = fakeAutoCreatedSCSummary(poolName)
+		f.liveSCs[poolName] = sc
+		return true, cloneSCSummary(sc), nil
+	}
+	return ok, cloneSCSummary(sc), nil
+}
+
+func (f *fakeFenceClient) DeleteLiveStorageClass(_ context.Context, poolName string, expectedUID types.UID, expectedResourceVersion string) error {
+	if expectedUID == "" || strings.TrimSpace(expectedResourceVersion) == "" {
+		return fmt.Errorf("%w: empty UID or resourceVersion precondition", ErrInvalidStorageArg)
+	}
+	f.mu.Lock()
+	hook := f.beforeDeleteLiveSC
+	f.mu.Unlock()
+	if hook != nil {
+		hook(poolName)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.liveSCs[poolName]
+	if !ok || cur == nil {
+		return fmt.Errorf("storageclasses.storage.k8s.io %q not found", poolName)
+	}
+	if cur.UID != expectedUID {
+		return fmt.Errorf("storageclass %q UID mismatch (%s != %s)", poolName, cur.UID, expectedUID)
+	}
+	if cur.ResourceVersion != expectedResourceVersion {
+		return fmt.Errorf("storageclass %q resourceVersion conflict (%s != %s)", poolName, cur.ResourceVersion, expectedResourceVersion)
+	}
+	delete(f.liveSCs, poolName)
+	return nil
+}
+
+func (f *fakeFenceClient) ListPoolFences(_ context.Context) ([]FenceObjectSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listFencesErr != nil {
+		return nil, f.listFencesErr
+	}
+	out := make([]FenceObjectSummary, 0, len(f.fences))
+	for _, v := range f.fences {
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (f *fakeFenceClient) CreateManagedSecret(_ context.Context, ns, name, poolName string, data map[string][]byte) (types.UID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := ns + "/" + name
+	if _, exists := f.secrets[key]; exists {
+		return "", fmt.Errorf("%w: secret %s already exists", ErrPoolAlreadyExists, key)
+	}
+	f.uidSeq++
+	uid := types.UID("sec-uid-" + strconv.Itoa(f.uidSeq))
+	cp := make(map[string][]byte, len(data))
+	for k, v := range data {
+		cp[k] = append([]byte(nil), v...)
+	}
+	f.secrets[key] = &fakeSecretRecord{
+		UID:      uid,
+		Managed:  true,
+		PoolName: poolName,
+		Data:     cp,
+	}
+	return uid, nil
+}
+
+func (f *fakeFenceClient) DeleteManagedSecretByUID(_ context.Context, ns, name, poolName string, expectedUID types.UID) error {
+	if strings.TrimSpace(string(expectedUID)) == "" {
+		return fmt.Errorf("refusing to delete secret %s/%s: expected UID is required", ns, name)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := ns + "/" + name
+	rec, exists := f.secrets[key]
+	if !exists {
+		return nil
+	}
+	if !rec.Managed || rec.PoolName != poolName {
+		return fmt.Errorf("refusing to delete unmanaged secret %s", key)
+	}
+	if rec.UID == "" || rec.UID != expectedUID {
+		return fmt.Errorf("refusing to delete secret %s: UID mismatch", key)
+	}
+	delete(f.secrets, key)
+	return nil
+}
+
+func (f *fakeFenceClient) DeleteCurrentPoolManagedSecret(_ context.Context, ns, name, poolName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := ns + "/" + name
+	rec, exists := f.secrets[key]
+	if !exists {
+		return nil
+	}
+	if !rec.Managed || rec.PoolName != poolName {
+		return fmt.Errorf("refusing to delete unmanaged secret %s", key)
+	}
+	if rec.UID == "" {
+		return fmt.Errorf("refusing to delete secret %s: existing secret missing UID", key)
+	}
+	delete(f.secrets, key)
+	return nil
+}
+
+func (f *fakeFenceClient) VerifyBackendWorkloadReady(_ context.Context, backendID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.workloadReadyErr[backendID]
+}
+
+func (f *fakeFenceClient) VerifyProbeTokenAndPod(_ context.Context, bearerToken, reqNodeName string) (*VerifiedProbePod, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.tokenPodByToken[bearerToken]
+	if !ok {
+		return nil, errors.New("invalid token")
+	}
+	if p.NodeName != reqNodeName {
+		return nil, errors.New("pod node mismatch")
+	}
+	return &p, nil
+}
+
+type fakeProbeClient struct {
+	mu    sync.Mutex
+	disks map[string][]*arkv1.NodeDisk
+	err   error
+}
+
+func (p *fakeProbeClient) ProbeNodeDisks(_ context.Context, nodeName string, _ VerifiedProbeEndpoint) ([]*arkv1.NodeDisk, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.disks[nodeName], nil
+}
+
+type fakeTalosClient struct {
+	configured bool
+	applied    []string
+	err        error
+}
+
+type funcTalos struct {
+	fn   func(context.Context, string, string) error
+	hook func(context.Context, string, string) error
+}
+
+func (f *funcTalos) Configured() bool { return true }
+
+func (f *funcTalos) ApplyConfigurationNoReboot(ctx context.Context, nodeName, patchYAML string) error {
+	if f.hook != nil {
+		if err := f.hook(ctx, nodeName, patchYAML); err != nil {
+			return err
+		}
+	}
+	return f.fn(ctx, nodeName, patchYAML)
+}
+
+func (t *fakeTalosClient) Configured() bool { return t.configured }
+
+func (t *fakeTalosClient) ApplyConfigurationNoReboot(_ context.Context, nodeName, patchYAML string) error {
+	if t.err != nil {
+		return t.err
+	}
+	t.applied = append(t.applied, nodeName+":"+patchYAML)
+	return nil
+}
+
+func TestCreateDeletePoolPreFenceTwoStepQuiescenceAndTombstone(t *testing.T) {
+	ctx := context.Background()
+	store := cache.NewStore(true)
+	store.UpsertNode(&arkv1.Node{Name: "ark-lab-01", InternalIp: "192.168.200.72", Ready: true})
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeFenceClient()
+	fc.autoCreateLiveSCOnList = true
+	mgr := NewManager(ManagerOptions{
+		Store:           store,
+		Engine:          eng,
+		FenceClient:     fc,
+		LegacyStamper:   func(_ context.Context) error { fc.legacyStamped = true; return nil },
+		PollTimeout:     300 * time.Millisecond,
+		LiveSCWaitLimit: 200 * time.Millisecond,
+		SingleNode:      true,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("EnsureStorageInfraSeed: %v", err)
+	}
+	if !fc.legacyStamped {
+		t.Fatal("expected legacy resource stamper to execute on initial seed")
+	}
+
+	fc.fences["stale-orphan"] = FenceObjectSummary{PoolName: "stale-orphan", IsReserved: true, UID: "uid-stale-orphan"}
+	if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
+		t.Fatalf("ReconcileOrphanPoolCreateFences: %v", err)
+	}
+	if _, still := fc.fences["stale-orphan"]; still {
+		t.Fatal("expected orphan absent reservation fence to be cleaned")
+	}
+
+	if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name:        "nfs-nas",
+		BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports/ark"},
+	}); err != nil {
+		t.Fatalf("CreateStoragePool nfs-nas: %v", err)
+	}
+	if _, fenced := fc.fences["nfs-nas"]; fenced {
+		t.Fatal("expected temporary create fence to be released after live SC appeared")
+	}
+	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); err != nil {
+		t.Fatalf("SetDefaultStoragePool: %v", err)
+	}
+	if got := mgr.GitDefaultPool(); got != "nfs-nas" {
+		t.Fatalf("GitDefaultPool = %q, want nfs-nas", got)
+	}
+	if resolved, err := mgr.ResolveExplicitStoragePool(""); err != nil || resolved != "nfs-nas" {
+		t.Fatalf("ResolveExplicitStoragePool('') = %q, err=%v", resolved, err)
+	}
+
+	if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "local-path"}); !errors.Is(err, ErrProtectedSystemPool) {
+		t.Fatalf("expected ErrProtectedSystemPool for local-path, got %v", err)
+	}
+	if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrCannotDeleteDefaultPool) {
+		t.Fatalf("expected ErrCannotDeleteDefaultPool, got %v", err)
+	}
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "local-path"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); err != nil {
+		t.Fatalf("DeleteStoragePool nfs-nas: %v", err)
+	}
+	if f, ok := fc.fences["nfs-nas"]; !ok || !f.IsTombstone {
+		t.Fatalf("expected permanent tombstone fence for nfs-nas, got %+v", f)
+	}
+	if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name:        "nfs-nas",
+		BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports/ark"},
+	}); !errors.Is(err, ErrPoolTombstoned) {
+		t.Fatalf("expected ErrPoolTombstoned on deleted pool name reuse, got %v", err)
+	}
+
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   false,
+	}); err != nil {
+		t.Fatalf("expected disabling csi-driver-nfs with only tombstoned pool and 0 PVCs to succeed, got %v", err)
+	}
+
+	if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name:        "iscsi-san",
+		BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_ISCSI,
+		Iscsi: &arkv1.IscsiPoolConfig{
+			DriverType:   "freenas-api-iscsi",
+			Portal:       "192.168.200.20:3260",
+			Iqn:          "iqn.2026-01.io.ark:san01",
+			FsType:       "xfs",
+			ChapUsername: "ark-chap",
+			ChapPassword: "TOP-SECRET-CHAP-VALUE",
+		},
+	}); err != nil {
+		t.Fatalf("CreateStoragePool iscsi-san: %v", err)
+	}
+	files, _ := eng.CurrentTreeFiles()
+	for p, content := range files {
+		if strings.Contains(string(content), "TOP-SECRET-CHAP-VALUE") {
+			t.Fatalf("plaintext CHAP secret leaked to state.git file %s", p)
+		}
+	}
+	if _, ok := fc.secrets["democratic-csi/iscsi-san-driver-config"]; !ok {
+		t.Fatal("expected isolated K8s Secret for iSCSI credentials")
+	}
+}
+
+func TestAdversarialFenceQuiescenceFailuresSMUT11Through16c(t *testing.T) {
+	ctx := context.Background()
+	setupMgr := func(fc *fakeFenceClient) (*Manager, *gitengine.Engine) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(ManagerOptions{
+			Engine:          eng,
+			FenceClient:     fc,
+			PollTimeout:     180 * time.Millisecond,
+			LiveSCWaitLimit: 100 * time.Millisecond,
+			SingleNode:      true,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return mgr, eng
+	}
+
+	t.Run("SMUT-12 orphan PVC blocks pre-fenced pool creation", func(t *testing.T) {
+		fc := newFakeFenceClient()
+		fc.pvcs = []PVCStatusSummary{{Namespace: "default", Name: "orphan", StorageClassName: "nfs-nas"}}
+		mgr, eng := setupMgr(fc)
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		})
+		if !errors.Is(err, ErrPoolHasOrphanPVCs) {
+			t.Fatalf("expected ErrPoolHasOrphanPVCs, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-nas")]; exists {
+			t.Fatal("nfs-nas must not exist in Git after orphan abort")
+		}
+		if _, fenced := fc.fences["nfs-nas"]; fenced {
+			t.Fatal("reservation fence must be cleaned on abort")
+		}
+	})
+
+	t.Run("SMUT-13a/15a executing SSA PATCH timeout aborts fail-closed", func(t *testing.T) {
+		fc := newFakeFenceClient()
+		fc.scrapesDefault = []EndpointScrape{{
+			Address:      "192.168.200.72:6443",
+			PodUID:       "apiserver-uid-1",
+			RestartCount: 0,
+			Metrics: &APIServerMetricsSnapshot{
+				ProcessStartTimeSeconds:    1700000100,
+				ExecutingArkPVCCreate:      1,
+				HasFlowControlArkPVCCreate: true,
+				HasFlowControlExempt:       true,
+				HasRequestTotal:            true,
+				HasRequestTerminations:     true,
+				HasProcessStartTime:        true,
+			},
+		}}
+		mgr, _ := setupMgr(fc)
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		})
+		if !errors.Is(err, ErrAPIServerInFlightNotDrained) {
+			t.Fatalf("expected ErrAPIServerInFlightNotDrained, got %v", err)
+		}
+	})
+
+	t.Run("SMUT-16b Gather tearing Pass-1 executing=0 then Pass-2 APPLY timeout aborts drain", func(t *testing.T) {
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		mgr, eng := setupMgr(fc)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pass1Clean := []EndpointScrape{{
+			Address:      "192.168.200.72:6443",
+			PodUID:       "apiserver-uid-1",
+			RestartCount: 0,
+			Metrics: &APIServerMetricsSnapshot{
+				ProcessStartTimeSeconds:    1700000100,
+				ExecutingArkPVCCreate:      0,
+				IndeterminatePVCWriteTotal: 0,
+				HasFlowControlArkPVCCreate: true,
+				HasFlowControlExempt:       true,
+				HasRequestTotal:            true,
+				HasRequestTerminations:     true,
+				HasProcessStartTime:        true,
+			},
+		}}
+		pass2Torn := []EndpointScrape{{
+			Address:      "192.168.200.72:6443",
+			PodUID:       "apiserver-uid-1",
+			RestartCount: 0,
+			Metrics: &APIServerMetricsSnapshot{
+				ProcessStartTimeSeconds:    1700000100,
+				ExecutingArkPVCCreate:      0,
+				IndeterminatePVCWriteTotal: 1,
+				HasFlowControlArkPVCCreate: true,
+				HasFlowControlExempt:       true,
+				HasRequestTotal:            true,
+				HasRequestTerminations:     true,
+				HasProcessStartTime:        true,
+			},
+		}}
+		fc.scrapesQueue = [][]EndpointScrape{pass1Clean, pass2Torn}
+		_, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"})
+		if !errors.Is(err, ErrAPIServerPVCWriteIndeterminate) {
+			t.Fatalf("expected ErrAPIServerPVCWriteIndeterminate on Pass-2 tearing, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		pool := parsePoolDoc("nfs-nas", files[PoolGitPath("nfs-nas")])
+		if pool.Draining {
+			t.Fatal("expected nfs-nas to be restored to Active after drain abort")
+		}
+	})
+
+	t.Run("SMUT-16c apiserver restart between Pass-1 and Pass-2 aborts", func(t *testing.T) {
+		fc := newFakeFenceClient()
+		pass1 := []EndpointScrape{{
+			Address:      "192.168.200.72:6443",
+			PodUID:       "apiserver-uid-1",
+			RestartCount: 0,
+			Metrics: &APIServerMetricsSnapshot{
+				ProcessStartTimeSeconds:    1700000100,
+				HasFlowControlArkPVCCreate: true,
+				HasFlowControlExempt:       true,
+				HasRequestTotal:            true,
+				HasRequestTerminations:     true,
+				HasProcessStartTime:        true,
+			},
+		}}
+		pass2Restarted := []EndpointScrape{{
+			Address:      "192.168.200.72:6443",
+			PodUID:       "apiserver-uid-2",
+			RestartCount: 1,
+			Metrics: &APIServerMetricsSnapshot{
+				ProcessStartTimeSeconds:    1700000999,
+				IndeterminatePVCWriteTotal: 0,
+				HasFlowControlArkPVCCreate: true,
+				HasFlowControlExempt:       true,
+				HasRequestTotal:            true,
+				HasRequestTerminations:     true,
+				HasProcessStartTime:        true,
+			},
+		}}
+		fc.scrapesQueue = [][]EndpointScrape{pass1, pass2Restarted}
+		mgr, _ := setupMgr(fc)
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		})
+		if !errors.Is(err, ErrAPIServerPVCWriteIndeterminate) {
+			t.Fatalf("expected ErrAPIServerPVCWriteIndeterminate on restart discontinuity, got %v", err)
+		}
+	})
+
+	t.Run("Unsupported scope gate rejects dynamic pool create", func(t *testing.T) {
+		fc := newFakeFenceClient()
+		fc.unsupportedReason = ErrPoolQuiescenceUnsupported
+		mgr, _ := setupMgr(fc)
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		})
+		if !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+			t.Fatalf("expected ErrPoolQuiescenceUnsupported, got %v", err)
+		}
+	})
+}
+
+func TestNodeDiskProbeIsolationSwapDegradedAndHCIProvisioning(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeFenceClient()
+	fc.autoCreateLiveSCOnList = true
+	fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "ark-disk-probe-n1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+
+	probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{}}
+	talos := &fakeTalosClient{configured: false}
+	mgr := NewManager(ManagerOptions{
+		Engine:          eng,
+		FenceClient:     fc,
+		ProbeClient:     probe,
+		TalosClient:     talos,
+		PollTimeout:     200 * time.Millisecond,
+		LiveSCWaitLimit: 100 * time.Millisecond,
+		SingleNode:      true,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	nowTS := timestamppb.New(time.Now().UTC())
+	osDisk := &arkv1.NodeDisk{
+		NodeName:       "n1",
+		DevPath:        "/dev/sda",
+		StableId:       "/dev/disk/by-id/scsi-0QEMU_HARDDISK_OS",
+		Serial:         "OS",
+		SizeBytes:      32 * diskprobe.MinHCIDiskBytes,
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
+		ObservedAt:     nowTS,
+	}
+	rawDisk1 := &arkv1.NodeDisk{
+		NodeName:       "n1",
+		DevPath:        "/dev/sdb",
+		StableId:       "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4",
+		Wwn:            "naa.5000c500a1b2c3d4",
+		Serial:         "DISK-D1",
+		SizeBytes:      100 * diskprobe.MinHCIDiskBytes,
+		BusPath:        "pci-0000:00:1f.2-ata-2",
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW,
+		ObservedAt:     nowTS,
+	}
+	rawDisk2 := &arkv1.NodeDisk{
+		NodeName:       "n1",
+		DevPath:        "/dev/sdc",
+		StableId:       "/dev/disk/by-id/wwn-0x5000c500a1b2c3d5",
+		Wwn:            "naa.5000c500a1b2c3d5",
+		Serial:         "DISK-D2",
+		SizeBytes:      100 * diskprobe.MinHCIDiskBytes,
+		BusPath:        "pci-0000:00:1f.2-ata-3",
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW,
+		ObservedAt:     nowTS,
+	}
+	probe.disks["n1"] = []*arkv1.NodeDisk{osDisk, rawDisk1, rawDisk2}
+
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName:         "n2",
+		ReportGeneration: 1,
+		ObservedAt:       nowTS,
+		Disks:            []*arkv1.NodeDisk{rawDisk1},
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("SMUT-6: expected ErrPermissionDenied for cross-node probe spoofing, got %v", err)
+	}
+
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName:         "n1",
+		ReportGeneration: 1,
+		ObservedAt:       nowTS,
+		Disks:            probe.disks["n1"],
+	}); err != nil {
+		t.Fatalf("ReportNodeDisks n1: %v", err)
+	}
+
+	if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "n1",
+		DevPath:           "/dev/sdb",
+		StableId:          "/dev/disk/by-path/pci-0000:00:1f.2-ata-2",
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+		PoolName:          "longhorn-rwx",
+		ExpectedSizeBytes: rawDisk1.SizeBytes,
+	}); !errors.Is(err, diskprobe.ErrDiskByPathForbidden) {
+		t.Fatalf("expected ErrDiskByPathForbidden for by-path selector, got %v", err)
+	}
+
+	respLH, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "n1",
+		DevPath:           "/dev/sdb",
+		StableId:          rawDisk1.StableId,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+		PoolName:          "longhorn-rwx",
+		ExpectedSizeBytes: rawDisk1.SizeBytes,
+	})
+	if err != nil {
+		t.Fatalf("ProvisionNodeDisk Longhorn: %v", err)
+	}
+	if respLH.TalosPatchApplied || respLH.Disk.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT {
+		t.Fatalf("expected guided AWAITING_TALOS_MOUNT response, got %+v", respLH)
+	}
+	if !strings.Contains(respLH.GuidedTalosPatchYaml, `disk.wwid == "naa.5000c500a1b2c3d4"`) ||
+		strings.Contains(respLH.GuidedTalosPatchYaml, "bus_path") {
+		t.Fatalf("invalid guided Talos YAML:\n%s", respLH.GuidedTalosPatchYaml)
+	}
+
+	respCeph, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "n1",
+		DevPath:           "/dev/sdc",
+		StableId:          rawDisk2.StableId,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH,
+		PoolName:          "ceph-rbd",
+		ExpectedSizeBytes: rawDisk2.SizeBytes,
+	})
+	if err != nil {
+		t.Fatalf("ProvisionNodeDisk RookCeph: %v", err)
+	}
+	if respCeph.Disk.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING {
+		t.Fatalf("expected PROVISIONING for Rook-Ceph, got %v", respCeph.Disk.ClaimPhase)
+	}
+	files, _ := eng.CurrentTreeFiles()
+	cephYAML := string(files[RookCephClusterGitPath])
+	if !strings.Contains(cephYAML, "useAllNodes: false") ||
+		!strings.Contains(cephYAML, "useAllDevices: false") ||
+		!strings.Contains(cephYAML, rawDisk2.StableId) ||
+		strings.Contains(cephYAML, "by-path") {
+		t.Fatalf("invalid CephCluster YAML:\n%s", cephYAML)
+	}
+
+	foreignSameSlot := &arkv1.NodeDisk{
+		NodeName:       "n1",
+		DevPath:        "/dev/sdb",
+		StableId:       "/dev/disk/by-id/wwn-0x5000c500ffffffff",
+		Wwn:            "naa.5000c500ffffffff",
+		Serial:         "FOREIGN-SWAP",
+		SizeBytes:      100 * diskprobe.MinHCIDiskBytes,
+		BusPath:        "pci-0000:00:1f.2-ata-2",
+		Filesystem:     "ext4",
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE,
+		ObservedAt:     nowTS,
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName:         "n1",
+		ReportGeneration: 2,
+		ObservedAt:       nowTS,
+		Disks:            []*arkv1.NodeDisk{osDisk, foreignSameSlot, rawDisk2},
+	}); err != nil {
+		t.Fatalf("ReportNodeDisks post-swap: %v", err)
+	}
+	filesAfter, _ := eng.CurrentTreeFiles()
+	claimsAfter := parseAllClaimsFromFiles(filesAfter)
+	c1 := claimsAfter["n1::"+rawDisk1.StableId]
+	if c1.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_DEGRADED {
+		t.Fatalf("expected swapped slot claim to degrade, got %v", c1.ClaimPhase)
+	}
+	if _, foreignClaimed := claimsAfter["n1::"+foreignSameSlot.StableId]; foreignClaimed {
+		t.Fatal("foreign swapped disk must never be claimed")
+	}
+}
+
+type scannerProbeClient struct {
+	scanner *diskprobe.HostScanner
+}
+
+func (p *scannerProbeClient) ProbeNodeDisks(ctx context.Context, _ string, _ VerifiedProbeEndpoint) ([]*arkv1.NodeDisk, error) {
+	disks, _, _, err := p.scanner.Scan(ctx)
+	return disks, err
+}
+
+func buildSyntheticProbeHostDir(t *testing.T, writeUdev, writeRO bool, mountContent string) (*diskprobe.HostScanner, string) {
+	t.Helper()
+	root := t.TempDir()
+	hostRoot := filepath.Join(root, "host")
+	for _, dir := range []string{
+		filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "queue"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "queue"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
+		filepath.Join(hostRoot, "sys", "block", "sdc", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sdc", "queue"),
+		filepath.Join(hostRoot, "sys", "block", "sdc", "holders"),
+		filepath.Join(hostRoot, "udev"),
+		filepath.Join(hostRoot, "dev-disk", "by-id"),
+		filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeF := func(p, content string) {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "partition"), "1\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "dev"), "8:1\n")
+	_ = os.Symlink("../../sda1", filepath.Join(hostRoot, "dev-disk", "by-partlabel", "EPHEMERAL"))
+
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), "8:16\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "209715200\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdc", "dev"), "8:32\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdc", "size"), "209715200\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdc", "ro"), "0\n")
+	if writeRO {
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), "0\n")
+	}
+	if writeUdev {
+		writeF(filepath.Join(hostRoot, "udev", "b8:16"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3d9\nE:ID_SERIAL_SHORT=SN-SDB\n")
+	}
+	writeF(filepath.Join(hostRoot, "udev", "b8:32"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3da\nE:ID_SERIAL_SHORT=SN-SDC\n")
+	_ = os.Symlink("../../sdb", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3d9"))
+	_ = os.Symlink("../../sdc", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3da"))
+
+	mp := filepath.Join(root, "mountinfo")
+	if mountContent != "" {
+		writeF(mp, mountContent)
+	}
+	return &diskprobe.HostScanner{HostRoot: hostRoot, MountinfoPath: mp, NodeName: "n1"}, mp
+}
+
+func TestR2Block1IncompleteProbeObservationBlocksTalosAndCeph(t *testing.T) {
+	ctx := context.Background()
+	sdbID := "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9"
+	diskSize := uint64(209715200 * 512)
+
+	runCase := func(t *testing.T, writeUdev, writeRO, removeMountinfo bool) {
+		t.Helper()
+		sc, mpPath := buildSyntheticProbeHostDir(t, writeUdev, writeRO, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+		if removeMountinfo {
+			_ = os.Remove(mpPath)
+		}
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		talos := &fakeTalosClient{configured: true}
+		mgr := NewManager(ManagerOptions{
+			Engine:          eng,
+			FenceClient:     fc,
+			ProbeClient:     &scannerProbeClient{scanner: sc},
+			TalosClient:     talos,
+			PollTimeout:     150 * time.Millisecond,
+			LiveSCWaitLimit: 100 * time.Millisecond,
+			SingleNode:      false,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		mgr.invMu.Lock()
+		mgr.probeEndpoints["n1"] = VerifiedProbeEndpoint{PodIP: "10.244.0.11", Port: 8444, PodUID: "pod-n1"}
+		mgr.invMu.Unlock()
+
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName:          "n1",
+			DevPath:           "/dev/sdb",
+			StableId:          sdbID,
+			Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+			PoolName:          "longhorn-rwx",
+			ExpectedSizeBytes: diskSize,
+		}); err == nil {
+			t.Fatal("expected incomplete observation to fail closed for Longhorn")
+		}
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName:          "n1",
+			DevPath:           "/dev/sdb",
+			StableId:          sdbID,
+			Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH,
+			PoolName:          "ceph-rbd",
+			ExpectedSizeBytes: diskSize,
+		}); err == nil {
+			t.Fatal("expected incomplete observation to fail closed for Rook-Ceph")
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 Talos calls on incomplete probe, got %d", len(talos.applied))
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatal("expected 0 disk claims on incomplete probe")
+		}
+		if _, ok := files[RookCephClusterGitPath]; ok {
+			t.Fatal("expected 0 CephCluster commits on incomplete probe")
+		}
+		if _, ok := files[PoolGitPath("longhorn-rwx")]; ok {
+			t.Fatal("expected 0 longhorn-rwx pool commits on incomplete probe")
+		}
+		if _, ok := files[PoolGitPath("ceph-rbd")]; ok {
+			t.Fatal("expected 0 ceph-rbd pool commits on incomplete probe")
+		}
+	}
+
+	t.Run("missing udev", func(t *testing.T) { runCase(t, false, true, false) })
+	t.Run("missing ro", func(t *testing.T) { runCase(t, true, false, false) })
+	t.Run("missing mountinfo", func(t *testing.T) { runCase(t, true, true, true) })
+	t.Run("empty 0-byte udev", func(t *testing.T) {
+		sc, _ := buildSyntheticProbeHostDir(t, false, true, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+		if err := os.WriteFile(filepath.Join(sc.HostRoot, "udev", "b8:16"), []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		disks, _, _, err := sc.Scan(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disks[1].StableId != "" || disks[1].Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW {
+			t.Fatalf("empty udev must leave stable_id empty and not FREE_RAW: %+v", disks[1])
+		}
+	})
+	t.Run("corrupted udev", func(t *testing.T) {
+		sc, _ := buildSyntheticProbeHostDir(t, false, true, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+		if err := os.WriteFile(filepath.Join(sc.HostRoot, "udev", "b8:16"), []byte("corrupted\nE:BROKEN\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		disks, _, _, err := sc.Scan(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disks[1].StableId != "" || disks[1].Classification == arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW {
+			t.Fatalf("corrupted udev must leave stable_id empty and not FREE_RAW: %+v", disks[1])
+		}
+	})
+}
+
+func TestR2Block2DuplicateSerialPriority1BlocksAutoAndGuidedTalos(t *testing.T) {
+	ctx := context.Background()
+	nowTS := timestamppb.New(time.Now().UTC())
+	osDisk := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_OS", Serial: "OS-01", SizeBytes: 32 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED, ObservedAt: nowTS}
+	nvme1 := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/nvme0n1", StableId: "/dev/disk/by-id/nvme-eui.0025388901001111", Serial: "DUP-SER-01", SizeBytes: 100 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS}
+	nvme2 := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/nvme1n1", StableId: "/dev/disk/by-id/nvme-eui.0025388901002222", Serial: "DUP-SER-01", SizeBytes: 100 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS}
+
+	for _, autoMode := range []bool{true, false} {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "probe-n1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, nvme1, nvme2}}}
+		talos := &fakeTalosClient{configured: autoMode}
+		mgr := NewManager(ManagerOptions{
+			Engine:          eng,
+			FenceClient:     fc,
+			ProbeClient:     probe,
+			TalosClient:     talos,
+			PollTimeout:     150 * time.Millisecond,
+			LiveSCWaitLimit: 100 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: probe.disks["n1"],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName:          "n1",
+			DevPath:           "/dev/nvme0n1",
+			StableId:          nvme1.StableId,
+			Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+			PoolName:          "longhorn-rwx",
+			ExpectedSizeBytes: nvme1.SizeBytes,
+		}); !errors.Is(err, diskprobe.ErrDiskStableIDUnavailable) {
+			t.Fatalf("autoTalos=%v expected ErrDiskStableIDUnavailable, got %v", autoMode, err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("autoTalos=%v expected 0 Talos calls, got %d", autoMode, len(talos.applied))
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatalf("autoTalos=%v expected 0 claim commits", autoMode)
+		}
+		if _, exists := files[PoolGitPath("longhorn-rwx")]; exists {
+			t.Fatalf("autoTalos=%v expected 0 pool commits", autoMode)
+		}
+	}
+}
+
+func TestR2Block3MountGateExactPathNormalizationAndBothFlowPromotion(t *testing.T) {
+	ctx := context.Background()
+	sdbID := "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9"
+	sdcID := "/dev/disk/by-id/wwn-0x5000c500a1b2c3da"
+	sdbMount := diskprobe.DeterministicMountPath(sdbID)
+	sdcMount := diskprobe.DeterministicMountPath(sdcID)
+	diskSize := uint64(209715200 * 512)
+
+	sc, mpPath := buildSyntheticProbeHostDir(t, true, true, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeFenceClient()
+	fc.autoCreateLiveSCOnList = true
+	fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "probe-n1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+	talos := &fakeTalosClient{configured: false}
+	mgr := NewManager(ManagerOptions{
+		Engine:          eng,
+		FenceClient:     fc,
+		ProbeClient:     &scannerProbeClient{scanner: sc},
+		TalosClient:     talos,
+		PollTimeout:     150 * time.Millisecond,
+		LiveSCWaitLimit: 100 * time.Millisecond,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	initialDisks, gen1, obs1, err := sc.Scan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName: "n1", ReportGeneration: gen1, ObservedAt: timestamppb.New(obs1), Disks: initialDisks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	respGuided, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "n1",
+		DevPath:           "/dev/sdb",
+		StableId:          sdbID,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH,
+		PoolName:          "local-path",
+		ExpectedSizeBytes: diskSize,
+	})
+	if err != nil {
+		t.Fatalf("ProvisionNodeDisk guided local-path: %v", err)
+	}
+	if respGuided.Disk.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT {
+		t.Fatalf("expected AWAITING_TALOS_MOUNT, got %v", respGuided.Disk.ClaimPhase)
+	}
+
+	talos.configured = true
+	respAuto, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "n1",
+		DevPath:           "/dev/sdc",
+		StableId:          sdcID,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+		PoolName:          "longhorn-rwx",
+		ExpectedSizeBytes: diskSize,
+	})
+	if err != nil {
+		t.Fatalf("ProvisionNodeDisk auto longhorn: %v", err)
+	}
+	if respAuto.Disk.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING {
+		t.Fatalf("expected PROVISIONING, got %v", respAuto.Disk.ClaimPhase)
+	}
+
+	filesPre, _ := eng.CurrentTreeFiles()
+	if strings.Contains(string(filesPre[LocalPathConfigGitPath]), sdbMount) {
+		t.Fatal("pre-mount guided local-path must NOT publish mount path to local-path-config.yaml")
+	}
+	if _, exists := filesPre[LonghornNodeGitPath("n1")]; exists {
+		t.Fatal("pre-mount Longhorn must NOT publish longhorn-node-n1.yaml")
+	}
+
+	similarMP := "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n" +
+		fmt.Sprintf("23 1 8:16 / /host%s0 rw - xfs /dev/sdb rw\n", sdbMount) +
+		fmt.Sprintf("24 1 8:32 / /host%s0 rw - xfs /dev/sdc rw\n", sdcMount)
+	if err := os.WriteFile(mpPath, []byte(similarMP), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	simDisks, gen2, obs2, err := sc.Scan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName: "n1", ReportGeneration: gen2, ObservedAt: timestamppb.New(obs2), Disks: simDisks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	filesSim, _ := eng.CurrentTreeFiles()
+	claimsSim := parseAllClaimsFromFiles(filesSim)
+	if claimsSim["n1::"+sdbID].ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY ||
+		claimsSim["n1::"+sdcID].ClaimPhase == arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+		t.Fatalf("similar-prefix mount must NOT promote claims: %+v", claimsSim)
+	}
+
+	exactMP := "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n" +
+		fmt.Sprintf("23 1 8:16 / /host%s rw - xfs /dev/sdb rw\n", sdbMount) +
+		fmt.Sprintf("24 1 8:32 / /host%s rw - xfs /dev/sdc rw\n", sdcMount)
+	if err := os.WriteFile(mpPath, []byte(exactMP), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sdbHolder := filepath.Join(sc.HostRoot, "sys", "block", "sdb", "holders", "dm-0")
+	sdcHolder := filepath.Join(sc.HostRoot, "sys", "block", "sdc", "holders", "dm-0")
+	if err := os.WriteFile(sdbHolder, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sdcHolder, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	heldDisks, genHeld, obsHeld, err := sc.Scan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName: "n1", ReportGeneration: genHeld, ObservedAt: timestamppb.New(obsHeld), Disks: heldDisks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listedHeld, err := mgr.ListNodeDisks(ctx, &arkv1.ListNodeDisksRequest{NodeName: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range listedHeld.Disks {
+		if d.StableId == sdbID || d.StableId == sdcID {
+			if d.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE {
+				t.Fatalf("held disk %s must remain IN_USE after normalization, got %v", d.DevPath, d.Classification)
+			}
+		}
+	}
+	filesHeld, _ := eng.CurrentTreeFiles()
+	claimsHeld := parseAllClaimsFromFiles(filesHeld)
+	if claimsHeld["n1::"+sdbID].ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT {
+		t.Fatalf("held guided disk must stay AWAITING_TALOS_MOUNT, got %+v", claimsHeld["n1::"+sdbID])
+	}
+	if claimsHeld["n1::"+sdcID].ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING {
+		t.Fatalf("held auto disk must stay PROVISIONING, got %+v", claimsHeld["n1::"+sdcID])
+	}
+	if strings.Contains(string(filesHeld[LocalPathConfigGitPath]), sdbMount) {
+		t.Fatal("held guided disk must NOT publish local-path mount")
+	}
+	if _, exists := filesHeld[LonghornNodeGitPath("n1")]; exists {
+		t.Fatal("held auto disk must NOT publish longhorn node CR")
+	}
+	sanitizedDirect := sanitizeReportedDisks("n1", []*arkv1.NodeDisk{
+		{
+			NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_OS",
+			SizeBytes: 32 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
+		},
+		{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: sdbID, Wwn: "naa.5000c500a1b2c3d9", Serial: "SN-SDB",
+			SizeBytes: diskSize, Filesystem: "xfs", Mountpoint: "/var/mnt/ark-59f851b2",
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE,
+		},
+	}, timestamppb.New(obsHeld), 99)
+	if sanitizedDirect[1].Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE {
+		t.Fatalf("sanitizeReportedDisks promoted IN_USE ark-mounted disk to %v", sanitizedDirect[1].Classification)
+	}
+	if err := os.Remove(sdbHolder); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sdcHolder); err != nil {
+		t.Fatal(err)
+	}
+	exactDisks, gen3, obs3, err := sc.Scan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName: "n1", ReportGeneration: gen3, ObservedAt: timestamppb.New(obs3), Disks: exactDisks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	filesPost, _ := eng.CurrentTreeFiles()
+	claimsPost := parseAllClaimsFromFiles(filesPost)
+	if claimsPost["n1::"+sdbID].ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+		t.Fatalf("guided AWAITING_TALOS_MOUNT failed to promote on exact normalized mount: %+v", claimsPost["n1::"+sdbID])
+	}
+	if claimsPost["n1::"+sdcID].ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+		t.Fatalf("auto PROVISIONING failed to promote on exact normalized mount: %+v", claimsPost["n1::"+sdcID])
+	}
+	if !strings.Contains(string(filesPost[LocalPathConfigGitPath]), sdbMount) {
+		t.Fatal("expected exact local-path mount published to local-path-config.yaml")
+	}
+	lhNodeYAML := string(filesPost[LonghornNodeGitPath("n1")])
+	if !strings.Contains(lhNodeYAML, "kind: Node") || !strings.Contains(lhNodeYAML, sdcMount) {
+		t.Fatalf("expected Longhorn Node CR with exact mount %s, got:\n%s", sdcMount, lhNodeYAML)
+	}
+}
+
+func TestR2Block4GitLeaseValidationConcurrencyFenceOwnershipAndPostTalosRecovery(t *testing.T) {
+	ctx := context.Background()
+	nowTS := timestamppb.New(time.Now().UTC())
+	osDisk := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_OS", Serial: "OS-01", SizeBytes: 32 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED, ObservedAt: nowTS}
+	raw1 := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/sdb", StableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4", Wwn: "naa.5000c500a1b2c3d4", Serial: "D1", SizeBytes: 100 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS}
+
+	t.Run("incompatible backend and draining pool block Talos", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		talos := &fakeTalosClient{configured: true}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, raw1}}}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: probe.disks["n1"],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-nas", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: raw1.StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "nfs-nas", ExpectedSizeBytes: raw1.SizeBytes,
+		}); !errors.Is(err, ErrInvalidStorageArg) {
+			t.Fatalf("expected ErrInvalidStorageArg for nfs-nas with Longhorn, got %v", err)
+		}
+		drainingBytes, err := RenderStorageClassYAML("lh-draining", "driver.longhorn.io", "longhorn", "Delete", "WaitForFirstConsumer", false, true, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "seed draining", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: PoolGitPath("lh-draining"), Content: drainingBytes}}}, nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: raw1.StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "lh-draining", ExpectedSizeBytes: raw1.SizeBytes,
+		}); !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("expected ErrPoolHasActivePVCs on draining pool, got %v", err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 Talos calls, got %d", len(talos.applied))
+		}
+	})
+
+	t.Run("two managers race on same disk claim", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, raw1}}}
+		tA := &fakeTalosClient{configured: true}
+		tB := &fakeTalosClient{configured: true}
+		mgrA := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: tA, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond})
+		mgrB := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: tB, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond})
+		if err := mgrA.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		reqReport := &arkv1.ReportNodeDisksRequest{NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: probe.disks["n1"]}
+		_, _ = mgrA.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, reqReport)
+		_, _ = mgrB.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, reqReport)
+
+		reqProv := &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: raw1.StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: raw1.SizeBytes,
+		}
+		var wg sync.WaitGroup
+		var okCount, errCount atomic.Int32
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := mgrA.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", reqProv); err == nil {
+				okCount.Add(1)
+			} else {
+				errCount.Add(1)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := mgrB.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", reqProv); err == nil {
+				okCount.Add(1)
+			} else {
+				errCount.Add(1)
+			}
+		}()
+		wg.Wait()
+		if okCount.Load() != 1 || errCount.Load() != 1 {
+			t.Fatalf("expected 1 success and 1 rejection under race, got ok=%d err=%d", okCount.Load(), errCount.Load())
+		}
+		if len(tA.applied)+len(tB.applied) != 1 {
+			t.Fatalf("expected strictly 1 Talos apply under race, got %d+%d", len(tA.applied), len(tB.applied))
+		}
+	})
+
+	t.Run("post-Talos git failure retains recoverable PROVISIONING claim and fence ownership guards apply", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, raw1}}}
+		talos := &fakeTalosClient{configured: true}
+		mgrA := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond, OrphanFenceGrace: time.Hour})
+		mgrB := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond, OrphanFenceGrace: time.Hour})
+		if err := mgrA.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgrA.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: probe.disks["n1"],
+		})
+
+		otherRef, err := fc.InstallPoolFence(ctx, "fresh-pool", false, "other-mgr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgrB.ReconcileOrphanPoolCreateFences(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := fc.VerifyPoolFence(ctx, "fresh-pool", otherRef); err != nil {
+			t.Fatalf("orphan sweeper deleted another manager's fresh fence: %v", err)
+		}
+
+		fc.onAfterInstallFence = func(poolName string, _ PoolFenceRef) {
+			if poolName == "nfs-lost-fence" {
+				fc.mu.Lock()
+				delete(fc.fences, poolName)
+				fc.fences[poolName] = FenceObjectSummary{PoolName: poolName, IsReserved: true, UID: "hijacked-uid", BindingUID: "hijacked-bind-uid", Owner: "other"}
+				fc.mu.Unlock()
+			}
+		}
+		if _, err := mgrA.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-lost-fence", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected ErrAPIServerFencePropagation when fence UID changes, got %v", err)
+		}
+		if err := fc.VerifyPoolFence(ctx, "nfs-lost-fence", PoolFenceRef{PolicyUID: "hijacked-uid", BindingUID: "hijacked-bind-uid", Owner: "other"}); err != nil {
+			t.Fatalf("rollback deleted foreign fence with non-matching UID: %v", err)
+		}
+
+		talosWrap := &funcTalos{fn: talos.ApplyConfigurationNoReboot}
+		talosWrap.hook = func(_ context.Context, _ string, _ string) error {
+			fc.mu.Lock()
+			delete(fc.fences, "longhorn-rwx")
+			fc.mu.Unlock()
+			return nil
+		}
+		mgrA.talosClient = talosWrap
+		fc.onAfterInstallFence = nil
+		if _, err := mgrA.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: raw1.StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: raw1.SizeBytes,
+		}); !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected second commit to fail on lost fence after Talos, got %v", err)
+		}
+		mgrA.talosClient = talos
+		files, _ := eng.CurrentTreeFiles()
+		claim := parseAllClaimsFromFiles(files)["n1::"+raw1.StableId]
+		if claim.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING {
+			t.Fatalf("expected recoverable PROVISIONING claim after post-Talos failure, got %+v", claim)
+		}
+
+		mountPath := diskprobe.DeterministicMountPath(raw1.StableId)
+		mountedDisk := &arkv1.NodeDisk{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: raw1.StableId, Wwn: raw1.Wwn, Serial: raw1.Serial,
+			SizeBytes: raw1.SizeBytes, Mountpoint: mountPath, Filesystem: "xfs",
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK, ObservedAt: nowTS,
+		}
+		if _, err := mgrA.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 2, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, mountedDisk},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		filesRec, _ := eng.CurrentTreeFiles()
+		if ph := parseAllClaimsFromFiles(filesRec)["n1::"+raw1.StableId].ClaimPhase; ph != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY {
+			t.Fatalf("expected PROVISIONING claim to recover to READY on exact mount report, got %v", ph)
+		}
+	})
+}
+
+func TestR2Block5DefaultPoolSwitchStrictReadinessAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+	fc := newFakeFenceClient()
+	fc.autoCreateLiveSCOnList = true
+	mgr1 := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond, SingleNode: true})
+	mgr2 := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 80 * time.Millisecond, SingleNode: true})
+	if err := mgr1.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr1.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name: "nfs-a", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/a"}, SetDefault: true,
+	}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected SetDefault=true on new pool to fail with ErrBackendNotReady, got %v", err)
+	}
+	if def := mgr1.GitDefaultPool(); def != "local-path" {
+		t.Fatalf("expected local-path to remain default, got %q", def)
+	}
+
+	for _, name := range []string{"nfs-a", "nfs-b"} {
+		if _, err := mgr1.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: name, BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/" + name},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fc.mu.Lock()
+	delete(fc.liveSCs, "nfs-a")
+	fc.autoCreateLiveSCOnList = false
+	fc.mu.Unlock()
+	mgr1.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+	mgr2.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+
+	if _, err := mgr1.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-a"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected ErrBackendNotReady when live SC missing, got %v", err)
+	}
+	fc.mu.Lock()
+	fc.liveSCs["nfs-a"] = &StorageClassSummary{Name: "nfs-a", UID: "sc-uid-nfs-a", ResourceVersion: "1", Provisioner: "nfs.csi.k8s.io", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"}}
+	fc.liveSCs["nfs-b"] = &StorageClassSummary{Name: "nfs-b", UID: "sc-uid-nfs-b", ResourceVersion: "1", Provisioner: "nfs.csi.k8s.io", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"}}
+	fc.liveSCs["lh-pool"] = &StorageClassSummary{Name: "lh-pool", UID: "sc-uid-lh-pool", ResourceVersion: "1", Provisioner: "driver.longhorn.io", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "longhorn"}}
+	fc.liveSCs["ceph-pool"] = &StorageClassSummary{Name: "ceph-pool", UID: "sc-uid-ceph-pool", ResourceVersion: "1", Provisioner: "rook-ceph.rbd.csi.ceph.com", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "rook-ceph"}}
+	fc.mu.Unlock()
+
+	lhSC, _ := RenderStorageClassYAML("lh-pool", "driver.longhorn.io", "longhorn", "Delete", "WaitForFirstConsumer", false, false, nil, nil)
+	cephSC, _ := RenderStorageClassYAML("ceph-pool", "rook-ceph.rbd.csi.ceph.com", "rook-ceph", "Delete", "WaitForFirstConsumer", false, false, nil, nil)
+	_, _, _, _ = eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "seed hci sc", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{
+				{Path: PoolGitPath("lh-pool"), Content: lhSC},
+				{Path: PoolGitPath("ceph-pool"), Content: cephSC},
+			}}, nil
+		})
+	mgr1.UpdateBackendRuntimeState("longhorn", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+	mgr1.UpdateBackendRuntimeState("rook-ceph", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+
+	if _, err := mgr1.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "lh-pool"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected Longhorn without READY disk to reject SetDefault, got %v", err)
+	}
+	if _, err := mgr1.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected Rook-Ceph without CephCluster to reject SetDefault, got %v", err)
+	}
+
+	claimBytes, _ := RenderDiskClaimYAML("n1", "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4", "naa.5000c500a1b2c3d4", "D1", 100*diskprobe.MinHCIDiskBytes, arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, "lh-pool", "/var/mnt/ark-12345678", arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_READY)
+	_, _, _, _ = eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "seed lh claim", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: ClaimGitPath("n1", "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4"), Content: claimBytes}}}, nil
+		})
+	fc.workloadReadyErr["longhorn"] = fmt.Errorf("%w: zero ready longhorn disks", ErrBackendNotReady)
+	if _, err := mgr1.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "lh-pool"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected live workload failure to block SetDefault, got %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr1.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-a"})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = mgr2.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-b"})
+	}()
+	wg.Wait()
+	files, _ := eng.CurrentTreeFiles()
+	defCount := 0
+	for _, p := range parseAllPoolsFromFiles(files) {
+		if p.DefaultPool {
+			defCount++
+		}
+	}
+	if defCount != 1 {
+		t.Fatalf("expected strictly 1 default pool after concurrent SetDefault, got %d", defCount)
+	}
+}
+
+func attachFakeUIDReactor(cs *k8sfake.Clientset) {
+	var seq atomic.Uint64
+	cs.PrependReactor("create", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := action.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		if acc, ok := ca.GetObject().(metav1.Object); ok {
+			if acc.GetUID() == "" {
+				acc.SetUID(types.UID(fmt.Sprintf("fake-uid-%d", seq.Add(1))))
+			}
+			if acc.GetResourceVersion() == "" {
+				acc.SetResourceVersion(strconv.FormatUint(seq.Add(1), 10))
+			}
+		}
+		return false, nil, nil
+	})
+}
+
+func newFakeAPIServerAndClient(
+	t *testing.T,
+	pleType flowcontrolv1.PriorityLevelEnablement,
+	fsTargetPL string,
+	fsSubjects []flowcontrolv1.Subject,
+	fsNamespaces []string,
+	metricsFn func(pass int) string,
+) (*k8sfake.Clientset, *dynfake.FakeDynamicClient, *KubeFenceClusterClient, *httptest.Server, string, string) {
+	t.Helper()
+	var passCounter atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			n := int(passCounter.Add(1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(metricsFn(n)))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/ark-images/persistentvolumeclaims") {
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/ark-images/persistentvolumeclaims"), "/")
+			fenceName := "ark-pvc-fence-nfs-test"
+			if len(parts) > 1 && parts[1] != "" {
+				pool := strings.TrimPrefix(parts[1], "ark-fence-probe-")
+				fenceName = PoolFenceName(pool)
+			} else if rawBody, bErr := io.ReadAll(io.LimitReader(r.Body, 16*1024)); bErr == nil && len(bytes.TrimSpace(rawBody)) > 0 {
+				var pvcDoc struct {
+					Spec struct {
+						StorageClassName string `json:"storageClassName"`
+					} `json:"spec"`
+				}
+				if json.Unmarshal(rawBody, &pvcDoc) == nil && pvcDoc.Spec.StorageClassName != "" {
+					fenceName = PoolFenceName(pvcDoc.Spec.StorageClassName)
+				}
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"denied by ` + fenceName + `"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	ip, portStr, _ := net.SplitHostPort(hostPort)
+	portNum, _ := strconv.Atoi(portStr)
+	port32 := int32(portNum)
+
+	var shares int32 = 30
+	var lim *flowcontrolv1.LimitedPriorityLevelConfiguration
+	if pleType == flowcontrolv1.PriorityLevelEnablementLimited {
+		lim = &flowcontrolv1.LimitedPriorityLevelConfiguration{NominalConcurrencyShares: &shares}
+	}
+	cs := k8sfake.NewSimpleClientset(
+		&flowcontrolv1.PriorityLevelConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-pvc-create"},
+			Spec:       flowcontrolv1.PriorityLevelConfigurationSpec{Type: pleType, Limited: lim},
+		},
+		&flowcontrolv1.FlowSchema{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-pvc-create"},
+			Spec: flowcontrolv1.FlowSchemaSpec{
+				MatchingPrecedence:         3,
+				PriorityLevelConfiguration: flowcontrolv1.PriorityLevelConfigurationReference{Name: fsTargetPL},
+				Rules: []flowcontrolv1.PolicyRulesWithSubjects{{
+					Subjects: fsSubjects,
+					ResourceRules: []flowcontrolv1.ResourcePolicyRule{{
+						APIGroups:  []string{""},
+						Resources:  []string{"persistentvolumeclaims"},
+						Namespaces: fsNamespaces,
+						Verbs:      []string{"create", "patch"},
+					}},
+				}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-1", Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-cp-1", Namespace: "kube-system", UID: "pod-uid-cp1", Labels: map[string]string{"component": "kube-apiserver"}},
+			Status: corev1.PodStatus{
+				HostIP:            ip,
+				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				ContainerStatuses: []corev1.ContainerStatus{{RestartCount: 0}},
+			},
+		},
+		&discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default", Labels: map[string]string{"kubernetes.io/service-name": "kubernetes"}},
+			Ports:      []discoveryv1.EndpointPort{{Port: &port32}},
+			Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{ip}}},
+		},
+		&corev1.Endpoints{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default"},
+			Subsets: []corev1.EndpointSubset{{
+				Addresses: []corev1.EndpointAddress{{IP: ip}},
+				Ports:     []corev1.EndpointPort{{Port: port32}},
+			}},
+		},
+	)
+	attachFakeUIDReactor(cs)
+
+	scheme := runtime.NewScheme()
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}:    "NodeList",
+		{Group: "ceph.rook.io", Version: "v1", Resource: "cephclusters"}: "CephClusterList",
+	})
+	rc := &rest.Config{
+		Host:            srv.URL,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
+	}
+	client := NewKubeFenceClusterClientWithDynamic(cs, dyn, rc)
+	return cs, dyn, client, srv, ip, portStr
+}
+
+func standardHealthyMetrics() string {
+	return `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="ark-pvc-create",priority_level="ark-pvc-create"} 0
+apiserver_flowcontrol_current_executing_requests{flow_schema="exempt",priority_level="exempt"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`
+}
+
+func defaultSubjects() []flowcontrolv1.Subject {
+	return []flowcontrolv1.Subject{
+		{Kind: flowcontrolv1.SubjectKindGroup, Group: &flowcontrolv1.GroupSubject{Name: "system:authenticated"}},
+		{Kind: flowcontrolv1.SubjectKindGroup, Group: &flowcontrolv1.GroupSubject{Name: "system:unauthenticated"}},
+	}
+}
+
+func TestR2Block6KubeFenceClusterClientAPFDriftMalformedMetricsAndSizeCap(t *testing.T) {
+	ctx := context.Background()
+	newMgr := func(fc FenceClusterClient) (*Manager, *gitengine.Engine) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return mgr, eng
+	}
+
+	t.Run("wrong priorityLevelConfiguration rejects", func(t *testing.T) {
+		_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "workload-low", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+			t.Fatalf("expected ErrPoolQuiescenceUnsupported, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("missing system:unauthenticated subject rejects", func(t *testing.T) {
+		subs := []flowcontrolv1.Subject{{Kind: flowcontrolv1.SubjectKindGroup, Group: &flowcontrolv1.GroupSubject{Name: "system:authenticated"}}}
+		_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", subs, []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+			t.Fatalf("expected ErrPoolQuiescenceUnsupported, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("restricted namespace rejects", func(t *testing.T) {
+		_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"default"}, func(int) string { return standardHealthyMetrics() })
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+			t.Fatalf("expected ErrPoolQuiescenceUnsupported, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("new API server added before Pass-2 rejects", func(t *testing.T) {
+		var cs *k8sfake.Clientset
+		var added atomic.Bool
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(pass int) string {
+			if pass == 2 && added.CompareAndSwap(false, true) {
+				_, _ = cs.CoreV1().Nodes().Create(ctx, &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: "cp-2", Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+					Status: corev1.NodeStatus{
+						Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+						Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.168.200.73"}},
+					},
+				}, metav1.CreateOptions{})
+			}
+			return standardHealthyMetrics()
+		})
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrAPIServerPVCWriteIndeterminate) {
+			t.Fatalf("expected ErrAPIServerPVCWriteIndeterminate on new API server before Pass-2, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("TYPE with malformed sample rejects", func(t *testing.T) {
+		_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(pass int) string {
+			if pass >= 3 {
+				return "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1700000100\n# TYPE apiserver_flowcontrol_current_executing_requests gauge\napiserver_flowcontrol_current_executing_requests{priority_level=\"ark-pvc-create\"} 0\n# TYPE apiserver_request_total counter\napiserver_request_total{broken} 1\n"
+			}
+			return standardHealthyMetrics()
+		})
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrAPIServerPVCWriteIndeterminate) {
+			t.Fatalf("expected ErrAPIServerPVCWriteIndeterminate on malformed sample, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("metrics exceeding maxMetricsResponseBytes rejects", func(t *testing.T) {
+		origLimit := maxMetricsResponseBytes
+		t.Cleanup(func() { maxMetricsResponseBytes = origLimit })
+		_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(pass int) string {
+			if pass == 3 {
+				maxMetricsResponseBytes = 512
+				return standardHealthyMetrics() + "# " + strings.Repeat("X", 1024) + "\n"
+			}
+			return standardHealthyMetrics()
+		})
+		mgr, eng := newMgr(client)
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-test", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS, Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/e"},
+		}); !errors.Is(err, ErrAPIServerPVCWriteIndeterminate) {
+			t.Fatalf("expected ErrAPIServerPVCWriteIndeterminate on oversized metrics response, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-test")]; exists {
+			t.Fatal("expected 0 create commits")
+		}
+	})
+
+	t.Run("VerifyBackendWorkloadReady checks Longhorn Node and CephCluster", func(t *testing.T) {
+		_, dyn, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		if err := client.VerifyBackendWorkloadReady(ctx, "longhorn"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected empty Longhorn nodes to fail, got %v", err)
+		}
+		_, err := dyn.Resource(schema.GroupVersionResource{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}).Namespace("longhorn-system").Create(ctx, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "longhorn.io/v1beta2",
+				"kind":       "Node",
+				"metadata":   map[string]any{"name": "n1", "namespace": "longhorn-system"},
+				"spec":       map[string]any{"disks": map[string]any{"ark-123": map[string]any{"allowScheduling": true, "path": "/var/mnt/ark-123"}}},
+				"status": map[string]any{"diskStatus": map[string]any{"ark-123": map[string]any{"conditions": []any{
+					map[string]any{"type": "Ready", "status": "True"},
+					map[string]any{"type": "Schedulable", "status": "True"},
+				}}}},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "longhorn"); err != nil {
+			t.Fatalf("expected ready Longhorn disk to pass, got %v", err)
+		}
+
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected missing CephCluster to fail, got %v", err)
+		}
+		_, err = dyn.Resource(schema.GroupVersionResource{Group: "ceph.rook.io", Version: "v1", Resource: "cephclusters"}).Namespace("rook-ceph").Create(ctx, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "ceph.rook.io/v1",
+				"kind":       "CephCluster",
+				"metadata":   map[string]any{"name": "rook-ceph", "namespace": "rook-ceph"},
+				"spec":       map[string]any{"storage": map[string]any{"nodes": []any{map[string]any{"name": "n1", "devices": []any{map[string]any{"name": "/dev/disk/by-id/wwn-0x5000"}}}}}},
+				"status":     map[string]any{"phase": "Ready"},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
+			t.Fatalf("expected ready CephCluster to pass, got %v", err)
+		}
+	})
+}
+
+func TestR2Block7ManagedSecretOwnershipConflictAndUIDScopedRollback(t *testing.T) {
+	ctx := context.Background()
+	cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+
+	foreignSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "iscsi-conflict-driver-config", Namespace: "democratic-csi"},
+		Data:       map[string][]byte{"driver-config-file.yaml": []byte("foreign: keep")},
+	}
+	if _, err := cs.CoreV1().Secrets("democratic-csi").Create(ctx, foreignSec, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+	mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond})
+	_ = mgr.EnsureStorageInfraSeed(ctx)
+
+	_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name: "iscsi-conflict", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_ISCSI,
+		Iscsi: &arkv1.IscsiPoolConfig{DriverType: "freenas-api-iscsi", Portal: "192.168.200.20:3260", Iqn: "iqn.2026-01.io.ark:san01"},
+	})
+	if !errors.Is(err, ErrPoolAlreadyExists) {
+		t.Fatalf("expected ErrPoolAlreadyExists for foreign secret collision, got %v", err)
+	}
+	gotForeign, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "iscsi-conflict-driver-config", metav1.GetOptions{})
+	if err != nil || string(gotForeign.Data["driver-config-file.yaml"]) != "foreign: keep" {
+		t.Fatalf("foreign secret was modified or deleted: err=%v data=%v", err, gotForeign)
+	}
+
+	secUID, err := client.CreateManagedSecret(ctx, "democratic-csi", "iscsi-abort-driver-config", "iscsi-abort", map[string][]byte{"k": []byte("v")})
+	if err != nil || secUID == "" {
+		t.Fatalf("CreateManagedSecret failed: uid=%q err=%v", secUID, err)
+	}
+	if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "iscsi-abort-driver-config", "iscsi-abort", secUID); err != nil {
+		t.Fatalf("DeleteManagedSecretByUID exact UID failed: %v", err)
+	}
+	if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "iscsi-abort-driver-config", metav1.GetOptions{}); err == nil {
+		t.Fatal("expected exact UID delete to remove managed secret")
+	}
+
+	oldUID, err := client.CreateManagedSecret(ctx, "democratic-csi", "iscsi-replaced-driver-config", "iscsi-replaced", map[string][]byte{"k": []byte("v1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cs.CoreV1().Secrets("democratic-csi").Delete(ctx, "iscsi-replaced-driver-config", metav1.DeleteOptions{})
+	newSec, err := cs.CoreV1().Secrets("democratic-csi").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "iscsi-replaced-driver-config",
+			Namespace: "democratic-csi",
+			Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "iscsi-replaced"},
+		},
+		Data: map[string][]byte{"k": []byte("replacement")},
+	}, metav1.CreateOptions{})
+	if err != nil || newSec.UID == oldUID {
+		t.Fatal(err)
+	}
+	if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "iscsi-replaced-driver-config", "iscsi-replaced", oldUID); err == nil {
+		t.Fatal("expected UID-mismatch delete to refuse removing replacement secret")
+	}
+	if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "iscsi-replaced-driver-config", metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement secret must still exist: %v", err)
+	}
+}
+
+func TestR2Block9NFSAndISCSIDNSFailClosed(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		fn   func(context.Context, string) ([]net.IPAddr, error)
+	}{
+		{"dns error", func(context.Context, string) ([]net.IPAddr, error) { return nil, errors.New("i/o timeout") }},
+		{"empty dns", func(context.Context, string) ([]net.IPAddr, error) { return nil, nil }},
+		{"multi-ip with metadata cidr", func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("192.168.200.10")}, {IP: net.ParseIP("169.254.169.254")}}, nil
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+			fc := newFakeFenceClient()
+			mgr := NewManager(ManagerOptions{
+				Engine: eng, FenceClient: fc, LookupIP: tc.fn,
+				PollTimeout: 100 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+			})
+			_ = mgr.EnsureStorageInfraSeed(ctx)
+			if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+				Name: "nfs-bad", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+				Nfs: &arkv1.NfsPoolConfig{Server: "nas.example.com", Share: "/exports"},
+			}); !errors.Is(err, ErrInvalidNFSEndpoint) {
+				t.Fatalf("expected ErrInvalidNFSEndpoint, got %v", err)
+			}
+			if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+				Name: "iscsi-bad", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_ISCSI,
+				Iscsi: &arkv1.IscsiPoolConfig{DriverType: "freenas-api-iscsi", Portal: "san.example.com:3260", Iqn: "iqn.2026-01.io.ark:san01"},
+			}); !errors.Is(err, ErrInvalidISCSIConfig) {
+				t.Fatalf("expected ErrInvalidISCSIConfig, got %v", err)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if _, ok := files[PoolGitPath("nfs-bad")]; ok {
+				t.Fatal("expected 0 commits for nfs-bad")
+			}
+			if _, ok := files[PoolGitPath("iscsi-bad")]; ok {
+				t.Fatal("expected 0 commits for iscsi-bad")
+			}
+			if len(fc.fences) != 0 {
+				t.Fatalf("expected 0 fences installed, got %d", len(fc.fences))
+			}
+		})
+	}
+}
+
+type hookedLease struct {
+	inner     gitengine.Lease
+	mu        sync.Mutex
+	calls     int
+	onAcquire func(call int)
+}
+
+func (l *hookedLease) Acquire(ctx context.Context) error {
+	l.mu.Lock()
+	l.calls++
+	c := l.calls
+	fn := l.onAcquire
+	l.mu.Unlock()
+	if fn != nil {
+		fn(c)
+	}
+	return l.inner.Acquire(ctx)
+}
+
+func (l *hookedLease) Release(ctx context.Context) error {
+	return l.inner.Release(ctx)
+}
+
+type countingProbeClient struct {
+	mu      sync.Mutex
+	calls   int
+	onProbe func(call int) ([]*arkv1.NodeDisk, error)
+}
+
+func (p *countingProbeClient) ProbeNodeDisks(_ context.Context, _ string, _ VerifiedProbeEndpoint) ([]*arkv1.NodeDisk, error) {
+	p.mu.Lock()
+	p.calls++
+	c := p.calls
+	fn := p.onProbe
+	p.mu.Unlock()
+	return fn(c)
+}
+
+func TestR3Block1FenceBindingReplacementAndInPlaceMutation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("create rejects replaced binding pointing to foreign policy and never deletes replacement", func(t *testing.T) {
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call != 1 {
+				return
+			}
+			fenceName := PoolFenceName("nfs-a")
+			_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, fenceName, metav1.DeleteOptions{})
+			_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   fenceName,
+					UID:    "foreign-bind-uid",
+					Labels: map[string]string{LabelManagedByArk: "true", LabelPoolFence: "nfs-a"},
+				},
+				Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        "foreign-policy",
+					ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+				},
+			}, metav1.CreateOptions{})
+		}
+		hl.mu.Unlock()
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-a", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/a"},
+		})
+		if !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected ErrAPIServerFencePropagation on replaced binding, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[PoolGitPath("nfs-a")]; ok {
+			t.Fatal("expected 0 commits for nfs-a when binding replaced")
+		}
+		gotBind, bErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, PoolFenceName("nfs-a"), metav1.GetOptions{})
+		if bErr != nil || gotBind.UID != "foreign-bind-uid" {
+			t.Fatalf("replacement binding must never be deleted: err=%v bind=%v", bErr, gotBind)
+		}
+		if _, vErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, PoolFenceName("nfs-a"), metav1.GetOptions{}); vErr == nil {
+			t.Fatal("expected original managed policy to be cleaned up")
+		}
+	})
+
+	t.Run("missing policy fallback never deletes managed-labeled replacement binding", func(t *testing.T) {
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call != 1 {
+				return
+			}
+			fenceName := PoolFenceName("nfs-b")
+			_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, fenceName, metav1.DeleteOptions{})
+			_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, fenceName, metav1.DeleteOptions{})
+			_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   fenceName,
+					UID:    "foreign-bind-uid-2",
+					Labels: map[string]string{LabelManagedByArk: "true", LabelPoolFence: "nfs-b"},
+				},
+				Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        "foreign-policy",
+					ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+				},
+			}, metav1.CreateOptions{})
+		}
+		hl.mu.Unlock()
+		_, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-b", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/b"},
+		})
+		if !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected ErrAPIServerFencePropagation, got %v", err)
+		}
+		gotBind, bErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, PoolFenceName("nfs-b"), metav1.GetOptions{})
+		if bErr != nil || gotBind.UID != "foreign-bind-uid-2" {
+			t.Fatalf("replacement binding with ark label must never be deleted: err=%v bind=%v", bErr, gotBind)
+		}
+	})
+
+	t.Run("delete rejects replaced tombstone binding and preserves replacement", func(t *testing.T) {
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-del", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/del"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.StorageV1().StorageClasses().Create(ctx, &storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "nfs-del",
+				Labels:      map[string]string{LabelManagedByArk: "true"},
+				Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"},
+			},
+			Provisioner: "nfs.csi.k8s.io",
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call != 2 {
+				return
+			}
+			fenceName := PoolFenceName("nfs-del")
+			_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, fenceName, metav1.DeleteOptions{})
+			_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   fenceName,
+					UID:    "foreign-tomb-bind",
+					Labels: map[string]string{LabelManagedByArk: "true", LabelPoolFence: "nfs-del"},
+				},
+				Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        "foreign-policy",
+					ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+				},
+			}, metav1.CreateOptions{})
+		}
+		hl.mu.Unlock()
+
+		_, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-del"})
+		if !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected ErrAPIServerFencePropagation on replaced tombstone binding, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, tomb := files[TombstoneGitPath("nfs-del")]; tomb {
+			t.Fatal("expected 0 tombstone commits when binding replaced")
+		}
+		gotBind, bErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, PoolFenceName("nfs-del"), metav1.GetOptions{})
+		if bErr != nil || gotBind.UID != "foreign-tomb-bind" {
+			t.Fatalf("replacement tombstone binding must survive: err=%v bind=%v", bErr, gotBind)
+		}
+	})
+
+	t.Run("same-UID in-place policy and binding mutations reject", func(t *testing.T) {
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		ref, err := client.InstallPoolFence(ctx, "nfs-mut", false, "owner-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyPoolFence(ctx, "nfs-mut", ref); err != nil {
+			t.Fatalf("expected clean fence to pass VerifyPoolFence: %v", err)
+		}
+		fenceName := PoolFenceName("nfs-mut")
+		origVAP, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, fenceName, metav1.GetOptions{})
+		origBind, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, fenceName, metav1.GetOptions{})
+
+		mutateBind := func(name string, fn func(*admissionv1.ValidatingAdmissionPolicyBinding)) {
+			t.Run(name, func(t *testing.T) {
+				b := origBind.DeepCopy()
+				fn(b)
+				if _, uErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, b, metav1.UpdateOptions{}); uErr != nil {
+					t.Fatal(uErr)
+				}
+				if vErr := client.VerifyPoolFence(ctx, "nfs-mut", ref); vErr == nil {
+					t.Fatalf("expected same-UID binding mutation (%s) to fail VerifyPoolFence", name)
+				}
+				_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, origBind.DeepCopy(), metav1.UpdateOptions{})
+			})
+		}
+		mutateBind("retarget binding policyName", func(b *admissionv1.ValidatingAdmissionPolicyBinding) {
+			b.Spec.PolicyName = "other-policy"
+		})
+		mutateBind("downgrade binding validationActions to Audit", func(b *admissionv1.ValidatingAdmissionPolicyBinding) {
+			b.Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
+		})
+		mutateBind("narrow binding matchResources namespaceSelector", func(b *admissionv1.ValidatingAdmissionPolicyBinding) {
+			b.Spec.MatchResources = &admissionv1.MatchResources{
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"env": "bypass"}},
+			}
+		})
+
+		mutatePolicy := func(name string, fn func(*admissionv1.ValidatingAdmissionPolicy)) {
+			t.Run(name, func(t *testing.T) {
+				v := origVAP.DeepCopy()
+				fn(v)
+				if _, uErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, v, metav1.UpdateOptions{}); uErr != nil {
+					t.Fatal(uErr)
+				}
+				if vErr := client.VerifyPoolFence(ctx, "nfs-mut", ref); vErr == nil {
+					t.Fatalf("expected same-UID policy mutation (%s) to fail VerifyPoolFence", name)
+				}
+				_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Update(ctx, origVAP.DeepCopy(), metav1.UpdateOptions{})
+			})
+		}
+		mutatePolicy("failurePolicy Ignore", func(v *admissionv1.ValidatingAdmissionPolicy) {
+			ig := admissionv1.Ignore
+			v.Spec.FailurePolicy = &ig
+		})
+		mutatePolicy("validation expression tampered", func(v *admissionv1.ValidatingAdmissionPolicy) {
+			v.Spec.Validations[0].Expression = "true"
+		})
+		mutatePolicy("matchConditions added", func(v *admissionv1.ValidatingAdmissionPolicy) {
+			v.Spec.MatchConditions = []admissionv1.MatchCondition{{Name: "skip", Expression: "false"}}
+		})
+		mutatePolicy("matchConstraints namespaceSelector added", func(v *admissionv1.ValidatingAdmissionPolicy) {
+			v.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"env": "bypass"}}
+		})
+
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call != 1 {
+				return
+			}
+			b, gErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, PoolFenceName("nfs-mut-create"), metav1.GetOptions{})
+			if gErr == nil {
+				b.Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
+				_, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, b, metav1.UpdateOptions{})
+			}
+		}
+		hl.mu.Unlock()
+		_, cErr := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-mut-create", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/mut"},
+		})
+		if !errors.Is(cErr, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected CreateStoragePool to reject same-UID binding audit mutation, got %v", cErr)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-mut-create")]; exists {
+			t.Fatal("expected 0 commits for mutated fence binding")
+		}
+	})
+}
+
+func TestR3Block2LiveDiskChangesDuringGitLeaseAndPreTalosApply(t *testing.T) {
+	ctx := context.Background()
+	nowTS := timestamppb.New(time.Now().UTC())
+	osDisk := &arkv1.NodeDisk{
+		NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_OS",
+		Serial: "OS-01", SizeBytes: 32 * diskprobe.MinHCIDiskBytes,
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED, ObservedAt: nowTS,
+	}
+	baseDisk := func() *arkv1.NodeDisk {
+		return &arkv1.NodeDisk{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: "/dev/disk/by-id/scsi-0QEMU_HARDDISK_UNIQ-S1",
+			Serial: "UNIQ-S1", SizeBytes: 100 * diskprobe.MinHCIDiskBytes,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS,
+		}
+	}
+	dupDisk := func() *arkv1.NodeDisk {
+		return &arkv1.NodeDisk{
+			NodeName: "n1", DevPath: "/dev/sdc", StableId: "/dev/disk/by-id/nvme-eui.0025388901009999",
+			Serial: "UNIQ-S1", SizeBytes: 100 * diskprobe.MinHCIDiskBytes,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS,
+		}
+	}
+	inUseDisk := func() *arkv1.NodeDisk {
+		d := baseDisk()
+		d.Filesystem = "ext4"
+		d.Classification = arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE
+		return d
+	}
+
+	mutations := []struct {
+		name string
+		list []*arkv1.NodeDisk
+	}{
+		{"duplicate same-size serial added", []*arkv1.NodeDisk{osDisk, baseDisk(), dupDisk()}},
+		{"target disk switched to IN_USE", []*arkv1.NodeDisk{osDisk, inUseDisk()}},
+	}
+
+	for _, mut := range mutations {
+		t.Run("auto-Talos lease-wait "+mut.name, func(t *testing.T) {
+			hl := &hookedLease{inner: gitengine.NewMutexLease()}
+			eng, _ := gitengine.NewMemory(hl)
+			fc := newFakeFenceClient()
+			fc.autoCreateLiveSCOnList = true
+			fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+			probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, baseDisk()}}}
+			talos := &fakeTalosClient{configured: true}
+			mgr := NewManager(ManagerOptions{
+				Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+				PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+			})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+				NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, baseDisk()},
+			})
+			hl.mu.Lock()
+			hl.calls = 0
+			hl.onAcquire = func(call int) {
+				if call == 1 {
+					probe.mu.Lock()
+					probe.disks["n1"] = mut.list
+					probe.mu.Unlock()
+				}
+			}
+			hl.mu.Unlock()
+
+			_, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+				NodeName: "n1", DevPath: "/dev/sdb", StableId: baseDisk().StableId,
+				Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: baseDisk().SizeBytes,
+			})
+			if err == nil {
+				t.Fatalf("expected auto-Talos ProvisionNodeDisk to reject when %s during Git lease wait", mut.name)
+			}
+			if len(talos.applied) != 0 {
+				t.Fatalf("expected 0 Talos applies, got %d", len(talos.applied))
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if len(parseAllClaimsFromFiles(files)) != 0 {
+				t.Fatal("expected 0 claims committed")
+			}
+			if _, exists := files[PoolGitPath("longhorn-rwx")]; exists {
+				t.Fatal("expected 0 pool commits")
+			}
+			if len(fc.fences) != 0 {
+				t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+			}
+		})
+
+		t.Run("auto-Talos pre-apply after reserve "+mut.name, func(t *testing.T) {
+			eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+			fc := newFakeFenceClient()
+			fc.autoCreateLiveSCOnList = true
+			fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+			probe := &countingProbeClient{
+				onProbe: func(call int) ([]*arkv1.NodeDisk, error) {
+					if call <= 3 {
+						return []*arkv1.NodeDisk{osDisk, baseDisk()}, nil
+					}
+					return mut.list, nil
+				},
+			}
+			talos := &fakeTalosClient{configured: true}
+			mgr := NewManager(ManagerOptions{
+				Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+				PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+			})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+				NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, baseDisk()},
+			})
+
+			_, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+				NodeName: "n1", DevPath: "/dev/sdb", StableId: baseDisk().StableId,
+				Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: baseDisk().SizeBytes,
+			})
+			if err == nil {
+				t.Fatalf("expected auto-Talos ProvisionNodeDisk to reject when %s immediately before apply", mut.name)
+			}
+			if len(talos.applied) != 0 {
+				t.Fatalf("expected 0 Talos applies, got %d", len(talos.applied))
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if len(parseAllClaimsFromFiles(files)) != 0 {
+				t.Fatalf("expected reserved claim to be rolled back, got %+v", parseAllClaimsFromFiles(files))
+			}
+			if _, exists := files[PoolGitPath("longhorn-rwx")]; exists {
+				t.Fatal("expected 0 pool commits")
+			}
+			if len(fc.fences) != 0 {
+				t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+			}
+		})
+
+		t.Run("guided-Talos lease-wait "+mut.name, func(t *testing.T) {
+			hl := &hookedLease{inner: gitengine.NewMutexLease()}
+			eng, _ := gitengine.NewMemory(hl)
+			fc := newFakeFenceClient()
+			fc.autoCreateLiveSCOnList = true
+			fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+			probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, baseDisk()}}}
+			mgr := NewManager(ManagerOptions{
+				Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: &fakeTalosClient{configured: false},
+				PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+			})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+				NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, baseDisk()},
+			})
+			hl.mu.Lock()
+			hl.calls = 0
+			hl.onAcquire = func(call int) {
+				if call == 1 {
+					probe.mu.Lock()
+					probe.disks["n1"] = mut.list
+					probe.mu.Unlock()
+				}
+			}
+			hl.mu.Unlock()
+
+			resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+				NodeName: "n1", DevPath: "/dev/sdb", StableId: baseDisk().StableId,
+				Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: baseDisk().SizeBytes,
+			})
+			if err == nil || resp != nil {
+				t.Fatalf("expected guided-Talos rejection without patch return, got resp=%v err=%v", resp, err)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if len(parseAllClaimsFromFiles(files)) != 0 {
+				t.Fatal("expected 0 claims committed")
+			}
+			if len(fc.fences) != 0 {
+				t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+			}
+		})
+
+		t.Run("Rook-Ceph lease-wait "+mut.name, func(t *testing.T) {
+			hl := &hookedLease{inner: gitengine.NewMutexLease()}
+			eng, _ := gitengine.NewMemory(hl)
+			fc := newFakeFenceClient()
+			fc.autoCreateLiveSCOnList = true
+			fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+			probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, baseDisk()}}}
+			mgr := NewManager(ManagerOptions{
+				Engine: eng, FenceClient: fc, ProbeClient: probe,
+				PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+			})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+				NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, baseDisk()},
+			})
+			hl.mu.Lock()
+			hl.calls = 0
+			hl.onAcquire = func(call int) {
+				if call == 1 {
+					probe.mu.Lock()
+					probe.disks["n1"] = mut.list
+					probe.mu.Unlock()
+				}
+			}
+			hl.mu.Unlock()
+
+			_, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+				NodeName: "n1", DevPath: "/dev/sdb", StableId: baseDisk().StableId,
+				Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH, PoolName: "ceph-rbd", ExpectedSizeBytes: baseDisk().SizeBytes,
+			})
+			if err == nil {
+				t.Fatalf("expected Rook-Ceph rejection when %s during Git lease wait", mut.name)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if len(parseAllClaimsFromFiles(files)) != 0 {
+				t.Fatal("expected 0 claims committed")
+			}
+			if _, hasCeph := files[RookCephClusterGitPath]; hasCeph {
+				t.Fatal("expected 0 CephCluster OSD commits")
+			}
+			if _, exists := files[PoolGitPath("ceph-rbd")]; exists {
+				t.Fatal("expected 0 ceph-rbd pool commits")
+			}
+			if len(fc.fences) != 0 {
+				t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+			}
+		})
+	}
+}
+
+func TestR3Block4DefaultSwitchRejectsUnreleasedCreateFenceDrainingNilAndLookupErr(t *testing.T) {
+	ctx := context.Background()
+	eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+	fc := newFakeFenceClient()
+	fc.autoCreateLiveSCOnList = false
+	mgr := NewManager(ManagerOptions{
+		Engine: eng, FenceClient: fc, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond, SingleNode: true,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+		Name: "nfs-nas", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/nas"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, fenced := fc.fences["nfs-nas"]; !fenced {
+		t.Fatal("expected create fence to remain installed when live SC did not appear before wait expired")
+	}
+
+	fc.mu.Lock()
+	fc.liveSCs["nfs-nas"] = &StorageClassSummary{Name: "nfs-nas", UID: "sc-uid-nfs-nas", ResourceVersion: "1", Provisioner: "nfs.csi.k8s.io", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"}}
+	fc.liveSCs["nfs-other"] = &StorageClassSummary{Name: "nfs-other", UID: "sc-uid-nfs-other", ResourceVersion: "1", Provisioner: "nfs.csi.k8s.io", Labels: map[string]string{LabelManagedByArk: "true"}, Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"}}
+	fc.mu.Unlock()
+	otherSC, _ := RenderStorageClassYAML("nfs-other", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, false, map[string]string{"server": "192.168.200.10", "share": "/other"}, nil)
+	_, _, _, _ = eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "seed nfs-other", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: PoolGitPath("nfs-other"), Content: otherSC}}}, nil
+		})
+	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected ErrBackendNotReady while nfs-nas create fence unreleased, got %v", err)
+	}
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-other"}); !errors.Is(err, ErrBackendNotReady) {
+		t.Fatalf("expected ErrBackendNotReady for sibling pool while nfs-nas create fence unreleased, got %v", err)
+	}
+	if def := mgr.GitDefaultPool(); def != "local-path" {
+		t.Fatalf("expected local-path to remain default, got %q", def)
+	}
+
+	fc.mu.Lock()
+	fc.listFencesErr = errors.New("apiserver list fences unavailable")
+	fc.mu.Unlock()
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+		t.Fatalf("expected ErrPoolQuiescenceUnsupported when ListPoolFences fails, got %v", err)
+	}
+	fc.mu.Lock()
+	fc.listFencesErr = nil
+	fc.mu.Unlock()
+
+	nilMgr := NewManager(ManagerOptions{Engine: eng, FenceClient: nil, SingleNode: true})
+	nilMgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+	if _, err := nilMgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+		t.Fatalf("expected nil FenceClient to fail closed on SetDefaultStoragePool, got %v", err)
+	}
+
+	if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, fenced := fc.fences["nfs-nas"]; fenced {
+		t.Fatal("expected ReconcileOrphanPoolCreateFences to release nfs-nas fence once live SC exists")
+	}
+
+	drainingSC, _ := RenderStorageClassYAML("nfs-other", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, true, map[string]string{"server": "192.168.200.10", "share": "/other"}, nil)
+	_, _, _, _ = eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "drain nfs-other", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: PoolGitPath("nfs-other"), Content: drainingSC}}}, nil
+		})
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrPoolHasActivePVCs) {
+		t.Fatalf("expected draining sibling pool to block SetDefaultStoragePool, got %v", err)
+	}
+
+	activeSC, _ := RenderStorageClassYAML("nfs-other", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, false, map[string]string{"server": "192.168.200.10", "share": "/other"}, nil)
+	_, _, _, _ = eng.CommitWithLeaseCheck(ctx, "sys", "127.0.0.1", "system", "", "restore nfs-other", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: []gitengine.BundleOp{{Path: PoolGitPath("nfs-other"), Content: activeSC}}}, nil
+		})
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-nas"}); err != nil {
+		t.Fatalf("expected SetDefaultStoragePool nfs-nas to succeed after fence cleanup, got %v", err)
+	}
+	if def := mgr.GitDefaultPool(); def != "nfs-nas" {
+		t.Fatalf("expected nfs-nas to become sole default pool, got %q", def)
+	}
+}
+
+func TestR3Block5MetricsPerQueueObservationAndProbesPVCInterception(t *testing.T) {
+	ctx := context.Background()
+	queueCases := []struct {
+		name    string
+		metrics string
+	}{
+		{
+			name: "only workload-low queue present",
+			metrics: `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="workload-low",priority_level="workload-low"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`,
+		},
+		{
+			name: "only ark-pvc-create queue present without exempt",
+			metrics: `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="ark-pvc-create",priority_level="ark-pvc-create"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`,
+		},
+		{
+			name: "only exempt queue present without ark-pvc-create",
+			metrics: `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="exempt",priority_level="exempt"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`,
+		},
+	}
+
+	for _, tc := range queueCases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, pErr := ParseAPIServerMetrics(strings.NewReader(tc.metrics))
+			if pErr != nil {
+				t.Fatal(pErr)
+			}
+			if snap.HasRequiredFamilies() {
+				t.Fatalf("expected HasRequiredFamilies == false for %s", tc.name)
+			}
+			_, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string {
+				return tc.metrics
+			})
+			eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+			mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 100 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+				Name: "nfs-queue", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+				Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/q"},
+			}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+				t.Fatalf("expected ErrPoolQuiescenceUnsupported for %s, got %v", tc.name, err)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if _, exists := files[PoolGitPath("nfs-queue")]; exists {
+				t.Fatalf("expected 0 commits for %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("stock probes NonResourceRules passes while probes with PVC ResourceRules rejects", func(t *testing.T) {
+		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string {
+			return standardHealthyMetrics()
+		})
+		probesFS := &flowcontrolv1.FlowSchema{
+			ObjectMeta: metav1.ObjectMeta{Name: "probes"},
+			Spec: flowcontrolv1.FlowSchemaSpec{
+				MatchingPrecedence:         2,
+				PriorityLevelConfiguration: flowcontrolv1.PriorityLevelConfigurationReference{Name: "exempt"},
+				Rules: []flowcontrolv1.PolicyRulesWithSubjects{{
+					Subjects: defaultSubjects(),
+					NonResourceRules: []flowcontrolv1.NonResourcePolicyRule{{
+						NonResourceURLs: []string{"/healthz", "/readyz", "/livez"},
+						Verbs:           []string{"get"},
+					}},
+				}},
+			},
+		}
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Create(ctx, probesFS, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.verifyFlowSchema(ctx); err != nil {
+			t.Fatalf("expected stock NonResourceRules-only probes FlowSchema to pass, got %v", err)
+		}
+
+		probesFS.Spec.Rules[0].ResourceRules = []flowcontrolv1.ResourcePolicyRule{{
+			APIGroups:  []string{""},
+			Resources:  []string{"persistentvolumeclaims"},
+			Namespaces: []string{"*"},
+			Verbs:      []string{"create", "patch"},
+		}}
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Update(ctx, probesFS, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 100 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-probes-pvc", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/p"},
+		}); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+			t.Fatalf("expected probes FlowSchema intercepting PVC writes to fail with ErrPoolQuiescenceUnsupported, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, exists := files[PoolGitPath("nfs-probes-pvc")]; exists {
+			t.Fatal("expected 0 commits when probes intercepts PVC writes")
+		}
+	})
+}
+
+func TestC2A2ProvisionNodeDiskPreservesInitialBaselineAndRejectsZeroSize(t *testing.T) {
+	ctx := context.Background()
+	nowTS := timestamppb.New(time.Now().UTC())
+	diskSize := 100 * diskprobe.MinHCIDiskBytes
+	osDisk := &arkv1.NodeDisk{
+		NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_OS",
+		Serial: "OS-01", SizeBytes: 32 * diskprobe.MinHCIDiskBytes,
+		Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED, ObservedAt: nowTS,
+	}
+	origDisk := func() *arkv1.NodeDisk {
+		return &arkv1.NodeDisk{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: "/dev/disk/by-id/scsi-0QEMU_HARDDISK_UNIQ-S1",
+			Wwn: "naa.5000c500a1b2c3d8", Serial: "UNIQ-S1", SizeBytes: diskSize,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS,
+		}
+	}
+	swappedWWNDisk := func() *arkv1.NodeDisk {
+		d := origDisk()
+		d.Wwn = "naa.5000c500a1b2c3d9"
+		return d
+	}
+
+	t.Run("zero expected_size_bytes rejected at request entry", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, origDisk()}}}
+		talos := &fakeTalosClient{configured: true}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, origDisk()},
+		})
+
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx",
+		})
+		if !errors.Is(err, ErrInvalidStorageArg) || resp != nil {
+			t.Fatalf("expected ErrInvalidStorageArg and nil response for zero expected_size_bytes, got resp=%v err=%v", resp, err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 Talos applies, got %d", len(talos.applied))
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatal("expected 0 claims committed")
+		}
+		if _, exists := files[PoolGitPath("longhorn-rwx")]; exists {
+			t.Fatal("expected 0 pool commits")
+		}
+	})
+
+	t.Run("auto-Talos rejects WWN swap during Git lease wait without overwriting baseline", func(t *testing.T) {
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, origDisk()}}}
+		talos := &fakeTalosClient{configured: true}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, origDisk()},
+		})
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call == 1 {
+				probe.mu.Lock()
+				probe.disks["n1"] = []*arkv1.NodeDisk{osDisk, swappedWWNDisk()}
+				probe.mu.Unlock()
+			}
+		}
+		hl.mu.Unlock()
+
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: diskSize,
+		})
+		if !errors.Is(err, ErrDiskIdentityChanged) || resp != nil {
+			t.Fatalf("expected ErrDiskIdentityChanged on WWN swap during Git lease wait, got resp=%v err=%v", resp, err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 Talos applies, got %d", len(talos.applied))
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatal("expected 0 claims committed")
+		}
+		if _, exists := files[PoolGitPath("longhorn-rwx")]; exists {
+			t.Fatal("expected 0 pool commits")
+		}
+		if len(fc.fences) != 0 {
+			t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+		}
+	})
+
+	t.Run("auto-Talos rejects WWN swap right before ApplyConfigurationNoReboot and rolls back claim", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &countingProbeClient{
+			onProbe: func(call int) ([]*arkv1.NodeDisk, error) {
+				if call <= 3 {
+					return []*arkv1.NodeDisk{osDisk, origDisk()}, nil
+				}
+				return []*arkv1.NodeDisk{osDisk, swappedWWNDisk()}, nil
+			},
+		}
+		talos := &fakeTalosClient{configured: true}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, origDisk()},
+		})
+
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: diskSize,
+		})
+		if !errors.Is(err, ErrDiskIdentityChanged) || resp != nil {
+			t.Fatalf("expected ErrDiskIdentityChanged before Talos apply, got resp=%v err=%v", resp, err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 Talos applies, got %d", len(talos.applied))
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatalf("expected 0 surviving claims, got %+v", parseAllClaimsFromFiles(files))
+		}
+		if len(fc.fences) != 0 {
+			t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+		}
+	})
+
+	t.Run("guided-Talos rejects WWN swap during Git lease wait without issuing patch", func(t *testing.T) {
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, origDisk()}}}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: &fakeTalosClient{configured: false},
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, origDisk()},
+		})
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call == 1 {
+				probe.mu.Lock()
+				probe.disks["n1"] = []*arkv1.NodeDisk{osDisk, swappedWWNDisk()}
+				probe.mu.Unlock()
+			}
+		}
+		hl.mu.Unlock()
+
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN, PoolName: "longhorn-rwx", ExpectedSizeBytes: diskSize,
+		})
+		if !errors.Is(err, ErrDiskIdentityChanged) || resp != nil {
+			t.Fatalf("expected guided-Talos ErrDiskIdentityChanged and nil response, got resp=%v err=%v", resp, err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatal("expected 0 claims committed")
+		}
+		if len(fc.fences) != 0 {
+			t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+		}
+	})
+
+	t.Run("Rook-Ceph rejects WWN swap during Git lease wait", func(t *testing.T) {
+		hl := &hookedLease{inner: gitengine.NewMutexLease()}
+		eng, _ := gitengine.NewMemory(hl)
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, origDisk()}}}
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc, ProbeClient: probe,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osDisk, origDisk()},
+		})
+		hl.mu.Lock()
+		hl.calls = 0
+		hl.onAcquire = func(call int) {
+			if call == 1 {
+				probe.mu.Lock()
+				probe.disks["n1"] = []*arkv1.NodeDisk{osDisk, swappedWWNDisk()}
+				probe.mu.Unlock()
+			}
+		}
+		hl.mu.Unlock()
+
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH, PoolName: "ceph-rbd", ExpectedSizeBytes: diskSize,
+		})
+		if !errors.Is(err, ErrDiskIdentityChanged) || resp != nil {
+			t.Fatalf("expected Rook-Ceph ErrDiskIdentityChanged and nil response, got resp=%v err=%v", resp, err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if len(parseAllClaimsFromFiles(files)) != 0 {
+			t.Fatal("expected 0 claims committed")
+		}
+		if _, hasCeph := files[RookCephClusterGitPath]; hasCeph {
+			t.Fatal("expected 0 CephCluster OSD commits")
+		}
+		if len(fc.fences) != 0 {
+			t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
+		}
+	})
+}
+
+func TestC2A2DeletePoolLiveStorageClassGuards(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, liveSC *StorageClassSummary) (*Manager, *gitengine.Engine, *fakeFenceClient) {
+		t.Helper()
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		mgr := NewManager(ManagerOptions{
+			Engine: eng, FenceClient: fc,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-nas", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fc.autoCreateLiveSCOnList = false
+		fc.mu.Lock()
+		if liveSC == nil {
+			delete(fc.liveSCs, "nfs-nas")
+		} else {
+			fc.liveSCs["nfs-nas"] = cloneSCSummary(liveSC)
+		}
+		fc.mu.Unlock()
+		return mgr, eng, fc
+	}
+
+	assertIntact := func(t *testing.T, eng *gitengine.Engine, fc *fakeFenceClient, wantLiveExists bool, wantDefault bool) {
+		t.Helper()
+		files, _ := eng.CurrentTreeFiles()
+		if _, tomb := files[TombstoneGitPath("nfs-nas")]; tomb {
+			t.Fatal("expected 0 tombstone commits")
+		}
+		raw, ok := files[PoolGitPath("nfs-nas")]
+		if !ok {
+			t.Fatal("expected nfs-nas Git pool manifest preserved")
+		}
+		if parsePoolDoc("nfs-nas", raw).Draining {
+			t.Fatal("expected nfs-nas Git pool not stuck draining")
+		}
+		fc.mu.Lock()
+		sc, okLive := fc.liveSCs["nfs-nas"]
+		fenceCount := len(fc.fences)
+		fc.mu.Unlock()
+		if fenceCount != 0 {
+			t.Fatalf("expected 0 leftover fences, got %d", fenceCount)
+		}
+		if okLive != wantLiveExists {
+			t.Fatalf("liveSC exists=%v, want %v", okLive, wantLiveExists)
+		}
+		if wantLiveExists && sc.Default != wantDefault {
+			t.Fatalf("liveSC.Default=%v, want %v", sc.Default, wantDefault)
+		}
+	}
+
+	baseLive := &StorageClassSummary{
+		Name:            "nfs-nas",
+		UID:             "sc-uid-nfs-nas",
+		ResourceVersion: "10",
+		Provisioner:     "nfs.csi.k8s.io",
+		Default:         false,
+		Labels:          map[string]string{LabelManagedByArk: "true"},
+		Annotations:     map[string]string{AnnotationStorageBackend: "csi-driver-nfs"},
+	}
+
+	t.Run("pre-drain LiveStorageClassExists error preserves live default SC and Git", func(t *testing.T) {
+		liveDef := cloneSCSummary(baseLive)
+		liveDef.Default = true
+		mgr, eng, fc := setup(t, liveDef)
+		fc.mu.Lock()
+		fc.liveSCGetErr["nfs-nas"] = errors.New("apiserver timeout")
+		fc.mu.Unlock()
+
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); err == nil {
+			t.Fatal("expected DeleteStoragePool to fail when LiveStorageClassExists returns error")
+		}
+		assertIntact(t, eng, fc, true, true)
+	})
+
+	t.Run("pre-drain missing live StorageClass rejected without tombstone", func(t *testing.T) {
+		mgr, eng, fc := setup(t, nil)
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected ErrBackendNotReady for absent live SC, got %v", err)
+		}
+		assertIntact(t, eng, fc, false, false)
+	})
+
+	t.Run("pre-drain live SC marked default rejected", func(t *testing.T) {
+		liveDef := cloneSCSummary(baseLive)
+		liveDef.Default = true
+		mgr, eng, fc := setup(t, liveDef)
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrCannotDeleteDefaultPool) {
+			t.Fatalf("expected ErrCannotDeleteDefaultPool, got %v", err)
+		}
+		assertIntact(t, eng, fc, true, true)
+	})
+
+	t.Run("pre-drain unmanaged or wrong-target live SC rejected", func(t *testing.T) {
+		unmanaged := cloneSCSummary(baseLive)
+		unmanaged.Labels = nil
+		mgr, eng, fc := setup(t, unmanaged)
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected ErrBackendNotReady for unmanaged live SC, got %v", err)
+		}
+		assertIntact(t, eng, fc, true, false)
+
+		wrongProv := cloneSCSummary(baseLive)
+		wrongProv.Provisioner = "driver.longhorn.io"
+		mgr2, eng2, fc2 := setup(t, wrongProv)
+		if _, err := mgr2.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected ErrBackendNotReady for mismatched provisioner, got %v", err)
+		}
+		assertIntact(t, eng2, fc2, true, false)
+	})
+
+	t.Run("pre-delete recheck catches default flip and UID replacement during drain", func(t *testing.T) {
+		mgr, eng, fc := setup(t, baseLive)
+		var getCalls atomic.Int32
+		fc.mu.Lock()
+		fc.liveSCGetHook = func(poolName string) {
+			if poolName == "nfs-nas" && getCalls.Add(1) == 2 {
+				fc.mu.Lock()
+				fc.liveSCs[poolName].Default = true
+				fc.mu.Unlock()
+			}
+		}
+		fc.mu.Unlock()
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrCannotDeleteDefaultPool) {
+			t.Fatalf("expected pre-delete ErrCannotDeleteDefaultPool, got %v", err)
+		}
+		assertIntact(t, eng, fc, true, true)
+
+		mgr2, eng2, fc2 := setup(t, baseLive)
+		var getCalls2 atomic.Int32
+		fc2.mu.Lock()
+		fc2.liveSCGetHook = func(poolName string) {
+			if poolName == "nfs-nas" && getCalls2.Add(1) == 2 {
+				fc2.mu.Lock()
+				fc2.liveSCs[poolName].UID = "sc-uid-replaced"
+				fc2.mu.Unlock()
+			}
+		}
+		fc2.mu.Unlock()
+		if _, err := mgr2.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected pre-delete UID replacement ErrAPIServerFencePropagation, got %v", err)
+		}
+		assertIntact(t, eng2, fc2, true, false)
+	})
+
+	t.Run("UID and resourceVersion preconditions abort TOCTOU race right before delete", func(t *testing.T) {
+		mgr, eng, fc := setup(t, baseLive)
+		fc.mu.Lock()
+		fc.beforeDeleteLiveSC = func(poolName string) {
+			fc.mu.Lock()
+			fc.liveSCs[poolName].ResourceVersion = "11"
+			fc.liveSCs[poolName].Default = true
+			fc.mu.Unlock()
+		}
+		fc.mu.Unlock()
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); err == nil {
+			t.Fatal("expected resourceVersion precondition conflict")
+		}
+		assertIntact(t, eng, fc, true, true)
+
+		mgr2, eng2, fc2 := setup(t, baseLive)
+		fc2.mu.Lock()
+		fc2.beforeDeleteLiveSC = func(poolName string) {
+			fc2.mu.Lock()
+			fc2.liveSCs[poolName].UID = "sc-uid-race"
+			fc2.mu.Unlock()
+		}
+		fc2.mu.Unlock()
+		if _, err := mgr2.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); err == nil {
+			t.Fatal("expected UID precondition mismatch")
+		}
+		assertIntact(t, eng2, fc2, true, false)
+	})
+}

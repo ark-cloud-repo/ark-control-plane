@@ -183,9 +183,13 @@ type PVCStatusSummary struct {
 }
 
 type StorageClassSummary struct {
-	Name        string
-	Default     bool
-	Annotations map[string]string
+	Name            string
+	UID             types.UID
+	ResourceVersion string
+	Provisioner     string
+	Default         bool
+	Labels          map[string]string
+	Annotations     map[string]string
 }
 
 type PoolFenceRef struct {
@@ -229,7 +233,7 @@ type FenceClusterClient interface {
 	ScrapeAllEndpoints(ctx context.Context, baseline *QuiescenceScopeBaseline) ([]EndpointScrape, error)
 	UncachedListPVCs(ctx context.Context) ([]PVCStatusSummary, error)
 	LiveStorageClassExists(ctx context.Context, poolName string) (bool, *StorageClassSummary, error)
-	DeleteLiveStorageClass(ctx context.Context, poolName string) error
+	DeleteLiveStorageClass(ctx context.Context, poolName string, expectedUID types.UID, expectedResourceVersion string) error
 	ListPoolFences(ctx context.Context) ([]FenceObjectSummary, error)
 	CreateManagedSecret(ctx context.Context, namespace, name, poolName string, data map[string][]byte) (types.UID, error)
 	DeleteManagedSecretByUID(ctx context.Context, namespace, name, poolName string, expectedUID types.UID) error
@@ -1169,18 +1173,29 @@ func (k *KubeFenceClusterClient) LiveStorageClassExists(ctx context.Context, poo
 	isDef := sc.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
 		sc.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
 	return true, &StorageClassSummary{
-		Name:        sc.Name,
-		Default:     isDef,
-		Annotations: sc.Annotations,
+		Name:            sc.Name,
+		UID:             sc.UID,
+		ResourceVersion: sc.ResourceVersion,
+		Provisioner:     sc.Provisioner,
+		Default:         isDef,
+		Labels:          sc.Labels,
+		Annotations:     sc.Annotations,
 	}, nil
 }
 
-func (k *KubeFenceClusterClient) DeleteLiveStorageClass(ctx context.Context, poolName string) error {
-	err := k.kube.StorageV1().StorageClasses().Delete(ctx, poolName, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+func (k *KubeFenceClusterClient) DeleteLiveStorageClass(ctx context.Context, poolName string, expectedUID types.UID, expectedResourceVersion string) error {
+	trimmedRV := strings.TrimSpace(expectedResourceVersion)
+	if expectedUID == "" || trimmedRV == "" {
+		return fmt.Errorf("%w: StorageClass %q UID and resourceVersion preconditions are required for deletion", ErrInvalidStorageArg, poolName)
 	}
-	return nil
+	uid := expectedUID
+	rv := trimmedRV
+	return k.kube.StorageV1().StorageClasses().Delete(ctx, poolName, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{
+			UID:             &uid,
+			ResourceVersion: &rv,
+		},
+	})
 }
 
 func (k *KubeFenceClusterClient) ListPoolFences(ctx context.Context) ([]FenceObjectSummary, error) {
