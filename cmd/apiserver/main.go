@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
@@ -92,6 +94,10 @@ func main() {
 	tlsNodeIP := flag.String("tls-node-ip", "", "node IP SAN for generated leaf certificate")
 	tlsRenewBeforeSecs := flag.Int64("tls-renew-before-secs", 2592000, "renew certificate window in seconds")
 	fluxGitSecretName := flag.String("flux-git-secret-name", "ark-git-internal-token", "Flux Git repository secret name for CA sync")
+	imageImportAllowPrivateLAN := flag.Bool("image-import-allow-private-lan", false, "allow private LAN CIDRs for image URL imports")
+	imageImportAllowHTTP := flag.Bool("image-import-allow-http", false, "allow plaintext HTTP URLs for image imports")
+	imageImportAllowedCIDRs := flag.String("image-import-allowed-cidrs", "", "comma-separated CIDR allowlist for image URL imports")
+	cdiUploadProxyURL := flag.String("cdi-uploadproxy-url", images.DefaultCDIUploadProxyURL, "CDI uploadproxy URL")
 	flag.Parse()
 
 	if *mode != "standalone" && *mode != "kubernetes" {
@@ -303,18 +309,85 @@ func main() {
 		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
 	}
 
+	var syncer *k8s.ClusterSyncer
+	var nodesSyncedFn func() bool
+	if *mode == "kubernetes" {
+		syncer = k8s.NewClusterSyncerWithFluxNamespace(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll, *fluxNamespace)
+		nodesSyncedFn = syncer.HasNodesSynced
+	}
+
+	ssrfPolicy, cidrErr := buildProductionImageSSRFPolicy(*imageImportAllowPrivateLAN, *imageImportAllowHTTP, *imageImportAllowedCIDRs, *mode == "kubernetes", nodesSyncedFn, store)
+	if cidrErr != nil {
+		log.Fatalf("invalid --image-import-allowed-cidrs: %v", cidrErr)
+	}
+	var imgBackend images.Backend
+	if *mode == "kubernetes" {
+		imgBackend = images.NewK8sBackend(kubeClient, dynClient, *cdiUploadProxyURL)
+	} else {
+		imgBackend = images.NewMemoryBackend()
+	}
+	imgReg := images.NewRegistry(images.RegistryOptions{
+		Backend:         imgBackend,
+		StartRecovering: *mode == "kubernetes",
+		SSRFPolicy:      ssrfPolicy,
+		PoolExists: func(name string) bool {
+			_, ok := store.GetStoragePool(name)
+			return ok
+		},
+		DefaultPool: func() string {
+			pools := store.ListStoragePools()
+			for _, p := range pools {
+				if p != nil && p.DefaultPool {
+					return p.Name
+				}
+			}
+			if len(pools) > 0 && pools[0] != nil {
+				return pools[0].Name
+			}
+			return ""
+		},
+	})
+	val.SetImageLookup(imgReg.GetImage)
+	engine.SetTreeObserver(func(_ string, files map[string][]byte) {
+		imgReg.SyncGitReferences(files)
+	})
+
+	tryCompleteImageRecovery := func() {
+		if *mode != "kubernetes" || syncer == nil {
+			return
+		}
+		if !syncer.HasImageAndWorkloadInformersSynced() {
+			return
+		}
+		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
+			log.Printf("sync git image references: %v", err)
+			return
+		}
+		imgReg.SetLiveSynced(true)
+		if imgReg.IsRecovering() {
+			imgReg.CompleteRestartRecovery()
+		}
+	}
+
 	nodeIP := ""
 	if *mode == "kubernetes" {
-		syncer := k8s.NewClusterSyncerWithFluxNamespace(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll, *fluxNamespace)
 		syncer.SetBatchObserver(bw)
+		syncer.SetImageObserver(&clusterImageObserver{reg: imgReg})
+		syncer.SetRequiredInformersSyncedCallback(tryCompleteImageRecovery)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
 		if err := syncer.StartWithSyncTimeout(rootCtx, syncCtx); err != nil {
 			syncCancel()
 			log.Fatalf("start cluster syncer: %v", err)
 		}
 		syncCancel()
+		tryCompleteImageRecovery()
 		nodeIP = firstControllerIP(store.ListNodes())
+	} else {
+		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
+			log.Printf("sync git image references: %v", err)
+		}
 	}
+	go runImageHousekeeping(rootCtx, imgReg, tryCompleteImageRecovery)
 
 	if *pluginsDir != "" {
 		count, err := plugins.ScanAndRegister(*pluginsDir, store)
@@ -385,6 +458,7 @@ func main() {
 		PacketTracer:      packetTracer,
 		JevBridge:         jevClient,
 		BatchWatchdog:     bw,
+		ImageRegistry:     imgReg,
 	}
 	if *fluxWebhookURL != "" || (*mode == "kubernetes" && dynClient != nil) {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
@@ -542,4 +616,85 @@ func firstControllerIP(nodes []*arkv1.Node) string {
 		}
 	}
 	return ""
+}
+
+type clusterImageObserver struct {
+	reg *images.Registry
+}
+
+func (o *clusterImageObserver) UpsertObservedImage(img *arkv1.CatalogImage) {
+	if o.reg != nil {
+		o.reg.UpsertObservedImage(img)
+	}
+}
+
+func (o *clusterImageObserver) RemoveObservedImage(id string) {
+	if o.reg != nil {
+		o.reg.RemoveObservedImage(id)
+	}
+}
+
+func (o *clusterImageObserver) SyncLiveReferences(refs map[string]map[string]struct{}) {
+	if o.reg != nil {
+		o.reg.SyncLiveReferences(refs)
+	}
+}
+
+func buildProductionImageSSRFPolicy(
+	allowLAN, allowHTTP bool,
+	rawCIDRs string,
+	requireClusterNodeIPs bool,
+	nodesSynced func() bool,
+	store *cache.Store,
+) (images.SSRFPolicy, error) {
+	policy, err := parseImageSSRFPolicy(allowLAN, allowHTTP, rawCIDRs)
+	if err != nil {
+		return images.SSRFPolicy{}, err
+	}
+	policy.RequireClusterNodeIPs = requireClusterNodeIPs
+	policy.ClusterNodeIPsSynced = nodesSynced
+	policy.ClusterNodeIPs = func() []net.IP {
+		if store == nil {
+			return nil
+		}
+		return store.ListAllNodeInternalIPs()
+	}
+	return policy, nil
+}
+
+func parseImageSSRFPolicy(allowLAN, allowHTTP bool, rawCIDRs string) (images.SSRFPolicy, error) {
+	policy := images.SSRFPolicy{
+		AllowPrivateLAN: allowLAN,
+		AllowHTTP:       allowHTTP,
+	}
+	for _, raw := range splitCSV(rawCIDRs) {
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			return images.SSRFPolicy{}, fmt.Errorf("parse CIDR %q: %w", raw, err)
+		}
+		policy.AllowedCIDRs = append(policy.AllowedCIDRs, ipNet)
+	}
+	return policy, nil
+}
+
+func runImageHousekeeping(
+	ctx context.Context,
+	imgReg *images.Registry,
+	onTickRecovery func(),
+) {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if onTickRecovery != nil && imgReg != nil && imgReg.IsRecovering() {
+				onTickRecovery()
+			}
+			if imgReg != nil {
+				imgReg.SweepExpiredUploads(ctx)
+			}
+		}
+	}
 }

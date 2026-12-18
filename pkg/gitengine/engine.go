@@ -80,6 +80,7 @@ type LeaseCommitResult struct {
 	Actions        []*arkv1.ActionItem
 	PendingBatchID string
 	PendingBatch   json.RawMessage
+	OnCommitted    func(revID string, files map[string][]byte)
 }
 
 type LeaseCommitFn func(currentHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*LeaseCommitResult, error)
@@ -120,6 +121,7 @@ type Engine struct {
 	repo                   *git.Repository
 	lease                  Lease
 	mirror                 MirrorFunc
+	treeObserver           func(revID string, files map[string][]byte)
 	nextCommitErr          error
 	uploadPackSem          chan struct{}
 	uploadPackMemMu        sync.Mutex
@@ -183,6 +185,39 @@ func (e *Engine) SetMirrorFunc(fn MirrorFunc) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.mirror = fn
+}
+
+func (e *Engine) SetTreeObserver(fn func(revID string, files map[string][]byte)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.treeObserver = fn
+}
+
+func (e *Engine) WithTreeSnapshotLocked(fn func(revID string, files map[string][]byte) error) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		if fn != nil {
+			return fn("", map[string][]byte{})
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	commit, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return err
+	}
+	files, err := readTreeFiles(commit)
+	if err != nil {
+		return err
+	}
+	if fn != nil {
+		return fn(head.Hash().String(), cloneFilesMap(files))
+	}
+	return nil
 }
 
 func (e *Engine) InjectNextCommitError(err error) {
@@ -508,6 +543,13 @@ func (e *Engine) CommitWithLeaseCheck(
 	if err != nil {
 		return nil, nil, curHead, err
 	}
+	// INVARIANT: Publish committed tree snapshots while holding e.mu so readers never reorder HEAD updates.
+	if res.OnCommitted != nil {
+		res.OnCommitted(rev.Id, cloneFilesMap(files))
+	}
+	if e.treeObserver != nil {
+		e.treeObserver(rev.Id, cloneFilesMap(files))
+	}
 	return ev, rev, curHead, nil
 }
 
@@ -734,9 +776,35 @@ func (e *Engine) SimulateRollback(activityID string) (*arkv1.RollbackImpact, err
 	}, nil
 }
 
+func (e *Engine) PreviewRollbackFiles(activityID string) (map[string][]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	targetActivityCommit, _, err := e.findActivityCommitLocked(activityID)
+	if err != nil {
+		return nil, err
+	}
+	if len(targetActivityCommit.ParentHashes) == 0 {
+		return nil, ErrRootRollback
+	}
+	targetCommit, err := e.repo.CommitObject(targetActivityCommit.ParentHashes[0])
+	if err != nil {
+		return nil, err
+	}
+	return readTreeFiles(targetCommit)
+}
+
 func (e *Engine) RollbackToBefore(
 	ctx context.Context,
 	actor, sourceIP, activityID string,
+) (*arkv1.ActivityEvent, *arkv1.RevisionRef, map[string][]byte, error) {
+	return e.RollbackToBeforeWithHook(ctx, actor, sourceIP, activityID, nil)
+}
+
+func (e *Engine) RollbackToBeforeWithHook(
+	ctx context.Context,
+	actor, sourceIP, activityID string,
+	onCommitted func(revID string, files map[string][]byte),
 ) (*arkv1.ActivityEvent, *arkv1.RevisionRef, map[string][]byte, error) {
 	if err := e.lease.Acquire(ctx); err != nil {
 		return nil, nil, nil, err
@@ -814,6 +882,12 @@ func (e *Engine) RollbackToBefore(
 		return nil, nil, nil, err
 	}
 	_ = e.markAllPendingSettledLocked(plumbing.NewHash(rev.Id))
+	if onCommitted != nil {
+		onCommitted(rev.Id, cloneFilesMap(dstFiles))
+	}
+	if e.treeObserver != nil {
+		e.treeObserver(rev.Id, cloneFilesMap(dstFiles))
+	}
 	return ev, rev, dstFiles, nil
 }
 
@@ -875,6 +949,9 @@ func (e *Engine) RestoreToRevision(
 		return nil, nil, nil, err
 	}
 	_ = e.markAllPendingSettledLocked(plumbing.NewHash(rev.Id))
+	if e.treeObserver != nil {
+		e.treeObserver(rev.Id, cloneFilesMap(dstFiles))
+	}
 	return ev, rev, dstFiles, nil
 }
 

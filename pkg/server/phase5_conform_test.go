@@ -1763,34 +1763,34 @@ func TestRealRPCStagedTransactionConformDegradedEscalatesToFatalRollback(t *test
 }
 
 type cpRPCTraceBridge struct {
-	t               *testing.T
-	rec             *trace.Recorder
-	store           *cache.Store
-	mu              sync.Mutex
-	nextRev         int
-	revMap          map[string]int
-	commitCount     int
-	desiredPresent  map[string]bool
-	desiredIP       map[string]string
-	desiredSpec     map[string]int
-	liveState       map[string]string
-	liveIP          map[string]string
-	liveSpec        map[string]int
-	cpTarget        string
-	cpDesiredIP     string
-	cpDesiredSpec   int
-	cpPrevPresent   bool
-	cpPrevIP        string
-	cpPrevSpec      int
-	cpClaimedNewIP  string
-	lastBatchID     string
+	t                   *testing.T
+	rec                 *trace.Recorder
+	store               *cache.Store
+	mu                  sync.Mutex
+	nextRev             int
+	revMap              map[string]int
+	commitCount         int
+	desiredPresent      map[string]bool
+	desiredIP           map[string]string
+	desiredSpec         map[string]int
+	liveState           map[string]string
+	liveIP              map[string]string
+	liveSpec            map[string]int
+	cpTarget            string
+	cpDesiredIP         string
+	cpDesiredSpec       int
+	cpPrevPresent       bool
+	cpPrevIP            string
+	cpPrevSpec          int
+	cpClaimedNewIP      string
+	lastBatchID         string
 	onCommitHandoff     func(target string)
 	priorSwapActive     bool
 	priorSwapRegistered bool
 	priorSwapOldIP      string
-	onLeaseAcquired func()
-	singleRes3IP    bool
-	snapIPByRev     map[int]string
+	onLeaseAcquired     func()
+	singleRes3IP        bool
+	snapIPByRev         map[int]string
 }
 
 func newCPRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, seedHead string) *cpRPCTraceBridge {
@@ -1813,14 +1813,14 @@ func newCPRPCTraceBridge(t *testing.T, rec *trace.Recorder, store *cache.Store, 
 		priorSwapOldIP: "None",
 	}
 	b.record("", nil, map[string]any{
-		"rev":            0,
-		"commitCount":    0,
-		"cpPhase":        "Idle",
-		"gitLease":       "Free",
-		"ipLock":         b.liveIPLocks(),
-		"desiredPresent": cloneBoolMap(b.desiredPresent),
-		"desiredIP":      cloneStrMap(b.desiredIP),
-		"desiredSpec":    cloneIntMap(b.desiredSpec),
+		"rev":                 0,
+		"commitCount":         0,
+		"cpPhase":             "Idle",
+		"gitLease":            "Free",
+		"ipLock":              b.liveIPLocks(),
+		"desiredPresent":      cloneBoolMap(b.desiredPresent),
+		"desiredIP":           cloneStrMap(b.desiredIP),
+		"desiredSpec":         cloneIntMap(b.desiredSpec),
 		"liveState":           cloneStrMap(b.liveState),
 		"liveIP":              cloneStrMap(b.liveIP),
 		"liveSpec":            cloneIntMap(b.liveSpec),
@@ -5410,7 +5410,6 @@ func TestRealRPCStagedConformOverlap3IPRollbackThenRestart(t *testing.T) {
 		}
 	}
 }
-
 
 func TestRealRPCCherryPickConformOverlapCommitWhilePriorSwapActive(t *testing.T) {
 	ctx := context.Background()
