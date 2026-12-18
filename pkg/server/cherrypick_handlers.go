@@ -15,6 +15,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -100,17 +101,31 @@ func (s *services) ExecuteCherryPickRestore(
 	newClaims, oldRetained := s.collectBatchIPClaims([]*arkv1.TransactionOperation{op})
 	var cloneHandles []func(bool)
 	var cloneReservations []images.CloneReservation
+	var releaseRestoredSecret func()
 	if resKind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		if ciSecretName := adapters.ExtractVMCloudInitSecretName(rawBytes); ciSecretName != "" && s.cloudInitMgr != nil {
+			relSec, sErr := s.cloudInitMgr.VerifyAndReserveExistingSecret(ctx, tenant, req.Msg.TargetName, ciSecretName)
+			if sErr != nil {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, sErr)
+			}
+			releaseRestoredSecret = relSec
+		}
 		if doc, parseErr := adapters.ParseManifest(rawBytes); parseErr == nil {
 			var cErr error
 			cloneHandles, cloneReservations, cErr = s.reserveCloneImagesForVMDoc(tenant, req.Msg.TargetName, doc)
 			if cErr != nil {
+				if releaseRestoredSecret != nil {
+					releaseRestoredSecret()
+				}
 				return nil, cErr
 			}
 		}
 	}
 	batchRes, err := s.store.ReserveBatchIPs(newClaims, oldRetained)
 	if err != nil {
+		if releaseRestoredSecret != nil {
+			releaseRestoredSecret()
+		}
 		for _, fn := range cloneHandles {
 			fn(false)
 		}
@@ -119,6 +134,9 @@ func (s *services) ExecuteCherryPickRestore(
 	committed := false
 	defer func() {
 		if !committed {
+			if releaseRestoredSecret != nil {
+				releaseRestoredSecret()
+			}
 			for _, fn := range cloneHandles {
 				fn(false)
 			}
@@ -252,6 +270,10 @@ func (s *services) ExecuteCherryPickRestore(
 						}
 					}
 					cloneHandles = nil
+					if releaseRestoredSecret != nil {
+						releaseRestoredSecret()
+						releaseRestoredSecret = nil
+					}
 				},
 			}, nil
 		},
@@ -289,6 +311,7 @@ func (s *services) ExecuteCherryPickRestore(
 		s.store.CommitBatchReservation(batchRes)
 	}
 	s.applyOpToStore(op, rev)
+	s.gcCloudInitForTenants(ctx, map[string]struct{}{tenant: {}})
 	committed = true
 
 	if s.cpObserver != nil {
@@ -392,7 +415,7 @@ func (s *services) evaluateCherryPick(
 			return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, fErr)
 		}
 	}
-	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithGit(ctx, []*arkv1.TransactionOperation{op}, gitFiles, s.pathWasInGit)
+	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithGit(validator.WithRestoreSecretValidation(ctx), []*arkv1.TransactionOperation{op}, gitFiles, s.pathWasInGit)
 	var netConflictCode string
 	var netConflictMsg string
 	if gitFiles != nil {

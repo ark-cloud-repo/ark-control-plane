@@ -414,6 +414,53 @@ func (r *imageTraceRecorder) OnCompleteRestartRecovery() {
 	r.recordLocked("CompleteRestartRecovery", []any{})
 }
 
+func (r *imageTraceRecorder) OnPrepareCloudInitSecret(vmName, secretName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	vm := r.tlaVMLocked(vmName)
+	sv := r.tlaSecretLocked(vm, secretName)
+	r.state.SecretExists[vm] = appendUniqueSorted(r.state.SecretExists[vm], sv)
+	r.state.VmPendingSecret[vm] = sv
+	r.recordLocked("PrepareCloudInitSecret", []any{vm, sv})
+}
+
+func (r *imageTraceRecorder) OnFailCloudInitCommit(vmName, _ string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	vm := r.tlaVMLocked(vmName)
+	r.state.VmPendingSecret[vm] = "None"
+	r.recordLocked("FailVmCloudInitCommit", []any{vm})
+}
+
+func (r *imageTraceRecorder) OnGcCloudInitSecret(vmName, secretName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	vm := r.tlaVMLocked(vmName)
+	sv := r.tlaSecretLocked(vm, secretName)
+	r.state.SecretExists[vm] = removeFromSlice(r.state.SecretExists[vm], sv)
+	r.state.SecretApproved[vm] = removeFromSlice(r.state.SecretApproved[vm], sv)
+	r.recordLocked("GcUnreferencedCloudInitSecret", []any{vm, sv})
+}
+
+func (r *imageTraceRecorder) RecordCommitVmCloudInit(vmName, imageID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	vm := r.tlaVMLocked(vmName)
+	img := r.tlaImgLocked(imageID)
+	sv := r.state.VmPendingSecret[vm]
+	r.state.CloneReserved[vm] = "None"
+	r.state.VmGitImage[vm] = img
+	r.state.VmGitSecretRef[vm] = sv
+	if sv != "" && sv != "None" {
+		r.state.SecretApproved[vm] = appendUniqueSorted(r.state.SecretApproved[vm], sv)
+	}
+	r.state.VmPendingSecret[vm] = "None"
+	if r.state.VmPhase[vm] == "Absent" {
+		r.state.VmPhase[vm] = "Committed"
+	}
+	r.recordLocked("CommitVmCloudInit", []any{vm, img, "ApprovedController"})
+}
+
 func (r *imageTraceRecorder) RecordLaunchVmWithoutCloudInit(vmName, imageID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -421,12 +468,8 @@ func (r *imageTraceRecorder) RecordLaunchVmWithoutCloudInit(vmName, imageID stri
 	img := r.tlaImgLocked(imageID)
 	r.state.CloneReserved[vm] = "None"
 	r.state.VmGitImage[vm] = img
-	if r.state.ImgSource[img] == "Upload" || r.state.ImgSource[img] == "URL" {
-		r.state.VmPhase[vm] = "Committed"
-	} else {
-		r.state.VmLiveImage[vm] = img
-		r.state.VmPhase[vm] = "Running"
-	}
+	r.state.VmLiveImage[vm] = img
+	r.state.VmPhase[vm] = "Running"
 	r.recordLocked("LaunchVmWithoutCloudInit", []any{vm, img, "ApprovedController"})
 }
 
@@ -455,6 +498,14 @@ func (r *imageTraceRecorder) RecordFinishVmClone(vmName string) {
 		r.state.ActiveClones[img]--
 	}
 	r.recordLocked("FinishVmClone", []any{vm})
+}
+
+func (r *imageTraceRecorder) RecordSyncVmLiveCloudInit(vmName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	vm := r.tlaVMLocked(vmName)
+	r.state.VmLiveSecretRef[vm] = r.state.VmGitSecretRef[vm]
+	r.recordLocked("SyncVmLiveCloudInit", []any{vm})
 }
 
 func (r *imageTraceRecorder) RecordDeleteVmFromGit(vmName string) {
@@ -500,7 +551,7 @@ func setupPhase6Server(
 	t *testing.T,
 	ssrfPolicy images.SSRFPolicy,
 	allowLAN bool,
-) (*Server, arkv1connect.ImageServiceClient, arkv1connect.WorkloadServiceClient, *imageTraceRecorder) {
+) (*Server, arkv1connect.ImageServiceClient, arkv1connect.WorkloadServiceClient, *images.MemoryCloudInitSecretStore, *imageTraceRecorder) {
 	t.Helper()
 	store := cache.NewStore(true)
 	store.UpsertNode(&arkv1.Node{
@@ -547,17 +598,22 @@ func setupPhase6Server(
 		},
 		DefaultPool: func() string { return "ceph-nvme-block" },
 	})
+	ciStore := images.NewMemoryCloudInitSecretStore()
+	ciMgr := images.NewCloudInitManager(ciStore)
+	ciMgr.SetObserver(rec)
+
 	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
 	srv := NewServerWithOptions(store, eng, val, nil, nil, ServerOptions{
 		DisableBatchWatchdog: true,
 		ImageRegistry:        imgReg,
+		CloudInitManager:     ciMgr,
 	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
 	imgCli := arkv1connect.NewImageServiceClient(ts.Client(), ts.URL)
 	wkCli := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
-	return srv, imgCli, wkCli, rec
+	return srv, imgCli, wkCli, ciStore, rec
 }
 
 func makeTestQCOW2Stream(virtualGiB uint64, chunkSize int) ([]byte, []byte, string) {
@@ -577,8 +633,8 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 	cfgPath, tlaPath := imageLifecycleTlaPaths(t)
 	ctx := context.Background()
 
-	t.Run("scenario1_upload_stream_clone_and_restart_recovery", func(t *testing.T) {
-		srv, imgCli, wkCli, rec := setupPhase6Server(t, images.SSRFPolicy{}, false)
+	t.Run("scenario1_upload_stream_cloudinit_rotation_and_fail_commit_gc", func(t *testing.T) {
+		srv, imgCli, wkCli, ciStore, rec := setupPhase6Server(t, images.SSRFPolicy{}, false)
 		ch0, ch1, digest := makeTestQCOW2Stream(20, 4096)
 
 		initResp, err := imgCli.InitImageUpload(ctx, connect.NewRequest(&arkv1.InitImageUploadRequest{
@@ -625,7 +681,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 			t.Fatalf("CompleteImageUpload: %v", err)
 		}
 
-		if _, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		cResp, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
 			TenantId: "default",
 			Name:     "vm1",
 			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
@@ -641,46 +697,70 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 					IpAddress: "10.20.1.31",
 				}},
 			},
-		})); err != nil {
+			CloudInitInput: &arkv1.CloudInitInput{
+				Username: "ubuntu",
+				Password: "initial-secret-password",
+			},
+		}))
+		if err != nil {
 			t.Fatalf("CreateWorkload: %v", err)
 		}
-		rec.RecordLaunchVmWithoutCloudInit("vm1", imgID)
+		rec.RecordCommitVmCloudInit("vm1", imgID)
 
-		srv.ImageRegistry().BeginRestartRecovery()
-		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); connect.CodeOf(err) != connect.CodeUnavailable {
-			t.Fatalf("expected Unavailable during restart recovery, got %v", err)
+		secNameV1 := cResp.Msg.Workload.Spec.CloudInit.SecretName
+		secV1, ok := ciStore.LookupSecret("default", secNameV1)
+		if !ok || secV1.Immutable == nil || !*secV1.Immutable || !strings.Contains(string(secV1.Data["userdata"]), "$6$") {
+			t.Fatalf("expected immutable Secret with $6$ hash, got ok=%v sec=%+v", ok, secV1)
 		}
-		if err := srv.ImageRegistry().SyncGitReferencesFromEngine(srv.engine); err != nil {
-			t.Fatalf("SyncGitReferencesFromEngine: %v", err)
+		if strings.Contains(string(secV1.Data["userdata"]), "initial-secret-password") {
+			t.Fatalf("cloud-init Secret leaked plaintext password")
 		}
-		srv.ImageRegistry().CompleteRestartRecovery()
-		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("expected FailedPrecondition after recovery because VM still in Git, got %v", err)
+		files, _ := srv.engine.CurrentTreeFiles()
+		if strings.Contains(string(files["tenants/default/virtual-machine/vm1/manifest.yaml"]), "initial-secret-password") {
+			t.Fatalf("Git manifest leaked plaintext password")
 		}
 
 		rec.RecordStartLiveVmClone("vm1")
-		srv.ImageRegistry().SyncLiveReferences(map[string]map[string]struct{}{imgID: {"default/vm1": {}}})
 		rec.RecordFinishVmClone("vm1")
 
-		if _, err := wkCli.DeleteWorkload(ctx, connect.NewRequest(&arkv1.DeleteWorkloadRequest{TenantId: "default", Id: "vm1"})); err != nil {
-			t.Fatalf("DeleteWorkload: %v", err)
+		if _, err := wkCli.UpdateWorkload(ctx, connect.NewRequest(&arkv1.UpdateWorkloadRequest{
+			TenantId: "default",
+			Id:       "vm1",
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:            2,
+				MemoryMib:       2048,
+				ImageId:         "nonexistent-image",
+				BootDiskGib:     25,
+				BootStoragePool: "ceph-nvme-block",
+			},
+			CloudInitInput: &arkv1.CloudInitInput{
+				Username: "ubuntu",
+				Password: "should-not-create-secret-before-preflight",
+			},
+		})); err == nil {
+			t.Fatalf("expected preflight rejection for nonexistent image")
 		}
-		rec.RecordDeleteVmFromGit("vm1")
 
-		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("expected FailedPrecondition while live VM reference exists, got %v", err)
+		ciRefV2, relFn, err := srv.CloudInitManager().PrepareSecret(ctx, "default", "vm1", &arkv1.CloudInitInput{
+			Username: "ubuntu",
+			Password: "rotated-password-that-fails-commit",
+		}, false)
+		if err != nil {
+			t.Fatalf("PrepareSecret v2: %v", err)
 		}
-		srv.ImageRegistry().SyncLiveReferences(nil)
-		rec.RecordPruneLiveVm("vm1")
-		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); err != nil {
-			t.Fatalf("DeleteImage after prune: %v", err)
+		relFn(false)
+		if _, gcErr := srv.CloudInitManager().GcUnreferencedSecretsWithEngine(ctx, "default", srv.engine); gcErr != nil {
+			t.Fatalf("GcUnreferencedSecretsWithEngine: %v", gcErr)
+		}
+		if _, stillThere := ciStore.LookupSecret("default", ciRefV2.SecretName); stillThere {
+			t.Fatalf("expected failed-commit Secret %s to be GC'd", ciRefV2.SecretName)
 		}
 
 		runServerEverystateConform(t, cfgPath, tlaPath, rec.WriteFile(t))
 	})
 
 	t.Run("scenario2_abort_frees_upload_and_oci_launch_blocks_delete", func(t *testing.T) {
-		_, imgCli, wkCli, rec := setupPhase6Server(t, images.SSRFPolicy{}, false)
+		_, imgCli, wkCli, _, rec := setupPhase6Server(t, images.SSRFPolicy{}, false)
 		ch0, _, digest := makeTestQCOW2Stream(10, 4096)
 
 		initResp, err := imgCli.InitImageUpload(ctx, connect.NewRequest(&arkv1.InitImageUploadRequest{
@@ -757,7 +837,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 		runServerEverystateConform(t, cfgPath, tlaPath, rec.WriteFile(t))
 	})
 
-	t.Run("scenario3_lan_url_import_clone_and_safe_delete", func(t *testing.T) {
+	t.Run("scenario3_lan_url_import_rotation_and_safe_delete", func(t *testing.T) {
 		ch0, ch1, digest := makeTestQCOW2Stream(10, 2048)
 		payload := append(ch0, ch1...)
 
@@ -785,7 +865,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 				return (&net.Dialer{}).DialContext(ctx, network, lanAddr)
 			},
 		}
-		srv, imgCli, wkCli, rec := setupPhase6Server(t, policy, true)
+		srv, imgCli, wkCli, ciStore, rec := setupPhase6Server(t, policy, true)
 
 		urlResp, err := imgCli.CreateImageFromUrl(ctx, connect.NewRequest(&arkv1.CreateImageFromUrlRequest{
 			Name:           "ubuntu-lan",
@@ -813,7 +893,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 			t.Fatalf("expected URL image READY, got ok=%v cur=%+v", ok, cur)
 		}
 
-		if _, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		c1, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
 			TenantId: "default",
 			Name:     "vm1",
 			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
@@ -829,13 +909,51 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 					IpAddress: "10.20.1.33",
 				}},
 			},
-		})); err != nil {
+			CloudInitInput: &arkv1.CloudInitInput{Username: "ubuntu", Password: "pw1"},
+		}))
+		if err != nil {
 			t.Fatalf("CreateWorkload: %v", err)
 		}
-		rec.RecordLaunchVmWithoutCloudInit("vm1", imgID)
+		secV1 := c1.Msg.Workload.Spec.CloudInit.SecretName
+		rec.RecordCommitVmCloudInit("vm1", imgID)
 		rec.RecordStartLiveVmClone("vm1")
 		srv.ImageRegistry().SyncLiveReferences(map[string]map[string]struct{}{imgID: {"default/vm1": {}}})
+		srv.CloudInitManager().SyncLiveSecretRefs(map[string]map[string]struct{}{"default": {secV1: {}}})
 		rec.RecordFinishVmClone("vm1")
+
+		u1, err := wkCli.UpdateWorkload(ctx, connect.NewRequest(&arkv1.UpdateWorkloadRequest{
+			TenantId: "default",
+			Id:       "vm1",
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:            2,
+				MemoryMib:       2048,
+				ImageId:         imgID,
+				BootDiskGib:     15,
+				BootStoragePool: "ceph-nvme-block",
+				Nics: []*arkv1.NetworkAttachment{{
+					NicName:   "eth0",
+					SubnetId:  "sub-app",
+					IpAddress: "10.20.1.33",
+				}},
+			},
+			CloudInitInput: &arkv1.CloudInitInput{Username: "ubuntu", Password: "pw2"},
+		}))
+		if err != nil {
+			t.Fatalf("UpdateWorkload rotation: %v", err)
+		}
+		secV2 := u1.Msg.Workload.Spec.CloudInit.SecretName
+		rec.RecordCommitVmCloudInit("vm1", imgID)
+
+		if _, stillV1 := ciStore.LookupSecret("default", secV1); !stillV1 {
+			t.Fatalf("expected old Secret %s kept while live VM still uses it", secV1)
+		}
+
+		srv.CloudInitManager().SyncLiveSecretRefs(map[string]map[string]struct{}{"default": {secV2: {}}})
+		rec.RecordSyncVmLiveCloudInit("vm1")
+		_, _ = srv.CloudInitManager().GcUnreferencedSecretsWithEngine(ctx, "default", srv.engine)
+		if _, goneV1 := ciStore.LookupSecret("default", secV1); goneV1 {
+			t.Fatalf("expected rotated-out Secret %s to be GC'd once live VM synced", secV1)
+		}
 
 		if _, err := wkCli.DeleteWorkload(ctx, connect.NewRequest(&arkv1.DeleteWorkloadRequest{TenantId: "default", Id: "vm1"})); err != nil {
 			t.Fatalf("DeleteWorkload: %v", err)
@@ -847,8 +965,95 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 		}
 
 		srv.ImageRegistry().SyncLiveReferences(nil)
+		srv.CloudInitManager().SyncLiveSecretRefs(nil)
 		rec.RecordPruneLiveVm("vm1")
 
+		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); err != nil {
+			t.Fatalf("DeleteImage after prune: %v", err)
+		}
+
+		runServerEverystateConform(t, cfgPath, tlaPath, rec.WriteFile(t))
+	})
+
+	t.Run("scenario4_restart_recovery_blocks_delete_and_handoff_preserves_refs", func(t *testing.T) {
+		srv, imgCli, wkCli, _, rec := setupPhase6Server(t, images.SSRFPolicy{}, false)
+		ch0, ch1, digest := makeTestQCOW2Stream(10, 4096)
+
+		initResp, err := imgCli.InitImageUpload(ctx, connect.NewRequest(&arkv1.InitImageUploadRequest{
+			Name:              "recovery-img",
+			OsFamily:          "Debian",
+			Arch:              "amd64",
+			Format:            arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+			StoragePool:       "ceph-nvme-block",
+			ExpectedSizeBytes: uint64(len(ch0) + len(ch1)),
+			VirtualDiskGib:    10,
+			Sha256Checksum:    digest,
+		}))
+		if err != nil {
+			t.Fatalf("InitImageUpload: %v", err)
+		}
+		imgID := initResp.Msg.Image.Id
+		tok := initResp.Msg.UploadSessionToken
+		_, _ = imgCli.UploadImageChunk(ctx, connect.NewRequest(&arkv1.UploadImageChunkRequest{
+			ImageId: imgID, UploadSessionToken: tok, SequenceNumber: 0, ByteOffset: 0, Data: ch0,
+		}))
+		_, _ = imgCli.UploadImageChunk(ctx, connect.NewRequest(&arkv1.UploadImageChunkRequest{
+			ImageId: imgID, UploadSessionToken: tok, SequenceNumber: 1, ByteOffset: uint64(len(ch0)), Data: ch1,
+		}))
+		_, _ = imgCli.CompleteImageUpload(ctx, connect.NewRequest(&arkv1.CompleteImageUploadRequest{
+			ImageId: imgID, UploadSessionToken: tok, TotalChunks: 2, TotalBytes: uint64(len(ch0) + len(ch1)), Sha256Checksum: digest,
+		}))
+
+		c4, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+			TenantId: "default",
+			Name:     "vm1",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:            2,
+				MemoryMib:       2048,
+				ImageId:         imgID,
+				BootDiskGib:     15,
+				BootStoragePool: "ceph-nvme-block",
+				Nics: []*arkv1.NetworkAttachment{{
+					NicName:   "eth0",
+					SubnetId:  "sub-app",
+					IpAddress: "10.20.1.34",
+				}},
+			},
+			CloudInitInput: &arkv1.CloudInitInput{Username: "debian", Password: "pw"},
+		}))
+		if err != nil {
+			t.Fatalf("CreateWorkload: %v", err)
+		}
+		secV1 := c4.Msg.Workload.Spec.CloudInit.SecretName
+		rec.RecordCommitVmCloudInit("vm1", imgID)
+
+		srv.ImageRegistry().BeginRestartRecovery()
+		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("expected Unavailable during restart recovery, got %v", err)
+		}
+		if err := srv.ImageRegistry().SyncGitReferencesFromEngine(srv.engine); err != nil {
+			t.Fatalf("SyncGitReferencesFromEngine: %v", err)
+		}
+		srv.ImageRegistry().CompleteRestartRecovery()
+
+		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("expected FailedPrecondition after recovery because VM still in Git, got %v", err)
+		}
+
+		rec.RecordStartLiveVmClone("vm1")
+		srv.ImageRegistry().SyncLiveReferences(map[string]map[string]struct{}{imgID: {"default/vm1": {}}})
+		srv.CloudInitManager().SyncLiveSecretRefs(map[string]map[string]struct{}{"default": {secV1: {}}})
+		rec.RecordFinishVmClone("vm1")
+
+		if _, err := wkCli.DeleteWorkload(ctx, connect.NewRequest(&arkv1.DeleteWorkloadRequest{TenantId: "default", Id: "vm1"})); err != nil {
+			t.Fatalf("DeleteWorkload: %v", err)
+		}
+		rec.RecordDeleteVmFromGit("vm1")
+
+		srv.ImageRegistry().SyncLiveReferences(nil)
+		srv.CloudInitManager().SyncLiveSecretRefs(nil)
+		rec.RecordPruneLiveVm("vm1")
 		if _, err := imgCli.DeleteImage(ctx, connect.NewRequest(&arkv1.DeleteImageRequest{Id: imgID})); err != nil {
 			t.Fatalf("DeleteImage after prune: %v", err)
 		}

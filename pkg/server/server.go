@@ -5,13 +5,16 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
@@ -23,6 +26,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -60,6 +64,7 @@ type ServerOptions struct {
 	CherryPickObserver          CherryPickTraceObserver
 	SimulateCrashBeforeWatchdog bool
 	ImageRegistry               *images.Registry
+	CloudInitManager            *images.CloudInitManager
 }
 
 type Server struct {
@@ -71,6 +76,7 @@ type Server struct {
 	batchWatchdog               *watchdog.BatchWatchdog
 	ghostDrafts                 *GhostDraftStore
 	imageReg                    *images.Registry
+	cloudInitMgr                *images.CloudInitManager
 	simulateCrashBeforeWatchdog *atomic.Bool
 	opts                        ServerOptions
 	handler                     http.Handler
@@ -124,6 +130,10 @@ func NewServerWithOptions(
 			_ = imgReg.SyncGitReferencesFromEngine(engine)
 		}
 	}
+	ciMgr := opts.CloudInitManager
+	if ciMgr == nil {
+		ciMgr = images.NewCloudInitManager(images.NewMemoryCloudInitSecretStore())
+	}
 	if engine != nil && imgReg != nil {
 		engine.SetTreeObserver(func(_ string, files map[string][]byte) {
 			imgReg.SyncGitReferences(files)
@@ -131,6 +141,7 @@ func NewServerWithOptions(
 	}
 	if val != nil {
 		val.SetImageLookup(imgReg.GetImage)
+		val.SetCloudInitSecretValidator(ciMgr.VerifyExistingSecret)
 	}
 	crashFlag := &atomic.Bool{}
 	crashFlag.Store(opts.SimulateCrashBeforeWatchdog)
@@ -143,6 +154,7 @@ func NewServerWithOptions(
 		batchWatchdog:               bw,
 		ghostDrafts:                 newGhostDraftStore(),
 		imageReg:                    imgReg,
+		cloudInitMgr:                ciMgr,
 		simulateCrashBeforeWatchdog: crashFlag,
 		opts:                        opts,
 	}
@@ -150,8 +162,74 @@ func NewServerWithOptions(
 	return s
 }
 
+func (s *Server) BootstrapManagedTenantPolicies(ctx context.Context) (int, error) {
+	if s == nil || s.engine == nil || s.validator == nil {
+		return 0, nil
+	}
+	files, err := s.engine.CurrentTreeFiles()
+	if err != nil {
+		return 0, err
+	}
+	tenantSet := make(map[string]struct{})
+	for p := range files {
+		if !strings.HasPrefix(p, "tenants/") {
+			continue
+		}
+		rest := strings.TrimPrefix(p, "tenants/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			continue
+		}
+		t := adapters.NormalizeTenant(rest[:slash])
+		if t == "" || adapters.IsAutoManagedNamespaceExcluded(t) {
+			continue
+		}
+		if s.store != nil && s.store.IsExternalNamespace(t) {
+			continue
+		}
+		tenantSet[t] = struct{}{}
+	}
+	if len(tenantSet) == 0 {
+		return 0, nil
+	}
+	tenants := make([]string, 0, len(tenantSet))
+	for t := range tenantSet {
+		tenants = append(tenants, t)
+	}
+	sort.Strings(tenants)
+
+	var ops []*arkv1.TransactionOperation
+	for i, t := range tenants {
+		ops = append(ops, &arkv1.TransactionOperation{
+			OperationId: fmt.Sprintf("op-bootstrap-tenant-%d", i),
+			Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			TenantId:    t,
+			TargetName:  "bootstrap-probe",
+		})
+	}
+	approvedNS, nsFail := s.validator.ValidateTenantNamespaces(ctx, ops, files)
+	if nsFail != nil {
+		return 0, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage)
+	}
+	svc := &services{
+		store:          s.store,
+		engine:         s.engine,
+		postCommitHook: s.opts.PostCommitHook,
+	}
+	_, _, committedPaths, cErr := svc.commitMissingTenantPolicies(ctx, tenants, approvedNS, "system@ark", "127.0.0.1", "")
+	if cErr != nil {
+		return 0, cErr
+	}
+	return len(committedPaths), nil
+}
+
 func (s *Server) ImageRegistry() *images.Registry {
 	return s.imageReg
+}
+
+func (s *Server) CloudInitManager() *images.CloudInitManager {
+	return s.cloudInitMgr
 }
 
 func (s *Server) SetSimulateCrashBeforeWatchdog(enabled bool) {
@@ -214,6 +292,7 @@ func (s *Server) buildHandler() http.Handler {
 		ghostDrafts:                 s.ghostDrafts,
 		batchWatchdog:               s.batchWatchdog,
 		imageReg:                    s.imageReg,
+		cloudInitMgr:                s.cloudInitMgr,
 		requireAuth:                 s.opts.RequireAuth,
 		stagedObserver:              s.opts.StagedObserver,
 		cpObserver:                  s.opts.CherryPickObserver,

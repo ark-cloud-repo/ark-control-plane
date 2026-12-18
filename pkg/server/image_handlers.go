@@ -292,6 +292,10 @@ func imageConnectError(err error) error {
 	case errors.Is(err, images.ErrImageInUse),
 		errors.Is(err, images.ErrImageNotReady),
 		errors.Is(err, images.ErrImageOwnershipUncertain),
+		errors.Is(err, images.ErrCloudInitSecretNotFound),
+		errors.Is(err, images.ErrCloudInitSecretUnapproved),
+		errors.Is(err, images.ErrCloudInitSystemNamespaceForbidden),
+		errors.Is(err, images.ErrCloudInitTenantNotReady),
 		errors.Is(err, images.ErrUploadSessionExpired),
 		errors.Is(err, images.ErrChunkSequenceMismatch),
 		errors.Is(err, images.ErrChunkOffsetMismatch),
@@ -576,4 +580,70 @@ func (s *services) reserveCloneImagesForVMDoc(tenant, vmName string, doc *adapte
 		reservations = append(reservations, res)
 	}
 	return handles, reservations, nil
+}
+
+func (s *services) gcCloudInitForTenants(ctx context.Context, tenants map[string]struct{}) {
+	if s.cloudInitMgr == nil || s.engine == nil || len(tenants) == 0 {
+		return
+	}
+	for tenant := range tenants {
+		_, _ = s.cloudInitMgr.GcUnreferencedSecretsWithEngine(ctx, tenant, s.engine)
+	}
+}
+
+func cloudInitRefToMap(ref *arkv1.CloudInitReference) map[string]any {
+	if ref == nil {
+		return nil
+	}
+	m := map[string]any{
+		"secret_name":         strings.TrimSpace(ref.SecretName),
+		"username":            strings.TrimSpace(ref.Username),
+		"password_configured": ref.PasswordConfigured,
+	}
+	if len(ref.SshAuthorizedKeys) > 0 {
+		keys := make([]any, 0, len(ref.SshAuthorizedKeys))
+		for _, k := range ref.SshAuthorizedKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				keys = append(keys, trimmed)
+			}
+		}
+		if len(keys) > 0 {
+			m["ssh_authorized_keys"] = keys
+		}
+	}
+	return m
+}
+
+func cloudInitRefFromMap(spec map[string]any) *arkv1.CloudInitReference {
+	raw, ok := spec["cloud_init"].(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	sec := strings.TrimSpace(strFromMap(raw, "secret_name"))
+	user := strings.TrimSpace(strFromMap(raw, "username"))
+	pwCfg, _ := raw["password_configured"].(bool)
+	var keys []string
+	switch rawKeys := raw["ssh_authorized_keys"].(type) {
+	case []any:
+		for _, item := range rawKeys {
+			if k, ok := item.(string); ok && strings.TrimSpace(k) != "" {
+				keys = append(keys, strings.TrimSpace(k))
+			}
+		}
+	case []string:
+		for _, k := range rawKeys {
+			if strings.TrimSpace(k) != "" {
+				keys = append(keys, strings.TrimSpace(k))
+			}
+		}
+	}
+	if sec == "" && user == "" && len(keys) == 0 && !pwCfg {
+		return nil
+	}
+	return &arkv1.CloudInitReference{
+		SecretName:         sec,
+		Username:           user,
+		SshAuthorizedKeys:  keys,
+		PasswordConfigured: pwCfg,
+	}
 }

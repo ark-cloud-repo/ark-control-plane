@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
@@ -321,10 +322,13 @@ func main() {
 		log.Fatalf("invalid --image-import-allowed-cidrs: %v", cidrErr)
 	}
 	var imgBackend images.Backend
+	var ciStore images.CloudInitSecretStore
 	if *mode == "kubernetes" {
 		imgBackend = images.NewK8sBackend(kubeClient, dynClient, *cdiUploadProxyURL)
+		ciStore = images.NewK8sCloudInitSecretStore(kubeClient)
 	} else {
 		imgBackend = images.NewMemoryBackend()
+		ciStore = images.NewMemoryCloudInitSecretStore()
 	}
 	imgReg := images.NewRegistry(images.RegistryOptions{
 		Backend:         imgBackend,
@@ -347,7 +351,10 @@ func main() {
 			return ""
 		},
 	})
+	ciMgr := images.NewCloudInitManager(ciStore)
+	ciMgr.SetLiveSynced(*mode != "kubernetes")
 	val.SetImageLookup(imgReg.GetImage)
+	val.SetCloudInitSecretValidator(ciMgr.VerifyExistingSecret)
 	engine.SetTreeObserver(func(_ string, files map[string][]byte) {
 		imgReg.SyncGitReferences(files)
 	})
@@ -365,6 +372,7 @@ func main() {
 			return
 		}
 		imgReg.SetLiveSynced(true)
+		ciMgr.SetLiveSynced(true)
 		if imgReg.IsRecovering() {
 			imgReg.CompleteRestartRecovery()
 			if imgReg.HasPendingCleanups() {
@@ -380,7 +388,7 @@ func main() {
 	nodeIP := ""
 	if *mode == "kubernetes" {
 		syncer.SetBatchObserver(bw)
-		syncer.SetImageObserver(&clusterImageObserver{reg: imgReg})
+		syncer.SetImageObserver(&clusterImageObserver{reg: imgReg, ciMgr: ciMgr})
 		syncer.SetRequiredInformersSyncedCallback(tryCompleteImageRecovery)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
 		if err := syncer.StartWithSyncTimeout(rootCtx, syncCtx); err != nil {
@@ -395,7 +403,7 @@ func main() {
 			log.Printf("sync git image references: %v", err)
 		}
 	}
-	go runImageHousekeeping(rootCtx, imgReg, tryCompleteImageRecovery)
+	go runImageHousekeeping(rootCtx, imgReg, ciMgr, engine, store, tryCompleteImageRecovery)
 
 	if *pluginsDir != "" {
 		count, err := plugins.ScanAndRegister(*pluginsDir, store)
@@ -467,6 +475,7 @@ func main() {
 		JevBridge:         jevClient,
 		BatchWatchdog:     bw,
 		ImageRegistry:     imgReg,
+		CloudInitManager:  ciMgr,
 	}
 	if *fluxWebhookURL != "" || (*mode == "kubernetes" && dynClient != nil) {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
@@ -486,6 +495,13 @@ func main() {
 	}
 
 	srv := server.NewServerWithOptions(store, engine, val, upg, proxy, opts)
+	bootCtx, bootCancel := context.WithTimeout(rootCtx, 15*time.Second)
+	if bootCount, bootErr := srv.BootstrapManagedTenantPolicies(bootCtx); bootErr != nil {
+		log.Printf("bootstrap managed tenant policies: %v", bootErr)
+	} else if bootCount > 0 {
+		log.Printf("bootstrapped %d tenant policy manifest(s)", bootCount)
+	}
+	bootCancel()
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -627,7 +643,8 @@ func firstControllerIP(nodes []*arkv1.Node) string {
 }
 
 type clusterImageObserver struct {
-	reg *images.Registry
+	reg   *images.Registry
+	ciMgr *images.CloudInitManager
 }
 
 func (o *clusterImageObserver) UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta) {
@@ -645,6 +662,12 @@ func (o *clusterImageObserver) RemoveObservedImage(id string) {
 func (o *clusterImageObserver) SyncLiveReferences(refs map[string]map[string]struct{}) {
 	if o.reg != nil {
 		o.reg.SyncLiveReferences(refs)
+	}
+}
+
+func (o *clusterImageObserver) SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{}) {
+	if o.ciMgr != nil {
+		o.ciMgr.SyncLiveSecretRefs(tenantRefs)
 	}
 }
 
@@ -688,6 +711,9 @@ func parseImageSSRFPolicy(allowLAN, allowHTTP bool, rawCIDRs string) (images.SSR
 func runImageHousekeeping(
 	ctx context.Context,
 	imgReg *images.Registry,
+	ciMgr *images.CloudInitManager,
+	engine *gitengine.Engine,
+	store *cache.Store,
 	onTickRecovery func(),
 ) {
 	ticker := time.NewTicker(1 * time.Minute)
@@ -702,6 +728,41 @@ func runImageHousekeeping(
 			}
 			if imgReg != nil {
 				imgReg.SweepExpiredUploads(ctx)
+			}
+			if ciMgr != nil && engine != nil && ciMgr.IsLiveSynced() {
+				files, err := engine.CurrentTreeFiles()
+				if err != nil {
+					continue
+				}
+				tenants := map[string]struct{}{"default": {}}
+				for t := range adapters.ExtractGitCloudInitSecretsByTenant(files) {
+					tenants[t] = struct{}{}
+				}
+				for p := range files {
+					if !strings.HasPrefix(p, "tenants/") {
+						continue
+					}
+					rest := strings.TrimPrefix(p, "tenants/")
+					if slash := strings.IndexByte(rest, '/'); slash > 0 {
+						t := adapters.NormalizeTenant(rest[:slash])
+						if !images.IsForbiddenCloudInitTenant(t) {
+							tenants[t] = struct{}{}
+						}
+					}
+				}
+				if store != nil {
+					for _, w := range store.ListWorkloads("", 0, "") {
+						if w != nil && strings.TrimSpace(w.TenantId) != "" {
+							t := adapters.NormalizeTenant(w.TenantId)
+							if !images.IsForbiddenCloudInitTenant(t) {
+								tenants[t] = struct{}{}
+							}
+						}
+					}
+				}
+				for t := range tenants {
+					_, _ = ciMgr.GcUnreferencedSecretsWithEngine(ctx, t, engine)
+				}
 			}
 		}
 	}
