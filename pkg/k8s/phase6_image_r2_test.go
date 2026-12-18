@@ -1235,4 +1235,151 @@ func TestR6MixedOwnershipInformerMatrix(t *testing.T) {
 			t.Fatalf("expected 0 backend deletes for terminating unmanaged OCI ConfigMap, got %d", deleteCalls)
 		}
 	})
+
+	t.Run("oci_label_strip_and_data_id_mutation_delete_resync_preserves_other_image", func(t *testing.T) {
+		mem := images.NewMemoryBackend()
+		var deleteCalls int
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			deleteCalls++
+			return nil
+		}
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "")
+		cmStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		syncer.mu.Lock()
+		syncer.imageCMStore = cmStore
+		syncer.mu.Unlock()
+		reg := images.NewRegistry(images.RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+		})
+		syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+		makeOCI := func(id, ociRef string, labels map[string]any, dataID string) *unstructured.Unstructured {
+			meta := map[string]any{
+				"name":      "img-oci-" + id,
+				"namespace": images.ImagesNamespace,
+			}
+			if labels != nil {
+				meta["labels"] = labels
+			}
+			return &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   meta,
+				"data": map[string]any{
+					"id":           dataID,
+					"name":         "oci-" + id,
+					"os_family":    "Ubuntu 24.04",
+					"arch":         "amd64",
+					"oci_ref":      ociRef,
+					"min_disk_gib": "10",
+				},
+			}}
+		}
+
+		cmA := makeOCI("a", "ghcr.io/ark/a:1", managedLabels, "a")
+		cmB := makeOCI("b", "ghcr.io/ark/b:1", managedLabels, "b")
+		cmC := makeOCI("c", "ghcr.io/ark/c:1", managedLabels, "c")
+		_ = cmStore.Add(cmA)
+		_ = cmStore.Add(cmB)
+		_ = cmStore.Add(cmC)
+		syncer.ReconcileObservedCatalogImages()
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		for _, id := range []string{"a", "b", "c"} {
+			cur, ok := reg.GetImage(id)
+			if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+				t.Fatalf("expected %s READY initially, got ok=%v cur=%+v", id, ok, cur)
+			}
+			_, rel, err := reg.ReserveClone(id, "prod-core", "vm-1")
+			if err != nil {
+				t.Fatalf("expected ReserveClone(%s) initially to succeed, got %v", id, err)
+			}
+			rel(false)
+		}
+
+		mutatedA := makeOCI("a", "ghcr.io/ark/a:1", nil, "b")
+		_ = cmStore.Update(mutatedA)
+		syncer.onImageConfigMapUpsert(mutatedA)
+
+		curA, okA := reg.GetImage("a")
+		if !okA || curA.Status == arkv1.ImageStatus_IMAGE_STATUS_READY {
+			t.Fatalf("expected a demoted from READY after label strip + data.id mutation, got ok=%v cur=%+v", okA, curA)
+		}
+		if _, _, err := reg.ReserveClone("a", "prod-core", "vm-1"); !errors.Is(err, images.ErrImageNotReady) {
+			t.Fatalf("expected ErrImageNotReady for a after mutation, got %v", err)
+		}
+		if err := reg.DeleteImage(ctx, "a"); !errors.Is(err, images.ErrImageInUse) && !errors.Is(err, images.ErrImageOwnershipUncertain) {
+			t.Fatalf("expected ErrImageInUse or ErrImageOwnershipUncertain for mutated a, got %v", err)
+		}
+		if deleteCalls != 0 {
+			t.Fatalf("expected 0 backend deletes for mutated a, got %d", deleteCalls)
+		}
+		curB, okB := reg.GetImage("b")
+		if !okB || curB.Status != arkv1.ImageStatus_IMAGE_STATUS_READY || curB.SourceRef != "ghcr.io/ark/b:1" {
+			t.Fatalf("expected b untouched READY, got ok=%v cur=%+v", okB, curB)
+		}
+		_, relB, errB := reg.ReserveClone("b", "prod-core", "vm-1")
+		if errB != nil {
+			t.Fatalf("expected ReserveClone(b) to succeed, got %v", errB)
+		}
+		relB(false)
+
+		_ = cmStore.Delete(mutatedA)
+		syncer.onImageConfigMapDelete(mutatedA)
+		if _, stillA := reg.GetImage("a"); stillA {
+			t.Fatalf("expected a removed after ConfigMap deletion")
+		}
+		if _, _, err := reg.ReserveClone("a", "prod-core", "vm-1"); !errors.Is(err, images.ErrImageNotFound) {
+			t.Fatalf("expected ErrImageNotFound for deleted a, got %v", err)
+		}
+		curB2, okB2 := reg.GetImage("b")
+		if !okB2 || curB2.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+			t.Fatalf("expected b preserved READY after deleting mutatedA, got ok=%v cur=%+v", okB2, curB2)
+		}
+
+		mutatedC := makeOCI("c", "ghcr.io/ark/c:1", nil, "b")
+		_ = cmStore.Update(mutatedC)
+		syncer.onImageConfigMapUpsert(mutatedC)
+		_ = cmStore.Delete(mutatedC)
+		syncer.ReconcileObservedCatalogImages()
+		if _, stillC := reg.GetImage("c"); stillC {
+			t.Fatalf("expected c removed during full resync after delete without DeleteFunc")
+		}
+		if _, _, err := reg.ReserveClone("c", "prod-core", "vm-1"); !errors.Is(err, images.ErrImageNotFound) {
+			t.Fatalf("expected ErrImageNotFound for resynced deleted c, got %v", err)
+		}
+		if _, relB2, errB2 := reg.ReserveClone("b", "prod-core", "vm-1"); errB2 != nil {
+			t.Fatalf("expected b preserved after resync, got %v", errB2)
+		} else {
+			relB2(false)
+		}
+
+		spoof := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      "spoof-cm",
+				"namespace": images.ImagesNamespace,
+				"labels":    managedLabels,
+			},
+			"data": map[string]any{
+				"id":           "b",
+				"name":         "spoof",
+				"oci_ref":      "ghcr.io/evil/b:latest",
+				"min_disk_gib": "10",
+			},
+		}}
+		_ = cmStore.Add(spoof)
+		syncer.onImageConfigMapUpsert(spoof)
+		_ = cmStore.Delete(spoof)
+		syncer.onImageConfigMapDelete(spoof)
+		curBAfterSpoof, okBAfterSpoof := reg.GetImage("b")
+		if !okBAfterSpoof || curBAfterSpoof.Status != arkv1.ImageStatus_IMAGE_STATUS_READY || curBAfterSpoof.SourceRef != "ghcr.io/ark/b:1" {
+			t.Fatalf("expected spoof-cm upsert/delete to leave b untouched, got ok=%v cur=%+v", okBAfterSpoof, curBAfterSpoof)
+		}
+	})
 }

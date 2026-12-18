@@ -25,7 +25,10 @@ import (
 	k8scache "k8s.io/client-go/tools/cache"
 )
 
-const DefaultFluxNamespace = "flux-system"
+const (
+	DefaultFluxNamespace = "flux-system"
+	ociConfigMapPrefix   = "img-oci-"
+)
 
 var (
 	gvrVM                = schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}
@@ -2039,8 +2042,19 @@ func isInterruptedUploadPhase(phase string) bool {
 	}
 }
 
-func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
-	if u == nil || u.GetNamespace() != "ark-images" {
+func ociImageIDFromConfigMapName(name string) (string, bool) {
+	if !strings.HasPrefix(name, ociConfigMapPrefix) {
+		return "", false
+	}
+	id := strings.TrimPrefix(name, ociConfigMapPrefix)
+	if id == "" || id != strings.TrimSpace(id) {
+		return "", false
+	}
+	return id, true
+}
+
+func (s *ClusterSyncer) reconcileObservedOCIImage(id string, fallback *unstructured.Unstructured, isDelete bool) {
+	if strings.TrimSpace(id) == "" {
 		return
 	}
 	s.catalogImageMu.Lock()
@@ -2049,15 +2063,32 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 	if obs == nil {
 		return
 	}
-	data, _, _ := unstructured.NestedStringMap(u.Object, "data")
-	id := strings.TrimSpace(data["id"])
-	hasLabel := isCatalogLabeledObj(u)
-	if id == "" && (hasLabel || strings.HasPrefix(u.GetName(), "img-oci-")) {
-		id = strings.TrimPrefix(u.GetName(), "img-oci-")
+	s.mu.Lock()
+	cmStore := s.imageCMStore
+	s.mu.Unlock()
+
+	var cm *unstructured.Unstructured
+	if cmStore != nil {
+		if obj, exists, err := cmStore.GetByKey(images.ImagesNamespace + "/" + ociConfigMapPrefix + id); err == nil && exists {
+			cm, _ = obj.(*unstructured.Unstructured)
+		}
+	} else if !isDelete {
+		cm = fallback
 	}
-	if id == "" {
+
+	if cm == nil {
+		_, wasObserved := s.observedOCICatalogIDs[id]
+		if !wasObserved {
+			return
+		}
+		delete(s.observedOCICatalogIDs, id)
+		if _, hasDVDS := s.observedCatalogIDs[id]; !hasDVDS {
+			obs.RemoveObservedImage(id)
+		}
 		return
 	}
+
+	hasLabel := isCatalogLabeledObj(cm)
 	_, wasObserved := s.observedOCICatalogIDs[id]
 	if !hasLabel && !wasObserved {
 		return
@@ -2066,26 +2097,44 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 		s.observedOCICatalogIDs = make(map[string]struct{})
 	}
 	s.observedOCICatalogIDs[id] = struct{}{}
+
+	data, _, _ := unstructured.NestedStringMap(cm.Object, "data")
+	dataID := strings.TrimSpace(data["id"])
+	ociRef := strings.TrimSpace(data["oci_ref"])
+	idMatches := dataID == id
 	var minDiskGiB uint64
 	if rawDisk := strings.TrimSpace(data["min_disk_gib"]); rawDisk != "" {
 		if parsed, err := strconv.ParseUint(rawDisk, 10, 64); err == nil {
 			minDiskGiB = parsed
 		}
 	}
+
+	terminating := isTerminatingObj(cm)
+	rawManaged := isManagedCatalogObj(cm)
+	managed := rawManaged && idMatches
+
 	status := arkv1.ImageStatus_IMAGE_STATUS_READY
 	progress := uint32(100)
 	detail := "OCI registry reference ready"
-	terminating := isTerminatingObj(u)
-	managed := isManagedCatalogObj(u)
-	if terminating {
+	switch {
+	case terminating:
 		status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
 		progress = 0
 		detail = "Deleting catalog image"
-	} else if !managed {
+	case !rawManaged:
 		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
 		progress = 0
 		detail = "Unmanaged OCI catalog object"
+	case !idMatches:
+		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+		progress = 0
+		detail = "OCI catalog ID mismatch"
+	case ociRef == "":
+		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+		progress = 0
+		detail = "Missing OCI registry reference"
 	}
+
 	img := &arkv1.CatalogImage{
 		Id:            id,
 		Name:          strings.TrimSpace(data["name"]),
@@ -2093,43 +2142,37 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 		Arch:          strings.TrimSpace(data["arch"]),
 		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
 		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
-		SourceRef:     strings.TrimSpace(data["oci_ref"]),
+		SourceRef:     ociRef,
 		Status:        status,
 		ProgressPct:   progress,
 		StatusMessage: detail,
 		MinDiskGib:    minDiskGiB,
 	}
-	if !u.GetCreationTimestamp().Time.IsZero() {
-		img.CreatedAt = timestamppb.New(u.GetCreationTimestamp().Time)
+	if !cm.GetCreationTimestamp().Time.IsZero() {
+		img.CreatedAt = timestamppb.New(cm.GetCreationTimestamp().Time)
 	}
 	obs.UpsertObservedImage(img, images.ObservedImageMeta{
 		Managed:     managed,
-		Verified:    managed && !terminating,
+		Verified:    managed && ociRef != "" && !terminating,
 		Terminating: terminating,
 	})
 }
 
+func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
+	if u == nil || u.GetNamespace() != images.ImagesNamespace {
+		return
+	}
+	if id, ok := ociImageIDFromConfigMapName(u.GetName()); ok {
+		s.reconcileObservedOCIImage(id, u, false)
+	}
+}
+
 func (s *ClusterSyncer) onImageConfigMapDelete(u *unstructured.Unstructured) {
-	if u == nil || u.GetNamespace() != "ark-images" {
+	if u == nil || u.GetNamespace() != images.ImagesNamespace {
 		return
 	}
-	s.catalogImageMu.Lock()
-	defer s.catalogImageMu.Unlock()
-	obs := s.getImageObserver()
-	data, _, _ := unstructured.NestedStringMap(u.Object, "data")
-	id := strings.TrimSpace(data["id"])
-	if id == "" {
-		id = strings.TrimPrefix(u.GetName(), "img-oci-")
-	}
-	_, wasObserved := s.observedOCICatalogIDs[id]
-	if !isCatalogLabeledObj(u) && !strings.HasPrefix(u.GetName(), "img-oci-") && !wasObserved {
-		return
-	}
-	if s.observedOCICatalogIDs != nil && id != "" {
-		delete(s.observedOCICatalogIDs, id)
-	}
-	if obs != nil && id != "" {
-		obs.RemoveObservedImage(id)
+	if id, ok := ociImageIDFromConfigMapName(u.GetName()); ok {
+		s.reconcileObservedOCIImage(id, nil, true)
 	}
 }
 
@@ -2230,7 +2273,9 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 		if hook != nil {
 			hook()
 		}
-		obs.RemoveObservedImage(id)
+		if _, hasOCI := s.observedOCICatalogIDs[id]; !hasOCI {
+			obs.RemoveObservedImage(id)
+		}
 		return
 	}
 	hasCatalogLabel := isCatalogLabeledObj(dv) || isCatalogLabeledObj(ds)
@@ -2454,12 +2499,33 @@ func (s *ClusterSyncer) ReconcileObservedCatalogImages() {
 	for _, id := range ids {
 		s.reconcileObservedCatalogImage(id)
 	}
+	ociSeen := make(map[string]struct{})
 	if cmStore != nil {
 		for _, obj := range cmStore.List() {
-			if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
-				s.onImageConfigMapUpsert(u)
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok || u == nil || u.GetNamespace() != images.ImagesNamespace {
+				continue
+			}
+			if !isCatalogLabeledObj(u) {
+				continue
+			}
+			if id, ok := ociImageIDFromConfigMapName(u.GetName()); ok {
+				ociSeen[id] = struct{}{}
 			}
 		}
+	}
+	s.catalogImageMu.Lock()
+	for id := range s.observedOCICatalogIDs {
+		ociSeen[id] = struct{}{}
+	}
+	s.catalogImageMu.Unlock()
+	ociIDs := make([]string, 0, len(ociSeen))
+	for id := range ociSeen {
+		ociIDs = append(ociIDs, id)
+	}
+	sort.Strings(ociIDs)
+	for _, id := range ociIDs {
+		s.reconcileObservedOCIImage(id, nil, false)
 	}
 	s.recomputeLiveImageRefs()
 }

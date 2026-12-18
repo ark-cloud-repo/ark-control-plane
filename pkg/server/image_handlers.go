@@ -299,7 +299,8 @@ func imageConnectError(err error) error {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, images.ErrUploadCleanupFailed):
 		return connect.NewError(connect.CodeInternal, err)
-	case errors.Is(err, images.ErrSSRFBlockedTarget),
+	case errors.Is(err, ErrImageRefConflict),
+		errors.Is(err, images.ErrSSRFBlockedTarget),
 		errors.Is(err, images.ErrSSRFTooManyRedirects),
 		errors.Is(err, images.ErrInvalidImageURL),
 		errors.Is(err, images.ErrPrivateLANDisallowed),
@@ -334,13 +335,40 @@ func defaultStoragePoolFromStore(store *cache.Store) string {
 	return ""
 }
 
+var ErrImageRefConflict = errors.New("IMAGE_REF_CONFLICT")
+
+func rawOpForEnrichment(
+	rawByOpID map[string]*arkv1.TransactionOperation,
+	rawOps []*arkv1.TransactionOperation,
+	idx int,
+	op *arkv1.TransactionOperation,
+) *arkv1.TransactionOperation {
+	if op != nil && op.OperationId != "" {
+		if rop, ok := rawByOpID[op.OperationId]; ok {
+			return rop
+		}
+	}
+	if idx >= 0 && idx < len(rawOps) {
+		return rawOps[idx]
+	}
+	return nil
+}
+
 func (s *services) enrichAndPrepareTransactionOps(
 	ops []*arkv1.TransactionOperation,
+	rawOps []*arkv1.TransactionOperation,
 	reserveClones bool,
 ) ([]*arkv1.TransactionOperation, []func(bool), []images.CloneReservation, error) {
 	enriched := make([]*arkv1.TransactionOperation, len(ops))
 	var handles []func(bool)
 	var reservations []images.CloneReservation
+
+	rawByOpID := make(map[string]*arkv1.TransactionOperation, len(rawOps))
+	for _, rop := range rawOps {
+		if rop != nil && rop.OperationId != "" {
+			rawByOpID[rop.OperationId] = rop
+		}
+	}
 
 	releaseAll := func(committed bool) {
 		for _, fn := range handles {
@@ -377,19 +405,32 @@ func (s *services) enrichAndPrepareTransactionOps(
 			handles = append(handles, rel)
 			reservations = append(reservations, res)
 		}
-		if img, ok := s.imageReg.GetImage(imgID); ok && img != nil {
-			enrichVMImageSpec(specMap, img, s.store)
-			if st, err := structpb.NewStruct(specMap); err == nil {
-				opClone.Spec = st
+		var rawSpec map[string]any
+		if rop := rawOpForEnrichment(rawByOpID, rawOps, i, opClone); rop != nil && rop.Spec != nil {
+			rawSpec = rop.Spec.AsMap()
+		}
+		img, ok := s.imageReg.GetImage(imgID)
+		if !ok || img == nil {
+			if reserveClones {
+				releaseAll(false)
+				return nil, nil, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("IMAGE_NOT_READY: catalog image %s unavailable", imgID))
 			}
+			continue
+		}
+		if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
+			releaseAll(false)
+			return nil, nil, nil, eErr
+		}
+		if st, err := structpb.NewStruct(specMap); err == nil {
+			opClone.Spec = st
 		}
 	}
 	return enriched, handles, reservations, nil
 }
 
-func enrichVMImageSpec(specMap map[string]any, img *arkv1.CatalogImage, store *cache.Store) {
+func enrichVMImageSpec(specMap, rawSpec map[string]any, img *arkv1.CatalogImage, store *cache.Store) error {
 	if specMap == nil || img == nil {
-		return
+		return nil
 	}
 	specMap["image_format"] = img.Format.String()
 	specMap["image_source_type"] = img.SourceType.String()
@@ -397,16 +438,26 @@ func enrichVMImageSpec(specMap map[string]any, img *arkv1.CatalogImage, store *c
 	if img.VirtualDiskGib > reqMin {
 		reqMin = img.VirtualDiskGib
 	}
+	explicitRef := strings.TrimSpace(strFromMap(rawSpec, "image_ref"))
 	isOCI := img.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI || img.Format == arkv1.ImageFormat_IMAGE_FORMAT_OCI
 	if isOCI {
+		resolvedRef := strings.TrimSpace(img.SourceRef)
+		if resolvedRef == "" {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("IMAGE_NOT_READY: catalog OCI image %s missing source_ref", img.Id))
+		}
+		if explicitRef != "" && explicitRef != resolvedRef {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("%w: image_ref %q conflicts with catalog OCI image %s (%q)", ErrImageRefConflict, explicitRef, img.Id, resolvedRef))
+		}
 		if reqMin > 0 {
 			specMap["image_min_disk_gib"] = reqMin
 		}
-		if strings.TrimSpace(strFromMap(specMap, "image_ref")) == "" && img.SourceRef != "" {
-			specMap["image_ref"] = img.SourceRef
-		}
-		return
+		specMap["image_ref"] = resolvedRef
+		return nil
 	}
+	if explicitRef != "" {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("%w: image_ref %q cannot be set alongside non-OCI catalog image %s", ErrImageRefConflict, explicitRef, img.Id))
+	}
+	delete(specMap, "image_ref")
 	if reqMin == 0 {
 		reqMin = 1
 	}
@@ -423,6 +474,7 @@ func enrichVMImageSpec(specMap map[string]any, img *arkv1.CatalogImage, store *c
 		}
 		specMap["boot_disk_gib"] = boot
 	}
+	return nil
 }
 
 func (s *services) reserveCloneImagesFromFiles(files map[string][]byte) ([]func(bool), []images.CloneReservation, error) {

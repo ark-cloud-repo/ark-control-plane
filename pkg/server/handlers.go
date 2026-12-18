@@ -1160,7 +1160,7 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
-	preparedOps, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, false)
+	preparedOps, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, req.Msg.Operations, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1600,7 +1600,7 @@ func (s *services) applyTransactionCore(
 		}
 	}
 
-	orderedOps, cloneHandles, cloneReservations, err = s.enrichAndPrepareTransactionOps(orderedOps, true)
+	orderedOps, cloneHandles, cloneReservations, err = s.enrichAndPrepareTransactionOps(orderedOps, rawOrdered, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1716,7 +1716,7 @@ func (s *services) applyTransactionCore(
 				return lastCommitForPath != nil && lastCommitForPath(p) != ""
 			}
 
-			for _, op := range orderedOps {
+			for opIdx, op := range orderedOps {
 				if op == nil {
 					continue
 				}
@@ -1765,7 +1765,7 @@ func (s *services) applyTransactionCore(
 
 				specMap := map[string]any{}
 				rawSpec := map[string]any{}
-				if rop, ok := rawByOpID[opCopy.OperationId]; ok && rop.Spec != nil {
+				if rop := rawOpForEnrichment(rawByOpID, rawOrdered, opIdx, opCopy); rop != nil && rop.Spec != nil {
 					rawSpec = rop.Spec.AsMap()
 					if opCopy.PartialNicRewire || opCopy.PatchUpdate {
 						specMap = rop.Spec.AsMap()
@@ -1786,20 +1786,42 @@ func (s *services) applyTransactionCore(
 					priorSpec, _ = jevbridge.CurrentResourceSpecAndRevision(s.store, tenant, opCopy.Kind, opCopy.TargetName)
 				}
 
-				if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
-					for _, k := range []string{"image_format", "image_source_type", "image_min_disk_gib"} {
-						if v, ok := enriched[k]; ok {
-							specMap[k] = v
-						}
-					}
-					if strings.TrimSpace(strFromMap(specMap, "image_ref")) == "" && strFromMap(enriched, "image_ref") != "" {
-						specMap["image_ref"] = enriched["image_ref"]
-					}
-				}
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && priorSpec != nil {
 					specMap = mergePatchSpecWithPowerOverride(priorSpec, specMap, opCopy.PartialNicRewire)
 					if st, sErr := structpb.NewStruct(specMap); sErr == nil {
 						opCopy.Spec = st
+					}
+				}
+				if opCopy.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE && opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && len(specMap) > 0 {
+					if imgID := strings.TrimSpace(strFromMap(specMap, "image_id")); imgID != "" {
+						if s.imageReg != nil {
+							img, ok := s.imageReg.GetImage(imgID)
+							if !ok || img == nil {
+								return nil, images.ErrImageNotReady
+							}
+							if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
+								return nil, eErr
+							}
+						} else if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
+							for _, k := range []string{"image_format", "image_source_type", "image_min_disk_gib"} {
+								if v, ok := enriched[k]; ok {
+									specMap[k] = v
+								}
+							}
+							srcType := strFromMap(enriched, "image_source_type")
+							imgFmt := strFromMap(enriched, "image_format")
+							isOCI := srcType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI.String() || imgFmt == arkv1.ImageFormat_IMAGE_FORMAT_OCI.String()
+							if isOCI {
+								if ref := strings.TrimSpace(strFromMap(enriched, "image_ref")); ref != "" {
+									specMap["image_ref"] = ref
+								}
+							} else {
+								delete(specMap, "image_ref")
+							}
+						}
+						if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+							opCopy.Spec = st
+						}
 					}
 				}
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE &&
@@ -1933,6 +1955,16 @@ func (s *services) applyTransactionCore(
 	)
 	if err != nil {
 		s.store.AbortBatchReservation(batchRes)
+		var connectErr *connect.Error
+		if errors.As(err, &connectErr) {
+			return nil, false, connectErr
+		}
+		if errors.Is(err, ErrImageRefConflict) {
+			return nil, false, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		if errors.Is(err, images.ErrImageNotReady) {
+			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
