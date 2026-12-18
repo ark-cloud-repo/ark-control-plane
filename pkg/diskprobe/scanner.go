@@ -126,6 +126,10 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 		if partErr != nil {
 			obsIncomplete = true
 		}
+		hasHolders, holdersErr := scanHolders(blockDir)
+		if holdersErr != nil {
+			obsIncomplete = true
+		}
 		backingOS := osParentMajorMinor[majorMinor]
 		hasProtectedLabel := protectedDevs[name]
 		mountpoint := pickMountpoint("", mountsByMajorMinor[majorMinor])
@@ -164,6 +168,7 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 			ReadOnly:              roVal == 1,
 			BackingOS:             backingOS,
 			HasProtectedPartLabel: hasProtectedLabel,
+			HasHolders:            hasHolders,
 			ObservationIncomplete: obsIncomplete,
 			ObservedAt:            now,
 			ReportGeneration:      gen,
@@ -238,6 +243,14 @@ func scanPartitions(blockDir, devName string) ([]string, []string, error) {
 		majorMinors = append(majorMinors, pmm)
 	}
 	return names, majorMinors, nil
+}
+
+func scanHolders(blockDir string) (bool, error) {
+	entries, err := os.ReadDir(filepath.Join(blockDir, "holders"))
+	if err != nil {
+		return false, err
+	}
+	return len(entries) > 0, nil
 }
 
 func scanSymlinkDir(dir string) (map[string][]string, error) {

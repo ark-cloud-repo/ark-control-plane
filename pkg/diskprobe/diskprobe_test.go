@@ -170,8 +170,10 @@ func TestHostScannerSyntheticRoot(t *testing.T) {
 	for _, dir := range []string{
 		filepath.Join(hostRoot, "sys", "block", "sda", "device"),
 		filepath.Join(hostRoot, "sys", "block", "sda", "queue"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
 		filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
 		filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
 		filepath.Join(hostRoot, "sys", "block", "loop0"),
 		filepath.Join(hostRoot, "udev"),
 		filepath.Join(hostRoot, "dev-disk", "by-id"),
@@ -380,9 +382,11 @@ func TestFailClosedScannerDuplicateSerialPriority1AndMountNormalization(t *testi
 		for _, dir := range []string{
 			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
 			filepath.Join(hostRoot, "sys", "block", "sda", "queue"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
 			filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
 			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
 			filepath.Join(hostRoot, "sys", "block", "sdb", "queue"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
 			filepath.Join(hostRoot, "udev"),
 			filepath.Join(hostRoot, "dev-disk", "by-id"),
 			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
@@ -478,8 +482,10 @@ func TestR3Block3EmptyAndCorruptedUdevObservationsFailClosed(t *testing.T) {
 		hostRoot := filepath.Join(root, "host")
 		for _, dir := range []string{
 			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
 			filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
 			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
 			filepath.Join(hostRoot, "udev"),
 			filepath.Join(hostRoot, "dev-disk", "by-id"),
 			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
@@ -557,6 +563,110 @@ func TestR3Block3EmptyAndCorruptedUdevObservationsFailClosed(t *testing.T) {
 		sc := setup(t, "E:ID_WWN=naa.5000c500a1b2c3d9\n", "0\n", "8:16\n", "corrupted-mountinfo-line\n")
 		if _, _, _, err := sc.Scan(context.Background()); err == nil {
 			t.Fatal("expected corrupted mountinfo to fail closed with error")
+		}
+	})
+}
+
+func TestHostScannerHoldersClassification(t *testing.T) {
+	setup := func(t *testing.T) (*HostScanner, string) {
+		t.Helper()
+		root := t.TempDir()
+		hostRoot := filepath.Join(root, "host")
+		for _, dir := range []string{
+			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
+			filepath.Join(hostRoot, "udev"),
+			filepath.Join(hostRoot, "dev-disk", "by-id"),
+			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF := func(p, content string) {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "partition"), "1\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "dev"), "8:1\n")
+		_ = os.Symlink("../../sda1", filepath.Join(hostRoot, "dev-disk", "by-partlabel", "EPHEMERAL"))
+
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), "8:16\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "209715200\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "udev", "b8:16"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3d4\nE:ID_SERIAL_SHORT=SN-SDB-01\n")
+		_ = os.Symlink("../../sdb", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3d4"))
+
+		mp := filepath.Join(root, "mountinfo")
+		writeF(mp, "22 1 8:1 / /host/var rw - ext4 /dev/sda1 rw\n")
+		return &HostScanner{HostRoot: hostRoot, MountinfoPath: mp, NodeName: "n1"}, hostRoot
+	}
+
+	findSDB := func(t *testing.T, sc *HostScanner) *arkv1.NodeDisk {
+		t.Helper()
+		disks, _, _, err := sc.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		for _, d := range disks {
+			if d.DevPath == "/dev/sdb" {
+				return d
+			}
+		}
+		t.Fatal("sdb missing from scan")
+		return nil
+	}
+
+	t.Run("empty holders directory allows FREE_RAW", func(t *testing.T) {
+		sc, _ := setup(t)
+		sdb := findSDB(t, sc)
+		if sdb.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW ||
+			sdb.StableId != "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4" {
+			t.Fatalf("expected FREE_RAW with valid stable_id for empty holders, got %+v", sdb)
+		}
+	})
+
+	t.Run("non-empty holders directory locks disk as IN_USE", func(t *testing.T) {
+		sc, hostRoot := setup(t)
+		if err := os.Symlink("../../dm-0", filepath.Join(hostRoot, "sys", "block", "sdb", "holders", "dm-0")); err != nil {
+			t.Fatal(err)
+		}
+		sdb := findSDB(t, sc)
+		if sdb.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE {
+			t.Fatalf("expected IN_USE when holders/dm-0 present, got %+v", sdb)
+		}
+	})
+
+	t.Run("missing holders directory is incomplete and IN_USE", func(t *testing.T) {
+		sc, hostRoot := setup(t)
+		if err := os.RemoveAll(filepath.Join(hostRoot, "sys", "block", "sdb", "holders")); err != nil {
+			t.Fatal(err)
+		}
+		sdb := findSDB(t, sc)
+		if sdb.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE || sdb.StableId != "" {
+			t.Fatalf("expected IN_USE and empty stable_id when holders missing, got %+v", sdb)
+		}
+	})
+
+	t.Run("non-directory holders entry fails closed as IN_USE", func(t *testing.T) {
+		sc, hostRoot := setup(t)
+		holdersPath := filepath.Join(hostRoot, "sys", "block", "sdb", "holders")
+		if err := os.RemoveAll(holdersPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(holdersPath, []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sdb := findSDB(t, sc)
+		if sdb.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE || sdb.StableId != "" {
+			t.Fatalf("expected IN_USE and empty stable_id when holders read fails, got %+v", sdb)
 		}
 	})
 }

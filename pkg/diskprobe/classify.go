@@ -73,6 +73,7 @@ type RawDisk struct {
 	ReadOnly              bool
 	BackingOS             bool
 	HasProtectedPartLabel bool
+	HasHolders            bool
 	ObservationIncomplete bool
 	ObservedAt            time.Time
 	ReportGeneration      uint64
@@ -313,10 +314,10 @@ func classifyDisk(d RawDisk, totalDisks int) arkv1.DiskClassification {
 		return arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE
 	}
 	mp := strings.TrimSpace(d.Mountpoint)
-	if IsExactArkMountPath(mp) {
+	if IsExactArkMountPath(mp) && !d.HasHolders {
 		return arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK
 	}
-	if d.PartitionCount > 0 || strings.TrimSpace(d.Filesystem) != "" || mp != "" {
+	if d.HasHolders || d.PartitionCount > 0 || strings.TrimSpace(d.Filesystem) != "" || mp != "" {
 		return arkv1.DiskClassification_DISK_CLASSIFICATION_IN_USE
 	}
 	return arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW

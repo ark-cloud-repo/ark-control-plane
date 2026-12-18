@@ -233,6 +233,7 @@ type FenceClusterClient interface {
 	ListPoolFences(ctx context.Context) ([]FenceObjectSummary, error)
 	CreateManagedSecret(ctx context.Context, namespace, name, poolName string, data map[string][]byte) (types.UID, error)
 	DeleteManagedSecretByUID(ctx context.Context, namespace, name, poolName string, expectedUID types.UID) error
+	DeleteCurrentPoolManagedSecret(ctx context.Context, namespace, name, poolName string) error
 	VerifyProbeTokenAndPod(ctx context.Context, bearerToken, reqNodeName string) (*VerifiedProbePod, error)
 	VerifyBackendWorkloadReady(ctx context.Context, backendID string) error
 }
@@ -1259,6 +1260,9 @@ func (k *KubeFenceClusterClient) CreateManagedSecret(ctx context.Context, namesp
 }
 
 func (k *KubeFenceClusterClient) DeleteManagedSecretByUID(ctx context.Context, namespace, name, poolName string, expectedUID types.UID) error {
+	if strings.TrimSpace(string(expectedUID)) == "" {
+		return fmt.Errorf("refusing to delete secret %s/%s: expected UID is required", namespace, name)
+	}
 	client := k.kube.CoreV1().Secrets(namespace)
 	existing, err := client.Get(ctx, name, metav1.GetOptions{ResourceVersion: ""})
 	if err != nil {
@@ -1270,8 +1274,33 @@ func (k *KubeFenceClusterClient) DeleteManagedSecretByUID(ctx context.Context, n
 	if existing.Labels[LabelManagedByArk] != "true" || existing.Labels[LabelSecretPool] != poolName {
 		return fmt.Errorf("refusing to delete unmanaged secret %s/%s", namespace, name)
 	}
-	if expectedUID != "" && existing.UID != expectedUID {
+	if existing.UID == "" {
+		return fmt.Errorf("refusing to delete secret %s/%s: existing secret missing UID", namespace, name)
+	}
+	if existing.UID != expectedUID {
 		return fmt.Errorf("refusing to delete secret %s/%s: UID mismatch (%s != %s)", namespace, name, existing.UID, expectedUID)
+	}
+	uid := expectedUID
+	err = client.Delete(ctx, name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (k *KubeFenceClusterClient) DeleteCurrentPoolManagedSecret(ctx context.Context, namespace, name, poolName string) error {
+	client := k.kube.CoreV1().Secrets(namespace)
+	existing, err := client.Get(ctx, name, metav1.GetOptions{ResourceVersion: ""})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if existing.Labels[LabelManagedByArk] != "true" || existing.Labels[LabelSecretPool] != poolName {
+		return fmt.Errorf("refusing to delete unmanaged secret %s/%s", namespace, name)
 	}
 	uid := existing.UID
 	if uid == "" {

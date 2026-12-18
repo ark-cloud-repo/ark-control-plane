@@ -432,6 +432,29 @@ func TestManagedSecretEmptyUIDDoesNotDeleteByName(t *testing.T) {
 		}
 	})
 
+	t.Run("DeleteManagedSecretByUID refuses empty expectedUID even when secret has valid UID", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sec-valid-uid",
+				Namespace: "democratic-csi",
+				UID:       "uid-existing-1",
+				Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+			},
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-valid-uid", "pool-1", ""); err == nil {
+			t.Fatal("expected DeleteManagedSecretByUID to refuse empty expectedUID")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions when expectedUID is empty, got %+v", act)
+			}
+		}
+		if got, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-valid-uid", metav1.GetOptions{}); err != nil || got.UID != "uid-existing-1" {
+			t.Fatalf("expected secret to remain intact, got=%v err=%v", got, err)
+		}
+	})
+
 	t.Run("DeleteManagedSecretByUID refuses empty UID on existing secret", func(t *testing.T) {
 		cs := k8sfake.NewSimpleClientset(&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
@@ -441,7 +464,7 @@ func TestManagedSecretEmptyUIDDoesNotDeleteByName(t *testing.T) {
 			},
 		})
 		client := NewKubeFenceClusterClient(cs, &rest.Config{})
-		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-no-uid", "pool-1", ""); err == nil {
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-no-uid", "pool-1", "uid-expected-1"); err == nil {
 			t.Fatal("expected DeleteManagedSecretByUID to fail when existing secret has empty UID")
 		}
 		for _, act := range cs.Actions() {
@@ -467,6 +490,74 @@ func TestManagedSecretEmptyUIDDoesNotDeleteByName(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-uid", metav1.GetOptions{}); err == nil {
 			t.Fatal("expected secret to be deleted")
+		}
+	})
+
+	t.Run("DeleteCurrentPoolManagedSecret checks labels, UID precondition, and rejects empty UID", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset(
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-unmanaged",
+					Namespace: "democratic-csi",
+					UID:       "uid-unmanaged",
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-other-pool",
+					Namespace: "democratic-csi",
+					UID:       "uid-other",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-2"},
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-no-uid",
+					Namespace: "democratic-csi",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-pool-1",
+					Namespace: "democratic-csi",
+					UID:       "uid-pool-1",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+				},
+			},
+		)
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-unmanaged", "pool-1"); err == nil {
+			t.Fatal("expected unmanaged secret rejection")
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-other-pool", "pool-1"); err == nil {
+			t.Fatal("expected wrong pool secret rejection")
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-no-uid", "pool-1"); err == nil {
+			t.Fatal("expected empty UID rejection")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions before valid managed secret delete, got %+v", act)
+			}
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-pool-1", "pool-1"); err != nil {
+			t.Fatalf("DeleteCurrentPoolManagedSecret valid secret failed: %v", err)
+		}
+		var deleteUID types.UID
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				da := act.(k8stesting.DeleteAction)
+				if da.GetDeleteOptions().Preconditions != nil && da.GetDeleteOptions().Preconditions.UID != nil {
+					deleteUID = *da.GetDeleteOptions().Preconditions.UID
+				}
+			}
+		}
+		if deleteUID != "uid-pool-1" {
+			t.Fatalf("expected UID precondition uid-pool-1, got %q", deleteUID)
+		}
+		if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-pool-1", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected valid managed secret to be deleted")
 		}
 	})
 }
