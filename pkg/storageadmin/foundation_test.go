@@ -1,0 +1,669 @@
+package storageadmin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"gopkg.in/yaml.v3"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+func attachFoundationUIDReactor(cs *k8sfake.Clientset) {
+	var seq atomic.Uint64
+	cs.PrependReactor("create", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := action.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		if acc, ok := ca.GetObject().(metav1.Object); ok && acc.GetUID() == "" {
+			acc.SetUID(types.UID(fmt.Sprintf("fake-uid-%d", seq.Add(1))))
+		}
+		return false, nil, nil
+	})
+}
+
+func foundationDefaultSubjects() []flowcontrolv1.Subject {
+	return []flowcontrolv1.Subject{
+		{Kind: flowcontrolv1.SubjectKindGroup, Group: &flowcontrolv1.GroupSubject{Name: "system:authenticated"}},
+		{Kind: flowcontrolv1.SubjectKindGroup, Group: &flowcontrolv1.GroupSubject{Name: "system:unauthenticated"}},
+	}
+}
+
+func foundationHealthyMetrics() string {
+	return `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="ark-pvc-create",priority_level="ark-pvc-create"} 0
+apiserver_flowcontrol_current_executing_requests{flow_schema="exempt",priority_level="exempt"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`
+}
+
+func newFoundationFakeClient(
+	t *testing.T,
+	pleType flowcontrolv1.PriorityLevelEnablement,
+	fsTargetPL string,
+	fsSubjects []flowcontrolv1.Subject,
+	fsNamespaces []string,
+	metricsFn func(pass int) string,
+) (*k8sfake.Clientset, *dynfake.FakeDynamicClient, *KubeFenceClusterClient) {
+	t.Helper()
+	var passCounter atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			n := int(passCounter.Add(1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(metricsFn(n)))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/ark-images/persistentvolumeclaims") {
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/ark-images/persistentvolumeclaims"), "/")
+			fenceName := "ark-pvc-fence-nfs-test"
+			if len(parts) > 1 && parts[1] != "" {
+				pool := strings.TrimPrefix(parts[1], "ark-fence-probe-")
+				fenceName = PoolFenceName(pool)
+			} else if rawBody, bErr := io.ReadAll(io.LimitReader(r.Body, 16*1024)); bErr == nil && len(bytes.TrimSpace(rawBody)) > 0 {
+				var pvcDoc struct {
+					Spec struct {
+						StorageClassName string `json:"storageClassName"`
+					} `json:"spec"`
+				}
+				if json.Unmarshal(rawBody, &pvcDoc) == nil && pvcDoc.Spec.StorageClassName != "" {
+					fenceName = PoolFenceName(pvcDoc.Spec.StorageClassName)
+				}
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"denied by ` + fenceName + `"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	ip, portStr, _ := net.SplitHostPort(hostPort)
+	portNum, _ := strconv.Atoi(portStr)
+	port32 := int32(portNum)
+
+	var shares int32 = 30
+	var lim *flowcontrolv1.LimitedPriorityLevelConfiguration
+	if pleType == flowcontrolv1.PriorityLevelEnablementLimited {
+		lim = &flowcontrolv1.LimitedPriorityLevelConfiguration{NominalConcurrencyShares: &shares}
+	}
+	cs := k8sfake.NewSimpleClientset(
+		&flowcontrolv1.PriorityLevelConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-pvc-create"},
+			Spec:       flowcontrolv1.PriorityLevelConfigurationSpec{Type: pleType, Limited: lim},
+		},
+		&flowcontrolv1.FlowSchema{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-pvc-create"},
+			Spec: flowcontrolv1.FlowSchemaSpec{
+				MatchingPrecedence:         3,
+				PriorityLevelConfiguration: flowcontrolv1.PriorityLevelConfigurationReference{Name: fsTargetPL},
+				Rules: []flowcontrolv1.PolicyRulesWithSubjects{{
+					Subjects: fsSubjects,
+					ResourceRules: []flowcontrolv1.ResourcePolicyRule{{
+						APIGroups:  []string{""},
+						Resources:  []string{"persistentvolumeclaims"},
+						Namespaces: fsNamespaces,
+						Verbs:      []string{"create", "patch"},
+					}},
+				}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-1", Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-cp-1", Namespace: "kube-system", UID: "pod-uid-cp1", Labels: map[string]string{"component": "kube-apiserver"}},
+			Status: corev1.PodStatus{
+				HostIP:            ip,
+				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				ContainerStatuses: []corev1.ContainerStatus{{RestartCount: 0}},
+			},
+		},
+		&discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default", Labels: map[string]string{"kubernetes.io/service-name": "kubernetes"}},
+			Ports:      []discoveryv1.EndpointPort{{Port: &port32}},
+			Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{ip}}},
+		},
+		&corev1.Endpoints{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubernetes", Namespace: "default"},
+			Subsets: []corev1.EndpointSubset{{
+				Addresses: []corev1.EndpointAddress{{IP: ip}},
+				Ports:     []corev1.EndpointPort{{Port: port32}},
+			}},
+		},
+	)
+	attachFoundationUIDReactor(cs)
+
+	scheme := runtime.NewScheme()
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}:    "NodeList",
+		{Group: "ceph.rook.io", Version: "v1", Resource: "cephclusters"}: "CephClusterList",
+	})
+	rc := &rest.Config{
+		Host:            srv.URL,
+		TLSClientConfig: rest.TLSClientConfig{Insecure: true},
+	}
+	return cs, dyn, NewKubeFenceClusterClientWithDynamic(cs, dyn, rc)
+}
+
+func TestMetricsParserCreatePatchApplyGatherAndEtcdErrors(t *testing.T) {
+	raw := `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000123.5
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="ark-pvc-create",priority_level="ark-pvc-create"} 2
+apiserver_flowcontrol_current_executing_requests{flow_schema="exempt",priority_level="exempt"} 1
+# TYPE apiserver_request_terminations_total counter
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 5
+apiserver_request_total{code="504",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="APPLY",version="v1"} 1
+apiserver_request_total{code="403",dry_run="All",group="",resource="persistentvolumeclaims",subresource="",verb="APPLY",version="v1"} 4
+apiserver_request_total{code="500",dry_run="",group="",resource="persistentvolumeclaims",subresource="status",verb="PATCH",version="v1"} 3
+etcd_request_errors_total{operation="patch",type="persistentvolumeclaims"} 2
+etcd_request_errors_total{operation="get",type="persistentvolumeclaims"} 9
+`
+
+	snap, err := ParseAPIServerMetrics(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseAPIServerMetrics: %v", err)
+	}
+	if !snap.HasRequiredFamilies() {
+		t.Fatal("expected HasRequiredFamilies == true even with 0 termination samples")
+	}
+	if snap.ExecutingArkPVCCreate != 2 || snap.ExecutingExempt != 1 {
+		t.Fatalf("unexpected executing counts: %+v", snap)
+	}
+	if snap.IndeterminatePVCWriteTotal != 3 {
+		t.Fatalf("IndeterminatePVCWriteTotal = %v, want 3 (1 APPLY 504 + 2 etcd patch errors)", snap.IndeterminatePVCWriteTotal)
+	}
+}
+
+func TestStorageManifestValidatorsSSRFAndProtectedPaths(t *testing.T) {
+	nodeIPs := []net.IP{net.ParseIP("192.168.200.72")}
+	for _, badServer := range []string{"169.254.169.254", "127.0.0.1", "10.244.0.1", "10.96.0.1", "100.64.1.10", "192.168.200.72", "localhost"} {
+		_, err := ValidateAndNormalizeNFSConfig(context.Background(), &arkv1.NfsPoolConfig{
+			Server: badServer,
+			Share:  "/exports/vm",
+		}, nodeIPs, nil)
+		if !errors.Is(err, ErrInvalidNFSEndpoint) {
+			t.Fatalf("expected SSRF reject for %q, got %v", badServer, err)
+		}
+	}
+	if _, err := ValidateAndNormalizeNFSConfig(context.Background(), &arkv1.NfsPoolConfig{
+		Server:       "192.168.200.10",
+		Share:        "/exports/vm",
+		MountOptions: []string{"nfsvers=4.2", "hard", "rsize=1048576", "wsize=1048576"},
+	}, nodeIPs, nil); err != nil {
+		t.Fatalf("expected valid LAN NFS config to pass, got %v", err)
+	}
+	if _, err := ValidateAndNormalizeNFSConfig(context.Background(), &arkv1.NfsPoolConfig{
+		Server:       "192.168.200.10",
+		Share:        "/exports/vm",
+		MountOptions: []string{"exec", "suid"},
+	}, nodeIPs, nil); !errors.Is(err, ErrInvalidNFSOptions) {
+		t.Fatalf("expected disallowed NFS options error, got %v", err)
+	}
+
+	for _, badPath := range []string{"/var/lib/etcd", "/var/lib/kubelet/pods", "/var/lib/rook", "/var/lib/openvswitch", "/tmp/data", "/var/mnt/../etc"} {
+		if _, err := ValidateAndNormalizeLocalPathEntries([]*arkv1.LocalPathNodeEntry{
+			{Node: "n1", Paths: []string{badPath}},
+		}); !errors.Is(err, ErrInvalidLocalPath) {
+			t.Fatalf("expected protected local path %q to be rejected, got %v", badPath, err)
+		}
+	}
+
+	if _, err := ValidateAndNormalizeLocalPathEntries([]*arkv1.LocalPathNodeEntry{
+		{Node: "n1", Paths: []string{"/var/mnt/ark-fast-01"}},
+	}); err != nil {
+		t.Fatalf("expected valid /var/mnt/ark-fast-01 to pass, got %v", err)
+	}
+
+	patchYAML, cmd, mountPath, err := RenderTalosUserVolumePatch(
+		"ark-lab-01",
+		"/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+		85899345920,
+		"naa.5000c500a1b2c3d9",
+		"ARK-04",
+	)
+	if err != nil {
+		t.Fatalf("RenderTalosUserVolumePatch: %v", err)
+	}
+	if mountPath != "/var/mnt/ark-59f851b2" {
+		t.Fatalf("mountPath = %q, want /var/mnt/ark-59f851b2", mountPath)
+	}
+	if !strings.Contains(patchYAML, `disk.wwid == "naa.5000c500a1b2c3d9"`) ||
+		strings.Contains(patchYAML, "bus_path") ||
+		strings.Contains(patchYAML, "/dev/sd") ||
+		!strings.Contains(cmd, "talosctl -n ark-lab-01") {
+		t.Fatalf("unexpected Talos patch/cmd:\n%s\n%s", patchYAML, cmd)
+	}
+}
+
+func TestR2Block8LocalPathScriptsAndLonghornNodeSpec(t *testing.T) {
+	initial, err := RenderLocalPathConfigYAML([]*arkv1.LocalPathNodeEntry{
+		{Node: "DEFAULT_PATH_FOR_NON_LISTED_NODES", Paths: []string{"/var/lib/local-path-provisioner"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(initial, &doc); err != nil {
+		t.Fatal(err)
+	}
+	data := doc["data"].(map[string]any)
+	setupScript, _ := data["setup"].(string)
+	teardownScript, _ := data["teardown"].(string)
+	helperYAML, _ := data["helperPod.yaml"].(string)
+	if setupScript == "" || teardownScript == "" || helperYAML == "" {
+		t.Fatal("expected config.json, setup, teardown, helperPod.yaml in local-path-config")
+	}
+
+	volDir := filepath.Join(t.TempDir(), "vol-01")
+	cmdSetup := exec.Command("/bin/sh", "-c", setupScript)
+	cmdSetup.Env = append(os.Environ(), "VOL_DIR="+volDir)
+	if out, err := cmdSetup.CombinedOutput(); err != nil {
+		t.Fatalf("setup script failed: %v\n%s", err, string(out))
+	}
+	if st, err := os.Stat(volDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected setup script to create %s: %v", volDir, err)
+	}
+	cmdTear := exec.Command("/bin/sh", "-c", teardownScript)
+	cmdTear.Env = append(os.Environ(), "VOL_DIR="+volDir)
+	if out, err := cmdTear.CombinedOutput(); err != nil {
+		t.Fatalf("teardown script failed: %v\n%s", err, string(out))
+	}
+	if _, err := os.Stat(volDir); !os.IsNotExist(err) {
+		t.Fatalf("expected teardown script to remove %s", volDir)
+	}
+
+	var helperObj map[string]any
+	if err := yaml.Unmarshal([]byte(helperYAML), &helperObj); err != nil {
+		t.Fatal(err)
+	}
+	if helperObj["kind"] != "Pod" {
+		t.Fatalf("helperPod kind = %v, want Pod", helperObj["kind"])
+	}
+
+	updated, err := RenderLocalPathConfigYAMLPreserving([]*arkv1.LocalPathNodeEntry{
+		{Node: "n1", Paths: []string{"/var/mnt/ark-12345678"}},
+	}, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updDoc map[string]any
+	if err := yaml.Unmarshal(updated, &updDoc); err != nil {
+		t.Fatal(err)
+	}
+	updData := updDoc["data"].(map[string]any)
+	if updData["setup"] != setupScript || updData["teardown"] != teardownScript || updData["helperPod.yaml"] != helperYAML {
+		t.Fatal("RenderLocalPathConfigYAMLPreserving failed to preserve Stage 1 helper scripts/manifests")
+	}
+
+	lhRaw, err := RenderLonghornNodeYAML("n1", []string{"/var/mnt/ark-12345678"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lhObj map[string]any
+	if err := yaml.Unmarshal(lhRaw, &lhObj); err != nil {
+		t.Fatal(err)
+	}
+	if lhObj["apiVersion"] != "longhorn.io/v1beta2" || lhObj["kind"] != "Node" {
+		t.Fatalf("unexpected Longhorn Node GVK: %+v", lhObj)
+	}
+}
+
+func TestInstallPoolFenceEmptyUIDDoesNotDeleteByName(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty VAP UID returns error with 0 deletes", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset()
+		cs.PrependReactor("create", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			obj := ca.GetObject().(*admissionv1.ValidatingAdmissionPolicy).DeepCopy()
+			obj.UID = ""
+			return true, obj, nil
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if _, err := client.InstallPoolFence(ctx, "nfs-empty-vap", false, "owner-1"); err == nil {
+			t.Fatal("expected error when created VAP has empty UID")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions on empty VAP UID, got %+v", act)
+			}
+		}
+	})
+
+	t.Run("empty Binding UID returns error with 0 binding deletes and UID-checked VAP delete", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset()
+		cs.PrependReactor("create", "validatingadmissionpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			obj := ca.GetObject().(*admissionv1.ValidatingAdmissionPolicy).DeepCopy()
+			obj.UID = "vap-uid-1"
+			return true, obj, nil
+		})
+		cs.PrependReactor("create", "validatingadmissionpolicybindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			obj := ca.GetObject().(*admissionv1.ValidatingAdmissionPolicyBinding).DeepCopy()
+			obj.UID = ""
+			return true, obj, nil
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if _, err := client.InstallPoolFence(ctx, "nfs-empty-bind", false, "owner-1"); err == nil {
+			t.Fatal("expected error when created Binding has empty UID")
+		}
+		vapDeletes := 0
+		for _, act := range cs.Actions() {
+			if act.GetVerb() != "delete" {
+				continue
+			}
+			res := act.GetResource().Resource
+			if res == "validatingadmissionpolicybindings" {
+				t.Fatalf("expected 0 binding delete actions on empty Binding UID, got %+v", act)
+			}
+			if res == "validatingadmissionpolicies" {
+				da := act.(k8stesting.DeleteAction)
+				pre := da.GetDeleteOptions().Preconditions
+				if pre == nil || pre.UID == nil || *pre.UID != "vap-uid-1" {
+					t.Fatalf("expected UID precondition vap-uid-1 on VAP cleanup, got %+v", da.GetDeleteOptions())
+				}
+				vapDeletes++
+			}
+		}
+		if vapDeletes != 1 {
+			t.Fatalf("expected 1 UID-checked VAP delete, got %d", vapDeletes)
+		}
+	})
+}
+
+func TestManagedSecretEmptyUIDDoesNotDeleteByName(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CreateManagedSecret with empty UID triggers 0 deletes", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset()
+		cs.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			ca := action.(k8stesting.CreateAction)
+			obj := ca.GetObject().(*corev1.Secret).DeepCopy()
+			obj.UID = ""
+			return true, obj, nil
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if _, err := client.CreateManagedSecret(ctx, "democratic-csi", "sec-empty-uid", "pool-1", map[string][]byte{"k": []byte("v")}); err == nil {
+			t.Fatal("expected CreateManagedSecret with empty UID to fail")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions when created secret has empty UID, got %+v", act)
+			}
+		}
+	})
+
+	t.Run("DeleteManagedSecretByUID refuses empty expectedUID even when secret has valid UID", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sec-valid-uid",
+				Namespace: "democratic-csi",
+				UID:       "uid-existing-1",
+				Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+			},
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-valid-uid", "pool-1", ""); err == nil {
+			t.Fatal("expected DeleteManagedSecretByUID to refuse empty expectedUID")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions when expectedUID is empty, got %+v", act)
+			}
+		}
+		if got, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-valid-uid", metav1.GetOptions{}); err != nil || got.UID != "uid-existing-1" {
+			t.Fatalf("expected secret to remain intact, got=%v err=%v", got, err)
+		}
+	})
+
+	t.Run("DeleteManagedSecretByUID refuses empty UID on existing secret", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sec-no-uid",
+				Namespace: "democratic-csi",
+				Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+			},
+		})
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-no-uid", "pool-1", "uid-expected-1"); err == nil {
+			t.Fatal("expected DeleteManagedSecretByUID to fail when existing secret has empty UID")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions when existing secret has empty UID, got %+v", act)
+			}
+		}
+	})
+
+	t.Run("DeleteManagedSecretByUID enforces exact UID match", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset()
+		attachFoundationUIDReactor(cs)
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		uid, err := client.CreateManagedSecret(ctx, "democratic-csi", "sec-uid", "pool-1", map[string][]byte{"k": []byte("v")})
+		if err != nil || uid == "" {
+			t.Fatalf("CreateManagedSecret: uid=%q err=%v", uid, err)
+		}
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-uid", "pool-1", "wrong-uid"); err == nil {
+			t.Fatal("expected UID mismatch rejection")
+		}
+		if err := client.DeleteManagedSecretByUID(ctx, "democratic-csi", "sec-uid", "pool-1", uid); err != nil {
+			t.Fatalf("exact UID delete failed: %v", err)
+		}
+		if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-uid", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected secret to be deleted")
+		}
+	})
+
+	t.Run("DeleteCurrentPoolManagedSecret checks labels, UID precondition, and rejects empty UID", func(t *testing.T) {
+		cs := k8sfake.NewSimpleClientset(
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-unmanaged",
+					Namespace: "democratic-csi",
+					UID:       "uid-unmanaged",
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-other-pool",
+					Namespace: "democratic-csi",
+					UID:       "uid-other",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-2"},
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-no-uid",
+					Namespace: "democratic-csi",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+				},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "sec-pool-1",
+					Namespace: "democratic-csi",
+					UID:       "uid-pool-1",
+					Labels:    map[string]string{LabelManagedByArk: "true", LabelSecretPool: "pool-1"},
+				},
+			},
+		)
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-unmanaged", "pool-1"); err == nil {
+			t.Fatal("expected unmanaged secret rejection")
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-other-pool", "pool-1"); err == nil {
+			t.Fatal("expected wrong pool secret rejection")
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-no-uid", "pool-1"); err == nil {
+			t.Fatal("expected empty UID rejection")
+		}
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				t.Fatalf("expected 0 delete actions before valid managed secret delete, got %+v", act)
+			}
+		}
+		if err := client.DeleteCurrentPoolManagedSecret(ctx, "democratic-csi", "sec-pool-1", "pool-1"); err != nil {
+			t.Fatalf("DeleteCurrentPoolManagedSecret valid secret failed: %v", err)
+		}
+		var deleteUID types.UID
+		for _, act := range cs.Actions() {
+			if act.GetVerb() == "delete" {
+				da := act.(k8stesting.DeleteAction)
+				if da.GetDeleteOptions().Preconditions != nil && da.GetDeleteOptions().Preconditions.UID != nil {
+					deleteUID = *da.GetDeleteOptions().Preconditions.UID
+				}
+			}
+		}
+		if deleteUID != "uid-pool-1" {
+			t.Fatalf("expected UID precondition uid-pool-1, got %q", deleteUID)
+		}
+		if _, err := cs.CoreV1().Secrets("democratic-csi").Get(ctx, "sec-pool-1", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected valid managed secret to be deleted")
+		}
+	})
+}
+
+func TestKubeFenceClientVerifyAndDeleteBindingReplacementProtection(t *testing.T) {
+	ctx := context.Background()
+	cs, _, client := newFoundationFakeClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", foundationDefaultSubjects(), []string{"*"}, func(int) string {
+		return foundationHealthyMetrics()
+	})
+
+	ref, err := client.InstallPoolFence(ctx, "nfs-mut", false, "owner-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyPoolFence(ctx, "nfs-mut", ref); err != nil {
+		t.Fatalf("VerifyPoolFence clean: %v", err)
+	}
+
+	fenceName := PoolFenceName("nfs-mut")
+	origBind, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, fenceName, metav1.GetOptions{})
+	mutBind := origBind.DeepCopy()
+	mutBind.Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
+	if _, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Update(ctx, mutBind, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.VerifyPoolFence(ctx, "nfs-mut", ref); err == nil {
+		t.Fatal("expected VerifyPoolFence to reject binding downgrade to Audit")
+	}
+
+	_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(ctx, fenceName, metav1.DeleteOptions{})
+	_ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, fenceName, metav1.DeleteOptions{})
+	if _, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   fenceName,
+			UID:    "foreign-bind-uid",
+			Labels: map[string]string{LabelManagedByArk: "true", LabelPoolFence: "nfs-mut"},
+		},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        "foreign-policy",
+			ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.DeletePoolFenceIfUID(ctx, "nfs-mut", ref); err == nil {
+		t.Fatal("expected DeletePoolFenceIfUID to refuse deleting foreign replacement binding")
+	}
+	gotBind, err := cs.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Get(ctx, fenceName, metav1.GetOptions{})
+	if err != nil || gotBind.UID != "foreign-bind-uid" {
+		t.Fatalf("expected foreign replacement binding to survive, err=%v bind=%v", err, gotBind)
+	}
+}
+
+func TestKubeFenceClientFlowSchemaProbesPVCInterceptionAndMetricsQueues(t *testing.T) {
+	ctx := context.Background()
+	cs, _, client := newFoundationFakeClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", foundationDefaultSubjects(), []string{"*"}, func(int) string {
+		return foundationHealthyMetrics()
+	})
+	probesFS := &flowcontrolv1.FlowSchema{
+		ObjectMeta: metav1.ObjectMeta{Name: "probes"},
+		Spec: flowcontrolv1.FlowSchemaSpec{
+			MatchingPrecedence:         2,
+			PriorityLevelConfiguration: flowcontrolv1.PriorityLevelConfigurationReference{Name: "exempt"},
+			Rules: []flowcontrolv1.PolicyRulesWithSubjects{{
+				Subjects: foundationDefaultSubjects(),
+				NonResourceRules: []flowcontrolv1.NonResourcePolicyRule{{
+					NonResourceURLs: []string{"/healthz", "/readyz", "/livez"},
+					Verbs:           []string{"get"},
+				}},
+			}},
+		},
+	}
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Create(ctx, probesFS, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.VerifyQuiescenceScopeAndCaptureBaseline(ctx); err != nil {
+		t.Fatalf("expected stock NonResourceRules-only probes FlowSchema to pass, got %v", err)
+	}
+
+	probesFS.Spec.Rules[0].ResourceRules = []flowcontrolv1.ResourcePolicyRule{{
+		APIGroups:  []string{""},
+		Resources:  []string{"persistentvolumeclaims"},
+		Namespaces: []string{"*"},
+		Verbs:      []string{"create", "patch"},
+	}}
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Update(ctx, probesFS, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.VerifyQuiescenceScopeAndCaptureBaseline(ctx); !errors.Is(err, ErrPoolQuiescenceUnsupported) {
+		t.Fatalf("expected probes FlowSchema intercepting PVC writes to fail with ErrPoolQuiescenceUnsupported, got %v", err)
+	}
+
+	onlyOtherQueue := `# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1700000100
+# TYPE apiserver_flowcontrol_current_executing_requests gauge
+apiserver_flowcontrol_current_executing_requests{flow_schema="ark-pvc-create",priority_level="ark-pvc-create"} 0
+# TYPE apiserver_request_total counter
+apiserver_request_total{code="201",dry_run="",group="",resource="persistentvolumeclaims",subresource="",verb="POST",version="v1"} 1
+# TYPE apiserver_request_terminations_total counter
+`
+	snap, err := ParseAPIServerMetrics(strings.NewReader(onlyOtherQueue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.HasRequiredFamilies() {
+		t.Fatal("expected HasRequiredFamilies == false when exempt queue is missing")
+	}
+}
