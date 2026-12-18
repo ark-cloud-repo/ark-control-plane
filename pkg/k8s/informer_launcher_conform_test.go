@@ -19,7 +19,7 @@ func launcherConformMakePod(name, uid, vmiName, vmiUID, vmName, genStr, phase, i
 		"name":      name,
 		"namespace": "prod-core",
 		"labels": map[string]any{
-			"kubevirt.io":       "virt-launcher",
+			"kubevirt.io":         "virt-launcher",
 			"vm.kubevirt.io/name": vmName,
 		},
 		"ownerReferences": []any{
