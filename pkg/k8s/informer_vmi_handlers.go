@@ -227,6 +227,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		emitDegraded, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
 		aggStatus, aggDetail, aggIPs,
 	)
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
@@ -265,6 +266,7 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 		flushedPending, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
 		aggStatus, aggDetail, aggIPs,
 	)
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) HandleVMIUpsert(u *unstructured.Unstructured) {

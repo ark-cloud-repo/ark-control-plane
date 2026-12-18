@@ -19,6 +19,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -50,6 +51,9 @@ type services struct {
 	jevBridge                   *jevbridge.Client
 	ghostDrafts                 *GhostDraftStore
 	batchWatchdog               *watchdog.BatchWatchdog
+	imageReg                    *images.Registry
+	cloudInitMgr                *images.CloudInitManager
+	requireAuth                 bool
 	stagedObserver              StagedTraceObserver
 	cpObserver                  CherryPickTraceObserver
 	simulateCrashBeforeWatchdog *atomic.Bool
@@ -75,6 +79,9 @@ func (s *services) GetWorkload(_ context.Context, req *connect.Request[arkv1.Get
 }
 
 func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv1.CreateWorkloadRequest]) (*connect.Response[arkv1.CreateWorkloadResponse], error) {
+	if err := images.ValidateCloudInitInput(req.Msg.CloudInitInput); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
 	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
 	if req.Msg.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
@@ -93,7 +100,11 @@ func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv
 		TargetName:  req.Msg.Name,
 		Spec:        specStruct,
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Create %s %s", adapters.KindDisplayName(resKind), req.Msg.Name), []*arkv1.TransactionOperation{op})
+	var ciByOp map[string]*arkv1.CloudInitInput
+	if images.HasCloudInitCredentials(req.Msg.CloudInitInput) {
+		ciByOp = map[string]*arkv1.CloudInitInput{op.OperationId: req.Msg.CloudInitInput}
+	}
+	resp, _, err := s.applyTransactionCoreWithCloudInit(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Create %s %s", adapters.KindDisplayName(resKind), req.Msg.Name), []*arkv1.TransactionOperation{op}, "", "", ciByOp)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +116,9 @@ func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv
 }
 
 func (s *services) UpdateWorkload(ctx context.Context, req *connect.Request[arkv1.UpdateWorkloadRequest]) (*connect.Response[arkv1.UpdateWorkloadResponse], error) {
+	if err := images.ValidateCloudInitInput(req.Msg.CloudInitInput); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	existing, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.Id)
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.Id))
@@ -126,7 +140,11 @@ func (s *services) UpdateWorkload(ctx context.Context, req *connect.Request[arkv
 		TargetName:  existing.Name,
 		Spec:        specStruct,
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Update %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op})
+	var ciByOp map[string]*arkv1.CloudInitInput
+	if images.HasCloudInitCredentials(req.Msg.CloudInitInput) {
+		ciByOp = map[string]*arkv1.CloudInitInput{op.OperationId: req.Msg.CloudInitInput}
+	}
+	resp, _, err := s.applyTransactionCoreWithCloudInit(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Update %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op}, "", "", ciByOp)
 	if err != nil {
 		return nil, err
 	}
@@ -922,6 +940,35 @@ func (s *services) SimulateRollback(_ context.Context, req *connect.Request[arkv
 }
 
 func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[arkv1.ExecuteRollbackRequest]) (*connect.Response[arkv1.ExecuteRollbackResponse], error) {
+	var targetFiles map[string][]byte
+	var preFiles map[string][]byte
+	if s.engine != nil {
+		preFiles, _ = s.engine.CurrentTreeFiles()
+		tf, pErr := s.engine.PreviewRollbackFiles(req.Msg.ActivityId)
+		if errors.Is(pErr, gitengine.ErrActivityNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, pErr)
+		}
+		if errors.Is(pErr, gitengine.ErrRootRollback) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, pErr)
+		}
+		if pErr != nil {
+			return nil, connect.NewError(connect.CodeInternal, pErr)
+		}
+		targetFiles = tf
+	}
+	cloneHandles, cloneRes, cErr := s.reserveCloneImagesFromFiles(targetFiles)
+	if cErr != nil {
+		return nil, cErr
+	}
+	rbCommitted := false
+	defer func() {
+		if !rbCommitted {
+			for _, fn := range cloneHandles {
+				fn(false)
+			}
+		}
+	}()
+
 	id := auth.FromContext(ctx)
 	ev, rev, files, err := s.engine.RollbackToBefore(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId)
 	if errors.Is(err, gitengine.ErrActivityNotFound) {
@@ -936,6 +983,25 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if err := s.store.SyncFromGitTree(files, rev); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	if s.imageReg != nil {
+		s.imageReg.SyncGitReferencesAndRelease(files, cloneRes)
+	} else {
+		for _, fn := range cloneHandles {
+			fn(true)
+		}
+	}
+	rbCommitted = true
+	tenants := make(map[string]struct{})
+	for t := range adapters.ExtractGitCloudInitSecretsByTenant(preFiles) {
+		tenants[t] = struct{}{}
+	}
+	for t := range adapters.ExtractGitCloudInitSecretsByTenant(files) {
+		tenants[t] = struct{}{}
+	}
+	if ev != nil && strings.TrimSpace(ev.TenantId) != "" {
+		tenants[adapters.NormalizeTenant(ev.TenantId)] = struct{}{}
+	}
+	s.gcCloudInitForTenants(ctx, files, tenants)
 	s.store.RecordActivity(ev)
 	rbPaths := make([]string, 0, len(files))
 	for p := range files {
@@ -1117,6 +1183,10 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	}
 
 	preparedOps, err := s.resolvePartialAndPreconditions(req.Msg.Operations)
+	if err != nil {
+		return nil, err
+	}
+	preparedOps, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1487,6 +1557,18 @@ func (s *services) applyTransactionCore(
 	expectedHeadRev string,
 	ghostDraftID string,
 ) (*arkv1.CommitTransactionResponse, bool, error) {
+	return s.applyTransactionCoreWithCloudInit(ctx, mode, comment, ops, expectedHeadRev, ghostDraftID, nil)
+}
+
+func (s *services) applyTransactionCoreWithCloudInit(
+	ctx context.Context,
+	mode arkv1.TransactionMode,
+	comment string,
+	ops []*arkv1.TransactionOperation,
+	expectedHeadRev string,
+	ghostDraftID string,
+	cloudInitByOpID map[string]*arkv1.CloudInitInput,
+) (*arkv1.CommitTransactionResponse, bool, error) {
 	if len(ops) == 0 {
 		return nil, false, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("at least one operation is required"))
 	}
@@ -1510,6 +1592,13 @@ func (s *services) applyTransactionCore(
 	}
 	orderedOps := validator.TopologicalSortOps(preparedOps)
 	rawOrdered := validator.TopologicalSortOps(ops)
+
+	affectedTenants := make(map[string]struct{})
+	for _, op := range orderedOps {
+		if op != nil {
+			affectedTenants[adapters.NormalizeTenant(op.TenantId)] = struct{}{}
+		}
+	}
 
 	batchID := newRuntimeBatchID("tx")
 	if ghostDraftID == "" && s.stagedObserver != nil {
@@ -1537,8 +1626,31 @@ func (s *services) applyTransactionCore(
 		return nil, false, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("IP_CONFLICT: %w", err))
 	}
 	committed := false
+	var cloneHandles []func(bool)
+	var cloneReservations []images.CloneReservation
+	var secretHandles []func(bool)
+	var preGitFiles map[string][]byte
 	defer func() {
 		if !committed {
+			for _, fn := range cloneHandles {
+				if fn != nil {
+					fn(false)
+				}
+			}
+			for _, fn := range secretHandles {
+				if fn != nil {
+					fn(false)
+				}
+			}
+			if len(secretHandles) > 0 {
+				cleanupFiles := preGitFiles
+				if s.engine != nil {
+					if curFiles, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
+						cleanupFiles = curFiles
+					}
+				}
+				s.gcCloudInitForTenants(context.Background(), cleanupFiles, affectedTenants)
+			}
 			s.store.AbortBatchReservation(batchRes)
 		}
 	}()
@@ -1548,7 +1660,11 @@ func (s *services) applyTransactionCore(
 		}
 	}
 
-	var preGitFiles map[string][]byte
+	orderedOps, cloneHandles, cloneReservations, err = s.enrichAndPrepareTransactionOps(orderedOps, true)
+	if err != nil {
+		return nil, false, err
+	}
+
 	if s.engine != nil {
 		var fErr error
 		preGitFiles, fErr = s.engine.CurrentTreeFiles()
@@ -1577,6 +1693,34 @@ func (s *services) applyTransactionCore(
 	approvedNS, nsFail := s.validator.ValidateTenantNamespaces(ctx, orderedOps, preGitFiles)
 	if nsFail != nil {
 		return nil, false, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("%s: %s", nsFail.ErrorCode, nsFail.ErrorMessage))
+	}
+
+	ciRefByOpID := make(map[string]map[string]any)
+	enrichedByOpID := make(map[string]map[string]any)
+	for i, op := range orderedOps {
+		if op == nil {
+			continue
+		}
+		specMap := map[string]any{}
+		if op.Spec != nil {
+			specMap = op.Spec.AsMap()
+		}
+		if len(cloudInitByOpID) > 0 && op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			if ciIn := cloudInitByOpID[op.OperationId]; ciIn != nil && s.cloudInitMgr != nil {
+				ciRef, relSec, ciErr := s.cloudInitMgr.PrepareSecret(ctx, adapters.NormalizeTenant(op.TenantId), op.TargetName, ciIn, false)
+				if ciErr != nil {
+					return nil, false, imageConnectError(ciErr)
+				}
+				secretHandles = append(secretHandles, relSec)
+				ciMap := cloudInitRefToMap(ciRef)
+				specMap["cloud_init"] = ciMap
+				ciRefByOpID[op.OperationId] = ciMap
+				if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+					orderedOps[i].Spec = st
+				}
+			}
+		}
+		enrichedByOpID[op.OperationId] = specMap
 	}
 
 	var primaryTenant string
@@ -1717,6 +1861,19 @@ func (s *services) applyTransactionCore(
 					priorSpec, _ = jevbridge.CurrentResourceSpecAndRevision(s.store, tenant, opCopy.Kind, opCopy.TargetName)
 				}
 
+				if ciMap, hasCI := ciRefByOpID[opCopy.OperationId]; hasCI && ciMap != nil {
+					specMap["cloud_init"] = ciMap
+				}
+				if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
+					for _, k := range []string{"image_format", "image_source_type", "image_min_disk_gib"} {
+						if v, ok := enriched[k]; ok {
+							specMap[k] = v
+						}
+					}
+					if strings.TrimSpace(strFromMap(specMap, "image_ref")) == "" && strFromMap(enriched, "image_ref") != "" {
+						specMap["image_ref"] = enriched["image_ref"]
+					}
+				}
 				if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && (opCopy.PartialNicRewire || opCopy.PatchUpdate) && priorSpec != nil {
 					specMap = mergePatchSpecWithPowerOverride(priorSpec, specMap, opCopy.PartialNicRewire)
 					if st, sErr := structpb.NewStruct(specMap); sErr == nil {
@@ -1882,6 +2039,27 @@ func (s *services) applyTransactionCore(
 	for _, op := range mergedOps {
 		s.applyOpToStore(op, rev)
 	}
+	var postFiles map[string][]byte
+	if s.engine != nil {
+		postFiles, _ = s.engine.CurrentTreeFiles()
+	}
+	if s.imageReg != nil && postFiles != nil {
+		s.imageReg.SyncGitReferencesAndRelease(postFiles, cloneReservations)
+	} else {
+		for _, fn := range cloneHandles {
+			if fn != nil {
+				fn(true)
+			}
+		}
+	}
+	cloneHandles = nil
+	for _, fn := range secretHandles {
+		if fn != nil {
+			fn(true)
+		}
+	}
+	secretHandles = nil
+	s.gcCloudInitForTenants(ctx, postFiles, affectedTenants)
 	committed = true
 
 	if s.stagedObserver != nil {
@@ -2647,12 +2825,16 @@ func buildWorkloadFromSpec(tenant, name string, kind arkv1.WorkloadKind, spec ma
 		StatusDetail: statusDetail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:       vcpu,
-			MemoryMib:  memMiB,
-			ImageRef:   strFromMap(spec, "image_ref"),
-			GpuProfile: strFromMap(spec, "gpu_profile"),
-			Nics:       nics,
-			Volumes:    vols,
+			Vcpu:            vcpu,
+			MemoryMib:       memMiB,
+			ImageRef:        strFromMap(spec, "image_ref"),
+			GpuProfile:      strFromMap(spec, "gpu_profile"),
+			Nics:            nics,
+			Volumes:         vols,
+			ImageId:         strFromMap(spec, "image_id"),
+			BootDiskGib:     uint64(intFromMap(spec, "boot_disk_gib")),
+			BootStoragePool: strFromMap(spec, "boot_storage_pool"),
+			CloudInit:       cloudInitRefFromMap(spec),
 		},
 		Telemetry: &arkv1.WorkloadTelemetry{CpuPercent: 5.0, MemoryUsedMib: 512},
 		Revision:  rev,
@@ -2704,6 +2886,19 @@ func workloadSpecToMap(name, targetNode string, spec *arkv1.WorkloadSpec) map[st
 		"gpu_profile": spec.GpuProfile,
 		"nics":        nics,
 		"volumes":     vols,
+	}
+	if imgID := strings.TrimSpace(spec.ImageId); imgID != "" {
+		out["image_id"] = imgID
+	}
+	if spec.BootDiskGib > 0 {
+		out["boot_disk_gib"] = spec.BootDiskGib
+	}
+	if bootPool := strings.TrimSpace(spec.BootStoragePool); bootPool != "" {
+		out["boot_storage_pool"] = bootPool
+	}
+	if ciMap := cloudInitRefToMap(spec.CloudInit); ciMap != nil &&
+		(strFromMap(ciMap, "secret_name") != "" || strFromMap(ciMap, "username") != "" || len(spec.CloudInit.GetSshAuthorizedKeys()) > 0 || spec.CloudInit.GetPasswordConfigured()) {
+		out["cloud_init"] = ciMap
 	}
 	if targetNode != "" {
 		out["node_name"] = targetNode

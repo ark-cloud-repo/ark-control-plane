@@ -37,7 +37,17 @@ var (
 	gvrStorageClass      = schema.GroupVersionResource{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}
 	gvrFluxKustomization = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
 	gvrNamespace         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
+	gvrConfigMap         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	gvrDataVolume        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}
+	gvrDataSource        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datasources"}
 )
+
+type ImageRuntimeObserver interface {
+	UpsertObservedImage(img *arkv1.CatalogImage)
+	RemoveObservedImage(id string)
+	SyncLiveReferences(refs map[string]map[string]struct{})
+	SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{})
+}
 
 type ClusterSyncer struct {
 	client              dynamic.Interface
@@ -66,10 +76,29 @@ type ClusterSyncer struct {
 	extraFluxFactory    dynamicinformer.DynamicSharedInformerFactory
 	pendingCRDs         []string
 	batchObserver       watchdog.RuntimeEventObserver
+	imageObserver       ImageRuntimeObserver
+	imagesFactory       dynamicinformer.DynamicSharedInformerFactory
+	cdiFactory          dynamicinformer.DynamicSharedInformerFactory
+	dvSynced            k8scache.InformerSynced
+	dsSynced            k8scache.InformerSynced
+	dvStore             k8scache.Store
+	dsStore             k8scache.Store
 	vmRuntime           map[string]*vmRuntimeState
 	podRuntime          map[string]bool
 	subnetReady         map[string]bool
 	traceAdapter        *informerTraceAdapter
+}
+
+func (s *ClusterSyncer) SetImageObserver(obs ImageRuntimeObserver) {
+	s.mu.Lock()
+	s.imageObserver = obs
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) getImageObserver() ImageRuntimeObserver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.imageObserver
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
@@ -167,6 +196,19 @@ func NewClusterSyncerWithFluxNamespace(
 	} else {
 		s.pendingCRDs = append(s.pendingCRDs, "kustomize.toolkit.fluxcd.io/v1")
 	}
+	if client != nil && hasGroupResource(disc, "v1", "configmaps") {
+		imgFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "ark-images", nil)
+		s.imagesFactory = imgFactory
+		s.register(imgFactory, gvrConfigMap, s.onImageConfigMapUpsert, s.onImageConfigMapDelete)
+	}
+	if hasGroupVersion(disc, "cdi.kubevirt.io/v1beta1") {
+		cdiFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "", nil)
+		s.cdiFactory = cdiFactory
+		s.register(cdiFactory, gvrDataVolume, s.onDataVolumeUpsert, s.onDataVolumeDelete)
+		s.register(cdiFactory, gvrDataSource, s.onDataSourceUpsert, s.onDataSourceDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "cdi.kubevirt.io/v1beta1")
+	}
 	return s
 }
 
@@ -184,6 +226,22 @@ func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
 	}
 	list, err := disc.ServerResourcesForGroupVersion(gv)
 	return err == nil && list != nil && len(list.APIResources) > 0
+}
+
+func hasGroupResource(disc discovery.DiscoveryInterface, gv, resource string) bool {
+	if disc == nil {
+		return false
+	}
+	list, err := disc.ServerResourcesForGroupVersion(gv)
+	if err != nil || list == nil {
+		return false
+	}
+	for _, r := range list.APIResources {
+		if r.Name == resource {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *ClusterSyncer) SetPreUpsertHookForTest(hook func(schema.GroupVersionResource, *unstructured.Unstructured)) {
@@ -244,6 +302,12 @@ func (s *ClusterSyncer) register(
 	case gvrPod:
 		s.podSynced = syncedFn
 		s.podStore = store
+	case gvrDataVolume:
+		s.dvSynced = syncedFn
+		s.dvStore = store
+	case gvrDataSource:
+		s.dsSynced = syncedFn
+		s.dsStore = store
 	}
 	s.mu.Unlock()
 }
@@ -260,12 +324,19 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 	if s.fluxFactory != nil {
 		s.fluxFactory.Start(runCtx.Done())
 	}
+	if s.imagesFactory != nil {
+		s.imagesFactory.Start(runCtx.Done())
+	}
+	if s.cdiFactory != nil {
+		s.cdiFactory.Start(runCtx.Done())
+	}
 	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
 		if syncCtx.Err() != nil {
 			return syncCtx.Err()
 		}
 		return fmt.Errorf("failed to sync cluster informers")
 	}
+	s.recomputeLiveImageAndSecretRefs()
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnRuntimeSyncComplete(runCtx)
 	}
@@ -427,6 +498,21 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					s.extraFluxFactory = ff
 					s.mu.Unlock()
 					ff.Start(ctx.Done())
+				case "cdi.kubevirt.io/v1beta1":
+					cf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "", nil)
+					s.register(cf, gvrDataVolume, s.onDataVolumeUpsert, s.onDataVolumeDelete)
+					s.register(cf, gvrDataSource, s.onDataSourceUpsert, s.onDataSourceDelete)
+					s.mu.Lock()
+					s.cdiFactory = cf
+					dvFn := s.dvSynced
+					dsFn := s.dsSynced
+					s.mu.Unlock()
+					cf.Start(ctx.Done())
+					go func() {
+						if k8scache.WaitForCacheSync(ctx.Done(), dvFn, dsFn) {
+							s.recomputeLiveImageAndSecretRefs()
+						}
+					}()
 				}
 			}
 			pending = remaining
@@ -617,6 +703,22 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	}
 	nics := extractSpecNicsOnly(u)
 	vols := extractVolumeAttachments(u, true)
+	imageID := annString(u, "ark.cloud/image-id")
+	bootDiskGiB := annUint64(u, "ark.cloud/boot-disk-gib")
+	bootPool := annString(u, "ark.cloud/boot-storage-pool")
+	var ciRef *arkv1.CloudInitReference
+	if ciSecret := extractVMCloudInitSecretName(u); ciSecret != "" {
+		var ciKeys []string
+		if rawKeys := annString(u, "ark.cloud/cloud-init-ssh-keys"); rawKeys != "" {
+			_ = json.Unmarshal([]byte(rawKeys), &ciKeys)
+		}
+		ciRef = &arkv1.CloudInitReference{
+			SecretName:         ciSecret,
+			Username:           annString(u, "ark.cloud/cloud-init-user"),
+			SshAuthorizedKeys:  ciKeys,
+			PasswordConfigured: annString(u, "ark.cloud/cloud-init-password-configured") == "true",
+		}
+	}
 
 	w := &arkv1.Workload{
 		Id:           id,
@@ -627,12 +729,16 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 		StatusDetail: detail,
 		NodeName:     nodeName,
 		Spec: &arkv1.WorkloadSpec{
-			Vcpu:       vcpu,
-			MemoryMib:  memMib,
-			ImageRef:   imgRef,
-			GpuProfile: gpuProfile,
-			Nics:       nics,
-			Volumes:    vols,
+			Vcpu:            vcpu,
+			MemoryMib:       memMib,
+			ImageRef:        imgRef,
+			GpuProfile:      gpuProfile,
+			Nics:            nics,
+			Volumes:         vols,
+			ImageId:         imageID,
+			BootDiskGib:     bootDiskGiB,
+			BootStoragePool: bootPool,
+			CloudInit:       ciRef,
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
@@ -748,6 +854,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 			})
 		}
 	}
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
@@ -990,8 +1097,10 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 
 	if !hasActiveVMI && !hasActivePods {
 		s.finishVMRuntimeDeletion(tenant, u.GetName(), id, s.getBatchObserver())
+		s.recomputeLiveImageAndSecretRefs()
 		return
 	}
+	s.recomputeLiveImageAndSecretRefs()
 	_ = everHad
 }
 
@@ -1842,4 +1951,387 @@ func parseStorageGiB(raw string) uint64 {
 		return 0
 	}
 	return uint64(v)
+}
+
+func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
+	if u == nil || u.GetNamespace() != "ark-images" {
+		return
+	}
+	if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
+		return
+	}
+	obs := s.getImageObserver()
+	if obs == nil {
+		return
+	}
+	data, _, _ := unstructured.NestedStringMap(u.Object, "data")
+	id := strings.TrimSpace(data["id"])
+	if id == "" {
+		id = strings.TrimPrefix(u.GetName(), "img-oci-")
+	}
+	if id == "" {
+		return
+	}
+	var minDiskGiB uint64
+	if rawDisk := strings.TrimSpace(data["min_disk_gib"]); rawDisk != "" {
+		if parsed, err := strconv.ParseUint(rawDisk, 10, 64); err == nil {
+			minDiskGiB = parsed
+		}
+	}
+	img := &arkv1.CatalogImage{
+		Id:            id,
+		Name:          strings.TrimSpace(data["name"]),
+		OsFamily:      strings.TrimSpace(data["os_family"]),
+		Arch:          strings.TrimSpace(data["arch"]),
+		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
+		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
+		SourceRef:     strings.TrimSpace(data["oci_ref"]),
+		Status:        arkv1.ImageStatus_IMAGE_STATUS_READY,
+		StatusMessage: "OCI registry reference ready",
+		MinDiskGib:    minDiskGiB,
+	}
+	if !u.GetCreationTimestamp().Time.IsZero() {
+		img.CreatedAt = timestamppb.New(u.GetCreationTimestamp().Time)
+	}
+	obs.UpsertObservedImage(img)
+}
+
+func (s *ClusterSyncer) onImageConfigMapDelete(u *unstructured.Unstructured) {
+	if u == nil || u.GetNamespace() != "ark-images" {
+		return
+	}
+	if u.GetLabels()["ark.cloud/catalog-image"] != "true" && !strings.HasPrefix(u.GetName(), "img-oci-") {
+		return
+	}
+	obs := s.getImageObserver()
+	if obs == nil {
+		return
+	}
+	data, _, _ := unstructured.NestedStringMap(u.Object, "data")
+	id := strings.TrimSpace(data["id"])
+	if id == "" {
+		id = strings.TrimPrefix(u.GetName(), "img-oci-")
+	}
+	if id != "" {
+		obs.RemoveObservedImage(id)
+	}
+}
+
+func (s *ClusterSyncer) onDataVolumeUpsert(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	if u.GetNamespace() == "ark-images" {
+		if u.GetLabels()["ark.cloud/catalog-image"] == "true" {
+			if obs := s.getImageObserver(); obs != nil {
+				if img := s.catalogImageFromDataVolume(u); img != nil {
+					obs.UpsertObservedImage(img)
+				}
+			}
+		}
+		return
+	}
+	s.recomputeLiveImageAndSecretRefs()
+}
+
+func (s *ClusterSyncer) onDataVolumeDelete(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	if u.GetNamespace() == "ark-images" {
+		if obs := s.getImageObserver(); obs != nil {
+			obs.RemoveObservedImage(u.GetName())
+		}
+		return
+	}
+	s.recomputeLiveImageAndSecretRefs()
+}
+
+func (s *ClusterSyncer) onDataSourceUpsert(u *unstructured.Unstructured) {
+	if u == nil || u.GetNamespace() != "ark-images" {
+		return
+	}
+	if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
+		return
+	}
+	obs := s.getImageObserver()
+	if obs == nil {
+		return
+	}
+	if conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions"); ok {
+		for _, item := range conds {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			cType, _ := m["type"].(string)
+			status, _ := m["status"].(string)
+			if cType == "Ready" && strings.EqualFold(status, "True") {
+				if img := catalogImageFromAnnotations(u, arkv1.ImageStatus_IMAGE_STATUS_READY, "DataSource ready"); img != nil {
+					obs.UpsertObservedImage(img)
+				}
+				return
+			}
+		}
+	}
+}
+
+func (s *ClusterSyncer) onDataSourceDelete(u *unstructured.Unstructured) {
+	if u == nil || u.GetNamespace() != "ark-images" {
+		return
+	}
+	if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
+		return
+	}
+	if obs := s.getImageObserver(); obs != nil {
+		obs.RemoveObservedImage(u.GetName())
+	}
+}
+
+func (s *ClusterSyncer) isCatalogDataSourceReady(id string) bool {
+	s.mu.Lock()
+	dsStore := s.dsStore
+	s.mu.Unlock()
+	if dsStore == nil {
+		return false
+	}
+	obj, exists, err := dsStore.GetByKey("ark-images/" + id)
+	if err != nil || !exists {
+		return false
+	}
+	ds, ok := obj.(*unstructured.Unstructured)
+	if !ok || ds == nil {
+		return false
+	}
+	conds, ok, _ := unstructured.NestedSlice(ds.Object, "status", "conditions")
+	if !ok {
+		return false
+	}
+	for _, item := range conds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		cType, _ := m["type"].(string)
+		status, _ := m["status"].(string)
+		if cType == "Ready" && strings.EqualFold(status, "True") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClusterSyncer) catalogImageFromDataVolume(u *unstructured.Unstructured) *arkv1.CatalogImage {
+	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+	status := arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+	detail := phase
+	switch {
+	case strings.EqualFold(phase, "Succeeded"):
+		if s.isCatalogDataSourceReady(u.GetName()) {
+			status = arkv1.ImageStatus_IMAGE_STATUS_READY
+			detail = "DataSource ready"
+		} else {
+			status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+			detail = "Finalizing DataSource"
+		}
+	case strings.EqualFold(phase, "Failed"):
+		status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
+		detail = "DataVolume import failed"
+	case strings.EqualFold(phase, "UploadReady"):
+		detail = "Awaiting upload stream"
+	}
+	img := catalogImageFromAnnotations(u, status, detail)
+	if img == nil {
+		return nil
+	}
+	if storageRaw, ok, _ := unstructured.NestedString(u.Object, "spec", "storage", "resources", "requests", "storage"); ok {
+		if gib := parseStorageGiB(storageRaw); gib > 0 && img.MinDiskGib == 0 {
+			img.MinDiskGib = gib
+		}
+	}
+	if sc, ok, _ := unstructured.NestedString(u.Object, "spec", "storage", "storageClassName"); ok && img.StoragePool == "" {
+		img.StoragePool = sc
+	}
+	return img
+}
+
+func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.ImageStatus, detail string) *arkv1.CatalogImage {
+	if u == nil || strings.TrimSpace(u.GetName()) == "" {
+		return nil
+	}
+	anns := u.GetAnnotations()
+	if anns == nil {
+		anns = map[string]string{}
+	}
+	var fmtEnum arkv1.ImageFormat
+	if rawFmt := strings.TrimSpace(anns["ark.cloud/image-format"]); rawFmt != "" {
+		if v, ok := arkv1.ImageFormat_value[rawFmt]; ok {
+			fmtEnum = arkv1.ImageFormat(v)
+		}
+	}
+	var srcEnum arkv1.ImageSourceType
+	if rawSrc := strings.TrimSpace(anns["ark.cloud/image-source"]); rawSrc != "" {
+		if v, ok := arkv1.ImageSourceType_value[rawSrc]; ok {
+			srcEnum = arkv1.ImageSourceType(v)
+		}
+	}
+	img := &arkv1.CatalogImage{
+		Id:            u.GetName(),
+		Name:          strings.TrimSpace(anns["ark.cloud/image-name"]),
+		OsFamily:      strings.TrimSpace(anns["ark.cloud/image-os"]),
+		Arch:          strings.TrimSpace(anns["ark.cloud/image-arch"]),
+		Format:        fmtEnum,
+		SourceType:    srcEnum,
+		StoragePool:   strings.TrimSpace(anns["ark.cloud/storage-pool"]),
+		Status:        status,
+		StatusMessage: detail,
+	}
+	if img.Name == "" {
+		img.Name = u.GetName()
+	}
+	if !u.GetCreationTimestamp().Time.IsZero() {
+		img.CreatedAt = timestamppb.New(u.GetCreationTimestamp().Time)
+	}
+	return img
+}
+
+func (s *ClusterSyncer) recomputeLiveImageAndSecretRefs() {
+	obs := s.getImageObserver()
+	if obs == nil {
+		return
+	}
+	s.mu.Lock()
+	vmStore, vmiStore, dvStore := s.vmStore, s.vmiStore, s.dvStore
+	s.mu.Unlock()
+
+	liveImageRefs := make(map[string]map[string]struct{})
+	liveSecretRefs := make(map[string]map[string]struct{})
+
+	addImageRef := func(imageID, ownerKey string) {
+		if imageID == "" || ownerKey == "" {
+			return
+		}
+		if liveImageRefs[imageID] == nil {
+			liveImageRefs[imageID] = make(map[string]struct{})
+		}
+		liveImageRefs[imageID][ownerKey] = struct{}{}
+	}
+	addSecretRef := func(tenant, secretName string) {
+		if tenant == "" || secretName == "" {
+			return
+		}
+		if liveSecretRefs[tenant] == nil {
+			liveSecretRefs[tenant] = make(map[string]struct{})
+		}
+		liveSecretRefs[tenant][secretName] = struct{}{}
+	}
+
+	if vmStore != nil {
+		for _, obj := range vmStore.List() {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok || u == nil {
+				continue
+			}
+			tenant := resourceTenant(u)
+			ownerKey := tenant + "/" + u.GetName()
+			for _, id := range extractVMDataSourceImageIDs(u) {
+				addImageRef(id, ownerKey)
+			}
+			if sec := extractVMCloudInitSecretName(u); sec != "" {
+				addSecretRef(tenant, sec)
+			}
+		}
+	}
+	if vmiStore != nil {
+		for _, obj := range vmiStore.List() {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok || u == nil {
+				continue
+			}
+			tenant := resourceTenant(u)
+			vmName := vmiOwnerVMName(u)
+			ownerKey := tenant + "/" + vmName
+			if id := annString(u, "ark.cloud/image-id"); id != "" {
+				addImageRef(id, ownerKey)
+			}
+			if sec := extractVMIOrDiskSecretName(u, "spec", "volumes"); sec != "" {
+				addSecretRef(tenant, sec)
+			}
+		}
+	}
+	if dvStore != nil {
+		for _, obj := range dvStore.List() {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok || u == nil || u.GetNamespace() == "ark-images" {
+				continue
+			}
+			tenant := resourceTenant(u)
+			ownerKey := tenant + "/dv-" + u.GetName()
+			kind, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "kind")
+			srcNS, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "namespace")
+			srcName, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "name")
+			if kind == "DataSource" && srcNS == "ark-images" && strings.TrimSpace(srcName) != "" {
+				addImageRef(strings.TrimSpace(srcName), ownerKey)
+			}
+		}
+	}
+
+	obs.SyncLiveReferences(liveImageRefs)
+	obs.SyncLiveSecretRefs(liveSecretRefs)
+}
+
+func extractVMDataSourceImageIDs(u *unstructured.Unstructured) []string {
+	if u == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	add(annString(u, "ark.cloud/image-id"))
+	if dvTemplates, ok, _ := unstructured.NestedSlice(u.Object, "spec", "dataVolumeTemplates"); ok {
+		for _, item := range dvTemplates {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind, _, _ := unstructured.NestedString(m, "spec", "sourceRef", "kind")
+			ns, _, _ := unstructured.NestedString(m, "spec", "sourceRef", "namespace")
+			name, _, _ := unstructured.NestedString(m, "spec", "sourceRef", "name")
+			if kind == "DataSource" && ns == "ark-images" {
+				add(name)
+			}
+		}
+	}
+	return out
+}
+
+func extractVMCloudInitSecretName(u *unstructured.Unstructured) string {
+	return extractVMIOrDiskSecretName(u, "spec", "template", "spec", "volumes")
+}
+
+func extractVMIOrDiskSecretName(u *unstructured.Unstructured, volPath ...string) string {
+	if u == nil {
+		return ""
+	}
+	vols, ok, _ := unstructured.NestedSlice(u.Object, volPath...)
+	if !ok {
+		return ""
+	}
+	for _, item := range vols {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		secName, _, _ := unstructured.NestedString(m, "cloudInitNoCloud", "secretRef", "name")
+		if strings.TrimSpace(secName) != "" {
+			return strings.TrimSpace(secName)
+		}
+	}
+	return ""
 }

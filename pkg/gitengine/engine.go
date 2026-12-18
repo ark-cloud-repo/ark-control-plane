@@ -734,6 +734,24 @@ func (e *Engine) SimulateRollback(activityID string) (*arkv1.RollbackImpact, err
 	}, nil
 }
 
+func (e *Engine) PreviewRollbackFiles(activityID string) (map[string][]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	targetActivityCommit, _, err := e.findActivityCommitLocked(activityID)
+	if err != nil {
+		return nil, err
+	}
+	if len(targetActivityCommit.ParentHashes) == 0 {
+		return nil, ErrRootRollback
+	}
+	targetCommit, err := e.repo.CommitObject(targetActivityCommit.ParentHashes[0])
+	if err != nil {
+		return nil, err
+	}
+	return readTreeFiles(targetCommit)
+}
+
 func (e *Engine) RollbackToBefore(
 	ctx context.Context,
 	actor, sourceIP, activityID string,

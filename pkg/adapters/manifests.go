@@ -631,9 +631,78 @@ func BuildManifest(kind arkv1.ResourceKind, tenant, name string, spec map[string
 	}
 }
 
+func HasPlaintextSecretInSpec(spec map[string]any) bool {
+	if len(spec) == 0 {
+		return false
+	}
+	if strings.TrimSpace(stringVal(spec, "password")) != "" {
+		return true
+	}
+	if rawInput, ok := spec["cloud_init_input"].(map[string]any); ok {
+		if len(rawInput) > 0 {
+			return true
+		}
+	}
+	if rawCI, ok := spec["cloud_init"].(map[string]any); ok {
+		if strings.TrimSpace(stringVal(rawCI, "password")) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func ExtractGitCloudInitSecretsByTenant(files map[string][]byte) map[string]map[string]struct{} {
+	out := make(map[string]map[string]struct{})
+	for p, raw := range files {
+		if !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, "/manifest.yaml") {
+			continue
+		}
+		doc, err := ParseManifest(raw)
+		if err != nil || doc == nil || doc.Kind != "VirtualMachine" {
+			continue
+		}
+		tenant := doc.EffectiveTenant()
+		addRef := func(name string) {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
+				return
+			}
+			if out[tenant] == nil {
+				out[tenant] = make(map[string]struct{})
+			}
+			out[tenant][trimmed] = struct{}{}
+		}
+		if doc.Metadata.Annotations != nil {
+			addRef(doc.Metadata.Annotations["ark.cloud/cloud-init-secret"])
+		}
+		rawSpec := doc.RawSpec
+		if rawSpec == nil {
+			rawSpec = doc.Spec
+		}
+		if ci, ok := rawSpec["cloud_init"].(map[string]any); ok {
+			addRef(stringVal(ci, "secret_name"))
+		}
+		for _, item := range nestedAnySlice(rawSpec, "template", "spec", "volumes") {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cin, ok := m["cloudInitNoCloud"].(map[string]any); ok {
+				if sr, ok := cin["secretRef"].(map[string]any); ok {
+					addRef(stringVal(sr, "name"))
+				}
+			}
+		}
+	}
+	return out
+}
+
 func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("resource name is required")
+	}
+	if HasPlaintextSecretInSpec(spec) {
+		return nil, fmt.Errorf("PLAINTEXT_SECRET_FORBIDDEN: plaintext cloud-init password must never be committed to Git")
 	}
 	norm, err := NormalizeWorkloadSpec(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, spec)
 	if err != nil {
@@ -644,6 +713,21 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	vcpu := norm.VCPU
 	memMiB := int(norm.MemoryMiB)
 	imgRef := strings.TrimSpace(stringVal(spec, "image_ref"))
+	imageID := strings.TrimSpace(stringVal(spec, "image_id"))
+	imageFormat := strings.TrimSpace(stringVal(spec, "image_format"))
+	imageSourceType := strings.TrimSpace(stringVal(spec, "image_source_type"))
+	bootDiskGiB := intValAny(spec["boot_disk_gib"])
+	imageMinDiskGiB := intValAny(spec["image_min_disk_gib"])
+	bootStoragePool := strings.TrimSpace(stringVal(spec, "boot_storage_pool"))
+	var cloudInitSecret, cloudInitUser string
+	var cloudInitPasswordConfigured bool
+	var cloudInitSSHKeys []string
+	if rawCI, ok := spec["cloud_init"].(map[string]any); ok {
+		cloudInitSecret = strings.TrimSpace(stringVal(rawCI, "secret_name"))
+		cloudInitUser = strings.TrimSpace(stringVal(rawCI, "username"))
+		cloudInitPasswordConfigured = boolValAny(rawCI["password_configured"])
+		cloudInitSSHKeys = stringSlice(rawCI["ssh_authorized_keys"])
+	}
 	runStrategy := norm.RunStrategy
 	gpuProfile := strings.TrimSpace(stringVal(spec, "gpu_profile"))
 	nodeName := strings.TrimSpace(stringVal(spec, "node_name"))
@@ -664,6 +748,35 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	}
 	if imgRef != "" {
 		annotations["ark.cloud/image-ref"] = imgRef
+	}
+	if imageID != "" {
+		annotations["ark.cloud/image-id"] = imageID
+	}
+	if imageFormat != "" {
+		annotations["ark.cloud/image-format"] = imageFormat
+	}
+	if imageSourceType != "" {
+		annotations["ark.cloud/image-source-type"] = imageSourceType
+	}
+	if bootDiskGiB > 0 {
+		annotations["ark.cloud/boot-disk-gib"] = strconv.Itoa(bootDiskGiB)
+	}
+	if bootStoragePool != "" {
+		annotations["ark.cloud/boot-storage-pool"] = bootStoragePool
+	}
+	if cloudInitSecret != "" {
+		annotations["ark.cloud/cloud-init-secret"] = cloudInitSecret
+		if cloudInitUser != "" {
+			annotations["ark.cloud/cloud-init-user"] = cloudInitUser
+		}
+		if cloudInitPasswordConfigured {
+			annotations["ark.cloud/cloud-init-password-configured"] = "true"
+		}
+		if len(cloudInitSSHKeys) > 0 {
+			if encoded, err := marshalCompactJSON(cloudInitSSHKeys); err == nil {
+				annotations["ark.cloud/cloud-init-ssh-keys"] = encoded
+			}
+		}
 	}
 	if gpuProfile != "" {
 		annotations["ark.cloud/gpu-profile"] = gpuProfile
@@ -772,6 +885,7 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 
 	var disks []any
 	var vmVolumes []any
+	var dvTemplates []any
 	bootableCount := 0
 	for _, v := range vols {
 		if strings.TrimSpace(stringVal(v, "volume_id")) != "" {
@@ -783,31 +897,143 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	if bootableCount > 1 {
 		return nil, fmt.Errorf("at most one bootable volume is allowed, got %d", bootableCount)
 	}
-	hasContainerDisk := imgRef != "" || bootableCount == 0
+
+	isGoldenCatalogBoot := imageID != "" && !strings.EqualFold(imageSourceType, "IMAGE_SOURCE_TYPE_OCI") && !strings.EqualFold(imageFormat, "IMAGE_FORMAT_OCI")
+	hasContainerDisk := !isGoldenCatalogBoot && (imgRef != "" || bootableCount == 0)
 	nextBootOrder := 1
-	if hasContainerDisk && bootableCount > 0 {
-		nextBootOrder = 3
-	} else if hasContainerDisk || bootableCount > 0 {
-		nextBootOrder = 2
-	}
-	if hasContainerDisk {
-		diskImage := imgRef
-		if diskImage == "" {
-			diskImage = DefaultVMContainerDiskImage
-		}
-		containerBootOrder := 1
+	if isGoldenCatalogBoot {
 		if bootableCount > 0 {
-			containerBootOrder = 2
+			return nil, fmt.Errorf("cannot attach a bootable PVC volume when booting from catalog image %s", imageID)
 		}
-		disks = append(disks, map[string]any{
-			"bootOrder": containerBootOrder,
-			"disk":      map[string]any{"bus": "virtio"},
-			"name":      "containerdisk",
-		})
-		vmVolumes = append(vmVolumes, map[string]any{
-			"containerDisk": map[string]any{"image": diskImage},
-			"name":          "containerdisk",
-		})
+		if bootDiskGiB <= 0 {
+			bootDiskGiB = 10
+			if imageMinDiskGiB > bootDiskGiB {
+				bootDiskGiB = imageMinDiskGiB
+			}
+		}
+		if bootStoragePool == "" {
+			return nil, fmt.Errorf("boot_storage_pool is required for golden catalog image %s", imageID)
+		}
+		if strings.EqualFold(imageFormat, "IMAGE_FORMAT_ISO") {
+			isoGiB := imageMinDiskGiB
+			if isoGiB <= 0 {
+				isoGiB = bootDiskGiB
+			}
+			if isoGiB <= 0 {
+				isoGiB = 1
+			}
+			isoDVName := clampDNS1123Label(name+"-iso", 63)
+			rootDVName := clampDNS1123Label(name+"-root", 63)
+			dvTemplates = append(dvTemplates,
+				map[string]any{
+					"metadata": map[string]any{"name": isoDVName},
+					"spec": map[string]any{
+						"sourceRef": map[string]any{
+							"kind":      "DataSource",
+							"name":      imageID,
+							"namespace": "ark-images",
+						},
+						"storage": map[string]any{
+							"accessModes":      []any{"ReadWriteOnce"},
+							"storageClassName": bootStoragePool,
+							"resources": map[string]any{
+								"requests": map[string]any{"storage": fmt.Sprintf("%dGi", isoGiB)},
+							},
+						},
+					},
+				},
+				map[string]any{
+					"metadata": map[string]any{"name": rootDVName},
+					"spec": map[string]any{
+						"source": map[string]any{"blank": map[string]any{}},
+						"storage": map[string]any{
+							"accessModes":      []any{"ReadWriteOnce"},
+							"storageClassName": bootStoragePool,
+							"resources": map[string]any{
+								"requests": map[string]any{"storage": fmt.Sprintf("%dGi", bootDiskGiB)},
+							},
+						},
+					},
+				},
+			)
+			disks = append(disks,
+				map[string]any{
+					"bootOrder": 1,
+					"cdrom":     map[string]any{"bus": "sata"},
+					"name":      "installmedia",
+				},
+				map[string]any{
+					"bootOrder": 2,
+					"disk":      map[string]any{"bus": "virtio"},
+					"name":      "rootdisk",
+				},
+			)
+			vmVolumes = append(vmVolumes,
+				map[string]any{
+					"name":       "installmedia",
+					"dataVolume": map[string]any{"name": isoDVName},
+				},
+				map[string]any{
+					"name":       "rootdisk",
+					"dataVolume": map[string]any{"name": rootDVName},
+				},
+			)
+			nextBootOrder = 3
+		} else {
+			bootDVName := clampDNS1123Label(name+"-boot", 63)
+			dvTemplates = append(dvTemplates, map[string]any{
+				"metadata": map[string]any{"name": bootDVName},
+				"spec": map[string]any{
+					"sourceRef": map[string]any{
+						"kind":      "DataSource",
+						"name":      imageID,
+						"namespace": "ark-images",
+					},
+					"storage": map[string]any{
+						"accessModes":      []any{"ReadWriteOnce"},
+						"storageClassName": bootStoragePool,
+						"resources": map[string]any{
+							"requests": map[string]any{"storage": fmt.Sprintf("%dGi", bootDiskGiB)},
+						},
+					},
+				},
+			})
+			disks = append(disks, map[string]any{
+				"bootOrder": 1,
+				"disk":      map[string]any{"bus": "virtio"},
+				"name":      "bootdisk",
+			})
+			vmVolumes = append(vmVolumes, map[string]any{
+				"name":       "bootdisk",
+				"dataVolume": map[string]any{"name": bootDVName},
+			})
+			nextBootOrder = 2
+		}
+	} else {
+		if hasContainerDisk && bootableCount > 0 {
+			nextBootOrder = 3
+		} else if hasContainerDisk || bootableCount > 0 {
+			nextBootOrder = 2
+		}
+		if hasContainerDisk {
+			diskImage := imgRef
+			if diskImage == "" {
+				diskImage = DefaultVMContainerDiskImage
+			}
+			containerBootOrder := 1
+			if bootableCount > 0 {
+				containerBootOrder = 2
+			}
+			disks = append(disks, map[string]any{
+				"bootOrder": containerBootOrder,
+				"disk":      map[string]any{"bus": "virtio"},
+				"name":      "containerdisk",
+			})
+			vmVolumes = append(vmVolumes, map[string]any{
+				"containerDisk": map[string]any{"image": diskImage},
+				"name":          "containerdisk",
+			})
+		}
 	}
 	pvcIndex := 0
 	for _, v := range vols {
@@ -832,6 +1058,18 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			"name": diskName,
 			"persistentVolumeClaim": map[string]any{
 				"claimName": volID,
+			},
+		})
+	}
+	if cloudInitSecret != "" {
+		disks = append(disks, map[string]any{
+			"disk": map[string]any{"bus": "virtio"},
+			"name": "cloudinitdisk",
+		})
+		vmVolumes = append(vmVolumes, map[string]any{
+			"name": "cloudinitdisk",
+			"cloudInitNoCloud": map[string]any{
+				"secretRef": map[string]any{"name": cloudInitSecret},
 			},
 		})
 	}
@@ -864,6 +1102,24 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 		}
 	}
 
+	vmSpecBody := map[string]any{
+		"runStrategy": runStrategy,
+		"template": map[string]any{
+			"metadata": map[string]any{
+				"annotations": templateAnns,
+				"labels": map[string]any{
+					"ark.cloud/tenant":    ns,
+					"kubevirt.io/domain":  name,
+					"vm.kubevirt.io/name": name,
+				},
+			},
+			"spec": templateSpec,
+		},
+	}
+	if len(dvTemplates) > 0 {
+		vmSpecBody["dataVolumeTemplates"] = dvTemplates
+	}
+
 	doc := ManifestDocument{
 		APIVersion: "kubevirt.io/v1",
 		Kind:       "VirtualMachine",
@@ -876,20 +1132,7 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			},
 			Annotations: annotations,
 		},
-		Spec: normalizeMap(map[string]any{
-			"runStrategy": runStrategy,
-			"template": map[string]any{
-				"metadata": map[string]any{
-					"annotations": templateAnns,
-					"labels": map[string]any{
-						"ark.cloud/tenant":    ns,
-						"kubevirt.io/domain":  name,
-						"vm.kubevirt.io/name": name,
-					},
-				},
-				"spec": templateSpec,
-			},
-		}),
+		Spec: normalizeMap(vmSpecBody),
 	}
 	return yaml.Marshal(doc)
 }
@@ -1441,6 +1684,35 @@ func ExtractArkSpec(doc *ManifestDocument) map[string]any {
 		}
 		if img := firstNonEmpty(stringVal(raw, "image_ref"), annVal(anns, "ark.cloud/image-ref"), extractContainerDiskImage(raw)); img != "" {
 			out["image_ref"] = img
+		}
+		if imgID := firstNonEmpty(stringVal(raw, "image_id"), annVal(anns, "ark.cloud/image-id")); imgID != "" {
+			out["image_id"] = imgID
+		}
+		if imgFmt := firstNonEmpty(stringVal(raw, "image_format"), annVal(anns, "ark.cloud/image-format")); imgFmt != "" {
+			out["image_format"] = imgFmt
+		}
+		if imgSrc := firstNonEmpty(stringVal(raw, "image_source_type"), annVal(anns, "ark.cloud/image-source-type")); imgSrc != "" {
+			out["image_source_type"] = imgSrc
+		}
+		if bootGiB := firstPositiveInt(intValAny(raw["boot_disk_gib"]), annIntVal(anns, "ark.cloud/boot-disk-gib")); bootGiB > 0 {
+			out["boot_disk_gib"] = bootGiB
+		}
+		if bootPool := firstNonEmpty(stringVal(raw, "boot_storage_pool"), annVal(anns, "ark.cloud/boot-storage-pool")); bootPool != "" {
+			out["boot_storage_pool"] = bootPool
+		}
+		if ciSecret := annVal(anns, "ark.cloud/cloud-init-secret"); ciSecret != "" {
+			ciMap := map[string]any{
+				"secret_name":         ciSecret,
+				"username":            annVal(anns, "ark.cloud/cloud-init-user"),
+				"password_configured": annVal(anns, "ark.cloud/cloud-init-password-configured") == "true",
+			}
+			if rawKeys := annVal(anns, "ark.cloud/cloud-init-ssh-keys"); rawKeys != "" {
+				var keys []string
+				if json.Unmarshal([]byte(rawKeys), &keys) == nil && len(keys) > 0 {
+					ciMap["ssh_authorized_keys"] = stringSliceToAny(keys)
+				}
+			}
+			out["cloud_init"] = ciMap
 		}
 		out["run_strategy"] = extractRunStrategy(raw, anns)
 		if gpu := firstNonEmpty(stringVal(raw, "gpu_profile"), annVal(anns, "ark.cloud/gpu-profile")); gpu != "" {

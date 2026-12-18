@@ -741,3 +741,91 @@ func TestValidateTreeTenantOwnershipDuplicateIdentityParity(t *testing.T) {
 		t.Fatalf("expected same id across distinct resource sets allowed, got %v", err)
 	}
 }
+
+func TestBuildVirtualMachineGoldenImageAndCloudInit(t *testing.T) {
+	qcowSpec := map[string]any{
+		"vcpu":               2,
+		"memory_mib":         4096,
+		"image_id":           "ubuntu-2404-a1b2c3d4",
+		"image_format":       "IMAGE_FORMAT_QCOW2",
+		"image_source_type":  "IMAGE_SOURCE_TYPE_UPLOAD",
+		"image_min_disk_gib": 10,
+		"boot_disk_gib":      25,
+		"boot_storage_pool":  "ceph-nvme-block",
+		"cloud_init": map[string]any{
+			"secret_name":         "vm-ubuntu-cloudinit-v1-abcd",
+			"username":            "ubuntu",
+			"password_configured": true,
+			"ssh_authorized_keys": []any{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host"},
+		},
+		"nics": []any{
+			map[string]any{"nic_name": "eth0", "subnet_id": "sub-app", "ip_address": "10.20.1.50"},
+		},
+	}
+	rawQCOW, err := BuildVirtualMachineYAML("prod-core", "vm-ubuntu", qcowSpec)
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML golden qcow2: %v", err)
+	}
+	yamlStr := string(rawQCOW)
+	if strings.Contains(yamlStr, "source:\n          http") || strings.Contains(yamlStr, "http:") {
+		t.Fatalf("golden DV template must never use CDI source.http: %s", yamlStr)
+	}
+	if !strings.Contains(yamlStr, "kind: DataSource") || !strings.Contains(yamlStr, "namespace: ark-images") || !strings.Contains(yamlStr, "storageClassName: ceph-nvme-block") {
+		t.Fatalf("expected golden DataSource ref in ark-images with explicit storageClassName:\n%s", yamlStr)
+	}
+	if !strings.Contains(yamlStr, "cloudInitNoCloud") || !strings.Contains(yamlStr, "vm-ubuntu-cloudinit-v1-abcd") {
+		t.Fatalf("expected cloudInitNoCloud secretRef:\n%s", yamlStr)
+	}
+	doc, err := ParseManifest(rawQCOW)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	rt := ExtractArkSpec(doc)
+	if rt["image_id"] != "ubuntu-2404-a1b2c3d4" || rt["boot_storage_pool"] != "ceph-nvme-block" || rt["boot_disk_gib"] != 25 {
+		t.Fatalf("ExtractArkSpec round-trip mismatch: %+v", rt)
+	}
+	ciMap, ok := rt["cloud_init"].(map[string]any)
+	if !ok || ciMap["secret_name"] != "vm-ubuntu-cloudinit-v1-abcd" || ciMap["username"] != "ubuntu" || ciMap["password_configured"] != true {
+		t.Fatalf("ExtractArkSpec cloud_init mismatch: %+v", rt["cloud_init"])
+	}
+
+	isoSpec := map[string]any{
+		"vcpu":               2,
+		"memory_mib":         2048,
+		"image_id":           "talos-iso-deadbeef",
+		"image_format":       "IMAGE_FORMAT_ISO",
+		"image_source_type":  "IMAGE_SOURCE_TYPE_URL",
+		"image_min_disk_gib": 2,
+		"boot_disk_gib":      40,
+		"boot_storage_pool":  "longhorn-rwx",
+	}
+	rawISO, err := BuildVirtualMachineYAML("prod-core", "vm-iso", isoSpec)
+	if err != nil {
+		t.Fatalf("BuildVirtualMachineYAML golden iso: %v", err)
+	}
+	isoStr := string(rawISO)
+	if !strings.Contains(isoStr, "cdrom:") || !strings.Contains(isoStr, "storage: 2Gi") || !strings.Contains(isoStr, "blank: {}") || !strings.Contains(isoStr, "storage: 40Gi") {
+		t.Fatalf("expected ISO cdrom (2Gi) + blank rootdisk (40Gi):\n%s", isoStr)
+	}
+
+	conflictSpec := map[string]any{
+		"image_id":          "ubuntu-2404-a1b2c3d4",
+		"image_format":      "IMAGE_FORMAT_QCOW2",
+		"boot_storage_pool": "ceph-nvme-block",
+		"volumes": []any{
+			map[string]any{"volume_id": "vol-1", "bootable": true},
+		},
+	}
+	if _, err := BuildVirtualMachineYAML("prod-core", "vm-dup-boot", conflictSpec); err == nil {
+		t.Fatalf("expected rejection when combining golden catalog boot with bootable PVC volume")
+	}
+
+	plaintextSpec := map[string]any{
+		"image_id":          "ubuntu-2404-a1b2c3d4",
+		"boot_storage_pool": "ceph-nvme-block",
+		"password":          "super-secret-plaintext",
+	}
+	if _, err := BuildVirtualMachineYAML("prod-core", "vm-secret-leak", plaintextSpec); err == nil || !strings.Contains(err.Error(), "PLAINTEXT_SECRET_FORBIDDEN") {
+		t.Fatalf("expected PLAINTEXT_SECRET_FORBIDDEN, got %v", err)
+	}
+}

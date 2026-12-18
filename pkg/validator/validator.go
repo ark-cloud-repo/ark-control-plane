@@ -66,8 +66,9 @@ func (StandaloneDryRunner) DryRun(_ context.Context, kind arkv1.ResourceKind, ma
 }
 
 type Validator struct {
-	store     *cache.Store
-	dryRunner DryRunner
+	store       *cache.Store
+	dryRunner   DryRunner
+	imageLookup func(string) (*arkv1.CatalogImage, bool)
 }
 
 func NewValidator(store *cache.Store, dryRunner DryRunner) *Validator {
@@ -75,6 +76,26 @@ func NewValidator(store *cache.Store, dryRunner DryRunner) *Validator {
 		dryRunner = StandaloneDryRunner{}
 	}
 	return &Validator{store: store, dryRunner: dryRunner}
+}
+
+func (v *Validator) SetImageLookup(fn func(string) (*arkv1.CatalogImage, bool)) {
+	v.imageLookup = fn
+}
+
+func (v *Validator) defaultStoragePoolName() string {
+	if v.store == nil {
+		return ""
+	}
+	pools := v.store.ListStoragePools()
+	for _, p := range pools {
+		if p != nil && p.DefaultPool {
+			return p.Name
+		}
+	}
+	if len(pools) > 0 && pools[0] != nil {
+		return pools[0].Name
+	}
+	return ""
 }
 
 func (v *Validator) ValidateOperations(
@@ -340,6 +361,53 @@ func (v *Validator) preflightWorkload(
 	reqMilliCPU, reqMem, usageErr := desiredWorkloadUsage(op.Kind, tenant, spec)
 	if usageErr != nil {
 		return failResult(op.OperationId, "preflight", "spec.run_strategy", "INVALID_SPEC", usageErr.Error())
+	}
+	if adapters.HasPlaintextSecretInSpec(spec) {
+		return failResult(op.OperationId, "preflight", "spec.cloud_init", "PLAINTEXT_SECRET_FORBIDDEN", "plaintext cloud-init password is forbidden in TransactionOperation.spec")
+	}
+	rawImgRef := strings.TrimSpace(strVal(spec["image_ref"]))
+	if strings.HasPrefix(strings.ToLower(rawImgRef), "http://") || strings.HasPrefix(strings.ToLower(rawImgRef), "https://") {
+		return failResult(op.OperationId, "preflight", "spec.image_ref", "URL_IMAGE_MUST_IMPORT_FIRST", "raw HTTP(S) image_ref is forbidden; import into image catalog first")
+	}
+	if op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE {
+		if rawBoot, hasBoot := spec["boot_disk_gib"]; hasBoot {
+			if intVal(rawBoot) < 0 {
+				return failResult(op.OperationId, "preflight", "spec.boot_disk_gib", "BOOT_DISK_TOO_SMALL", "boot_disk_gib must be positive")
+			}
+		}
+		if imgID := strings.TrimSpace(strVal(spec["image_id"])); imgID != "" {
+			if v.imageLookup == nil {
+				return failResult(op.OperationId, "preflight", "spec.image_id", "IMAGE_NOT_READY", fmt.Sprintf("image catalog unavailable for %s", imgID))
+			}
+			img, ok := v.imageLookup(imgID)
+			if !ok || img == nil || img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+				return failResult(op.OperationId, "preflight", "spec.image_id", "IMAGE_NOT_READY", fmt.Sprintf("catalog image %s is not ready", imgID))
+			}
+			if img.SourceType != arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI && img.Format != arkv1.ImageFormat_IMAGE_FORMAT_OCI {
+				reqMin := img.MinDiskGib
+				if img.VirtualDiskGib > reqMin {
+					reqMin = img.VirtualDiskGib
+				}
+				if reqMin == 0 {
+					reqMin = 1
+				}
+				if bootGiB := intVal(spec["boot_disk_gib"]); bootGiB > 0 && uint64(bootGiB) < reqMin {
+					return failResult(op.OperationId, "preflight", "spec.boot_disk_gib", "BOOT_DISK_TOO_SMALL", fmt.Sprintf("boot_disk_gib %d is smaller than image minimum %d GiB", bootGiB, reqMin))
+				}
+				bootPool := strings.TrimSpace(strVal(spec["boot_storage_pool"]))
+				if bootPool == "" {
+					bootPool = v.defaultStoragePoolName()
+				}
+				if bootPool == "" {
+					return failResult(op.OperationId, "preflight", "spec.boot_storage_pool", "STORAGE_POOL_NOT_FOUND", "no boot_storage_pool specified and no default pool configured")
+				}
+				if v.store != nil {
+					if _, poolOK := v.store.GetStoragePool(bootPool); !poolOK {
+						return failResult(op.OperationId, "preflight", "spec.boot_storage_pool", "STORAGE_POOL_NOT_FOUND", fmt.Sprintf("boot storage pool %s not found", bootPool))
+					}
+				}
+			}
+		}
 	}
 	var curMilli int64
 	var curMem uint64

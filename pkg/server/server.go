@@ -10,11 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/clusterjoin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
@@ -56,6 +58,8 @@ type ServerOptions struct {
 	StagedObserver              StagedTraceObserver
 	CherryPickObserver          CherryPickTraceObserver
 	SimulateCrashBeforeWatchdog bool
+	ImageRegistry               *images.Registry
+	CloudInitManager            *images.CloudInitManager
 }
 
 type Server struct {
@@ -66,6 +70,8 @@ type Server struct {
 	proxy                       *consoleproxy.Proxy
 	batchWatchdog               *watchdog.BatchWatchdog
 	ghostDrafts                 *GhostDraftStore
+	imageReg                    *images.Registry
+	cloudInitMgr                *images.CloudInitManager
 	simulateCrashBeforeWatchdog *atomic.Bool
 	opts                        ServerOptions
 	handler                     http.Handler
@@ -93,6 +99,31 @@ func NewServerWithOptions(
 	if bw == nil && !opts.DisableBatchWatchdog {
 		bw = watchdog.NewBatchWatchdog(store, engine, val, nil)
 	}
+	imgReg := opts.ImageRegistry
+	if imgReg == nil {
+		imgReg = images.NewRegistry(images.RegistryOptions{
+			PoolExists: func(name string) bool {
+				if store == nil {
+					return false
+				}
+				_, ok := store.GetStoragePool(name)
+				return ok
+			},
+			DefaultPool: func() string {
+				return defaultStoragePoolFromStore(store)
+			},
+		})
+		if engine != nil {
+			_ = imgReg.SyncGitReferencesFromEngine(engine)
+		}
+	}
+	ciMgr := opts.CloudInitManager
+	if ciMgr == nil {
+		ciMgr = images.NewCloudInitManager(images.NewMemoryCloudInitSecretStore())
+	}
+	if val != nil {
+		val.SetImageLookup(imgReg.GetImage)
+	}
 	crashFlag := &atomic.Bool{}
 	crashFlag.Store(opts.SimulateCrashBeforeWatchdog)
 	s := &Server{
@@ -103,11 +134,21 @@ func NewServerWithOptions(
 		proxy:                       proxy,
 		batchWatchdog:               bw,
 		ghostDrafts:                 newGhostDraftStore(),
+		imageReg:                    imgReg,
+		cloudInitMgr:                ciMgr,
 		simulateCrashBeforeWatchdog: crashFlag,
 		opts:                        opts,
 	}
 	s.handler = s.buildHandler()
 	return s
+}
+
+func (s *Server) ImageRegistry() *images.Registry {
+	return s.imageReg
+}
+
+func (s *Server) CloudInitManager() *images.CloudInitManager {
+	return s.cloudInitMgr
 }
 
 func (s *Server) SetSimulateCrashBeforeWatchdog(enabled bool) {
@@ -169,6 +210,9 @@ func (s *Server) buildHandler() http.Handler {
 		jevBridge:                   jev,
 		ghostDrafts:                 s.ghostDrafts,
 		batchWatchdog:               s.batchWatchdog,
+		imageReg:                    s.imageReg,
+		cloudInitMgr:                s.cloudInitMgr,
+		requireAuth:                 s.opts.RequireAuth,
 		stagedObserver:              s.opts.StagedObserver,
 		cpObserver:                  s.opts.CherryPickObserver,
 		simulateCrashBeforeWatchdog: s.simulateCrashBeforeWatchdog,
@@ -196,6 +240,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p10, h10)
 	p11, h11 := arkv1connect.NewIntentServiceHandler(svc)
 	mux.Handle(p11, h11)
+	p12, h12 := arkv1connect.NewImageServiceHandler(svc, connect.WithReadMaxBytes(8*1024*1024))
+	mux.Handle(p12, h12)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))

@@ -13,6 +13,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/auth"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -97,13 +98,30 @@ func (s *services) ExecuteCherryPickRestore(
 		return nil, connect.NewError(connect.CodeFailedPrecondition, uErr)
 	}
 	newClaims, oldRetained := s.collectBatchIPClaims([]*arkv1.TransactionOperation{op})
+	var cloneHandles []func(bool)
+	var cloneReservations []images.CloneReservation
+	if resKind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+		if doc, parseErr := adapters.ParseManifest(rawBytes); parseErr == nil {
+			var cErr error
+			cloneHandles, cloneReservations, cErr = s.reserveCloneImagesForVMDoc(tenant, req.Msg.TargetName, doc)
+			if cErr != nil {
+				return nil, cErr
+			}
+		}
+	}
 	batchRes, err := s.store.ReserveBatchIPs(newClaims, oldRetained)
 	if err != nil {
+		for _, fn := range cloneHandles {
+			fn(false)
+		}
 		return nil, connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("IP_CONFLICT: %w", err))
 	}
 	committed := false
 	defer func() {
 		if !committed {
+			for _, fn := range cloneHandles {
+				fn(false)
+			}
 			s.store.AbortBatchReservation(batchRes)
 		}
 	}()
@@ -261,6 +279,18 @@ func (s *services) ExecuteCherryPickRestore(
 		s.store.CommitBatchReservation(batchRes)
 	}
 	s.applyOpToStore(op, rev)
+	if s.imageReg != nil && s.engine != nil {
+		if postFiles, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
+			s.imageReg.SyncGitReferencesAndRelease(postFiles, cloneReservations)
+			cloneHandles = nil
+			s.gcCloudInitForTenants(ctx, postFiles, map[string]struct{}{tenant: {}})
+		}
+	} else {
+		for _, fn := range cloneHandles {
+			fn(true)
+		}
+		cloneHandles = nil
+	}
 	committed = true
 
 	if s.cpObserver != nil {
