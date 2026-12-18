@@ -156,7 +156,7 @@ func (s *services) ExecuteCherryPickRestore(
 		"",
 		impact.Timing,
 		onLeaseAcquired,
-		func(curHead string, currentFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+		func(curHead string, currentFiles map[string][]byte, lastCommitForPath func(string) string) (*gitengine.LeaseCommitResult, error) {
 			if leaseUnsettledErr != nil {
 				return nil, leaseUnsettledErr
 			}
@@ -174,7 +174,10 @@ func (s *services) ExecuteCherryPickRestore(
 			if op.Spec != nil {
 				specMap = op.Spec.AsMap()
 			}
-			if netErr := s.validateOpClusterNetworks(op, specMap, currentFiles, nil, nil, nil); netErr != nil {
+			leasePathWasInGit := func(p string) bool {
+				return lastCommitForPath != nil && lastCommitForPath(p) != ""
+			}
+			if netErr := s.validateOpClusterNetworks(op, specMap, currentFiles, nil, nil, nil, leasePathWasInGit); netErr != nil {
 				return nil, netErr
 			}
 			pendingRec = watchdog.PendingBatchRecord{
@@ -361,11 +364,11 @@ func (s *services) evaluateCherryPick(
 			return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, fErr)
 		}
 	}
-	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithFiles(ctx, []*arkv1.TransactionOperation{op}, gitFiles)
+	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithGit(ctx, []*arkv1.TransactionOperation{op}, gitFiles, s.pathWasInGit)
 	var netConflictCode string
 	var netConflictMsg string
 	if gitFiles != nil {
-		if netErr := s.validateOpClusterNetworks(op, snapDoc.Spec, gitFiles, nil, nil, nil); netErr != nil {
+		if netErr := s.validateOpClusterNetworks(op, snapDoc.Spec, gitFiles, nil, nil, nil, s.pathWasInGit); netErr != nil {
 			valid = false
 			netConflictCode = clusterNetworkErrorCode(netErr)
 			netConflictMsg = netErr.Error()

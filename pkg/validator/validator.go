@@ -142,12 +142,21 @@ func (v *Validator) ValidateOperationsOrderedWithFiles(
 	ops []*arkv1.TransactionOperation,
 	gitFiles map[string][]byte,
 ) (bool, *arkv1.ValidationTiming, []*arkv1.OperationValidationResult, []string) {
+	return v.ValidateOperationsOrderedWithGit(ctx, ops, gitFiles, nil)
+}
+
+func (v *Validator) ValidateOperationsOrderedWithGit(
+	ctx context.Context,
+	ops []*arkv1.TransactionOperation,
+	gitFiles map[string][]byte,
+	pathWasInGit func(string) bool,
+) (bool, *arkv1.ValidationTiming, []*arkv1.OperationValidationResult, []string) {
 	preStart := time.Now()
 	ordered := TopologicalSortOps(ops)
 	results := make([]*arkv1.OperationValidationResult, len(ordered))
 	orderIDs := make([]string, len(ordered))
 	ov := newStagedOverlay()
-	ov.indexGitNetworks(gitFiles)
+	ov.indexGitNetworks(gitFiles, pathWasInGit)
 
 	usedMilliCPU, usedMemMib, capMilliCPU, capMemMib := v.clusterCapacity()
 
@@ -178,13 +187,17 @@ func (v *Validator) ValidateOperationsOrderedWithFiles(
 		}
 		owner := entries[0].dirTenant
 		consistent := owner != ""
+		hasValid := false
 		for _, e := range entries {
 			if e.dirTenant != owner || (e.docTenant != "" && e.docTenant != owner) {
 				consistent = false
 				break
 			}
+			if e.valid {
+				hasValid = true
+			}
 		}
-		if consistent {
+		if consistent && hasValid {
 			stagedVPCs[name] = owner
 		}
 	}
@@ -679,13 +692,14 @@ func (v *Validator) resolveVPCPrefixWithOverlay(tenant, vpcID string, ov *staged
 	}
 	if !ov.deletedClusterVpcs[vpcID] {
 		for _, e := range ov.gitVpcs[vpcID] {
-			if e.dirTenant == normTenant && (e.docTenant == "" || e.docTenant == normTenant) && e.prefix.IsValid() {
+			if e.valid && e.dirTenant == normTenant && (e.docTenant == "" || e.docTenant == normTenant) && e.prefix.IsValid() {
 				return e.prefix, true
 			}
 		}
 	}
 	if vpc, ok := v.store.GetVpc("", vpcID); ok && !ov.deletedClusterVpcs[vpcID] &&
-		adapters.NormalizeTenant(vpc.TenantId) == normTenant && !ov.isDeleted(normTenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpc.Name) {
+		adapters.NormalizeTenant(vpc.TenantId) == normTenant && !ov.isDeleted(normTenant, arkv1.ResourceKind_RESOURCE_KIND_VPC, vpc.Name) &&
+		!ov.isStaleStoreNetwork(arkv1.ResourceKind_RESOURCE_KIND_VPC, normTenant, vpcID, vpc.Id, vpc.Name, v.store) {
 		if prefix, err := netip.ParsePrefix(vpc.CidrBlock); err == nil {
 			return prefix, true
 		}
@@ -719,7 +733,7 @@ func (v *Validator) validateIPInSubnetWithOverlay(tenant, subnetID, ipStr string
 				sub, ok = v.store.GetSubnet("", subnetID)
 			}
 		}
-		if ok {
+		if ok && !ov.isStaleStoreNetwork(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, adapters.NormalizeTenant(sub.TenantId), subnetID, sub.Id, sub.Name, v.store) {
 			parsed, err := netip.ParsePrefix(sub.CidrBlock)
 			if err != nil {
 				return err
@@ -729,7 +743,7 @@ func (v *Validator) validateIPInSubnetWithOverlay(tenant, subnetID, ipStr string
 		} else {
 			gitMatched := false
 			for _, e := range ov.gitSubnets[subnetID] {
-				if e.dirTenant == normTenant && (e.docTenant == "" || e.docTenant == normTenant) {
+				if e.valid && e.dirTenant == normTenant && (e.docTenant == "" || e.docTenant == normTenant) {
 					prefix = e.prefix
 					gw = e.gatewayIP
 					gitMatched = true
@@ -821,6 +835,7 @@ func (v *Validator) vpcExistsForTenant(tenant, vpcID string, ov *stagedOverlay) 
 			return false, "VPC_NOT_FOUND", fmt.Sprintf("vpc %s not found", trimmed)
 		}
 		if entries := ov.gitVpcs[trimmed]; len(entries) > 0 {
+			hasValid := false
 			for _, e := range entries {
 				if e.dirTenant != normTenant {
 					return false, "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", trimmed, e.dirTenant)
@@ -828,16 +843,25 @@ func (v *Validator) vpcExistsForTenant(tenant, vpcID string, ov *stagedOverlay) 
 				if e.docTenant != "" && e.docTenant != normTenant {
 					return false, "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", trimmed, e.docTenant)
 				}
+				if e.valid {
+					hasValid = true
+				}
 			}
-			return true, "", ""
+			if hasValid {
+				return true, "", ""
+			}
+			return false, "VPC_NOT_FOUND", fmt.Sprintf("vpc %s not found", trimmed)
 		}
 	}
 	if v.store != nil {
 		if existing, ok := v.store.GetVpc("", trimmed); ok {
-			if adapters.NormalizeTenant(existing.TenantId) != normTenant {
-				return false, "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", trimmed, existing.TenantId)
+			obsTenant := adapters.NormalizeTenant(existing.TenantId)
+			if ov == nil || !ov.isStaleStoreNetwork(arkv1.ResourceKind_RESOURCE_KIND_VPC, obsTenant, trimmed, existing.Id, existing.Name, v.store) {
+				if obsTenant != normTenant {
+					return false, "OWNER_CONFLICT", fmt.Sprintf("vpc %s is owned by tenant %s", trimmed, existing.TenantId)
+				}
+				return true, "", ""
 			}
-			return true, "", ""
 		}
 	}
 	return false, "VPC_NOT_FOUND", fmt.Sprintf("vpc %s not found", trimmed)
@@ -868,17 +892,25 @@ func (v *Validator) subnetExistsForTenant(tenant, subnetID string, ov *stagedOve
 			return false, "SUBNET_NOT_FOUND", fmt.Sprintf("subnet %s not found", trimmed)
 		}
 		if entries := ov.gitSubnets[trimmed]; len(entries) > 0 {
-			for _, e := range entries {
+			var validEntry *gitSubnetEntry
+			for i := range entries {
+				e := &entries[i]
 				if e.dirTenant != normTenant {
 					return false, "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", trimmed, e.dirTenant)
 				}
 				if e.docTenant != "" && e.docTenant != normTenant {
 					return false, "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", trimmed, e.docTenant)
 				}
+				if e.valid && validEntry == nil {
+					validEntry = e
+				}
 			}
-			if okVpc, code, msg := v.vpcExistsForTenant(tenant, entries[0].vpcID, ov); !okVpc {
+			if validEntry == nil {
+				return false, "SUBNET_NOT_FOUND", fmt.Sprintf("subnet %s not found", trimmed)
+			}
+			if okVpc, code, msg := v.vpcExistsForTenant(tenant, validEntry.vpcID, ov); !okVpc {
 				if code == "VPC_NOT_FOUND" {
-					return false, "SUBNET_PARENT_VPC_NOT_FOUND", fmt.Sprintf("subnet %s references missing parent vpc %s", trimmed, entries[0].vpcID)
+					return false, "SUBNET_PARENT_VPC_NOT_FOUND", fmt.Sprintf("subnet %s references missing parent vpc %s", trimmed, validEntry.vpcID)
 				}
 				return false, code, msg
 			}
@@ -886,20 +918,21 @@ func (v *Validator) subnetExistsForTenant(tenant, subnetID string, ov *stagedOve
 		}
 	}
 	if v.store != nil {
-		existing, ok := v.store.GetSubnet("", trimmed)
-		if !ok {
-			return false, "SUBNET_NOT_FOUND", fmt.Sprintf("subnet %s not found", trimmed)
-		}
-		if adapters.NormalizeTenant(existing.TenantId) != normTenant {
-			return false, "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", trimmed, existing.TenantId)
-		}
-		if okVpc, code, msg := v.vpcExistsForTenant(tenant, existing.VpcId, ov); !okVpc {
-			if code == "VPC_NOT_FOUND" {
-				return false, "SUBNET_PARENT_VPC_NOT_FOUND", fmt.Sprintf("subnet %s references missing parent vpc %s", trimmed, existing.VpcId)
+		if existing, ok := v.store.GetSubnet("", trimmed); ok {
+			obsTenant := adapters.NormalizeTenant(existing.TenantId)
+			if ov == nil || !ov.isStaleStoreNetwork(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, obsTenant, trimmed, existing.Id, existing.Name, v.store) {
+				if obsTenant != normTenant {
+					return false, "OWNER_CONFLICT", fmt.Sprintf("subnet %s is owned by tenant %s", trimmed, existing.TenantId)
+				}
+				if okVpc, code, msg := v.vpcExistsForTenant(tenant, existing.VpcId, ov); !okVpc {
+					if code == "VPC_NOT_FOUND" {
+						return false, "SUBNET_PARENT_VPC_NOT_FOUND", fmt.Sprintf("subnet %s references missing parent vpc %s", trimmed, existing.VpcId)
+					}
+					return false, code, msg
+				}
+				return true, "", ""
 			}
-			return false, code, msg
 		}
-		return true, "", ""
 	}
 	return false, "SUBNET_NOT_FOUND", fmt.Sprintf("subnet %s not found", trimmed)
 }

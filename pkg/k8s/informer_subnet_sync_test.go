@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
@@ -140,5 +141,165 @@ func TestOnSubnetUpsertSyncRequiresReadyAndExistingParentVpc(t *testing.T) {
 	syncer.onVpcDelete(parentVpc)
 	if afterDel, _ := store.GetSubnet("prod-core", "sub-ordered"); afterDel.Synced {
 		t.Fatalf("expected subnet to revert to Synced=false after parent VPC delete")
+	}
+}
+
+func TestOnVpcUpsertDoesNotResurrectOrOverwriteConcurrentSubnetChanges(t *testing.T) {
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "")
+
+	subDel := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Subnet",
+		"metadata": map[string]any{
+			"name":        "sub-interleave-del",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{
+			"vpc":       "vpc-race",
+			"cidrBlock": "10.40.1.0/24",
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+			},
+		},
+	}}
+	syncer.onSubnetUpsert(subDel)
+
+	hookCalled := false
+	syncer.mu.Lock()
+	syncer.afterSubnetListHook = func() {
+		if !hookCalled {
+			hookCalled = true
+			store.DeleteSubnet("sub-interleave-del")
+		}
+	}
+	syncer.mu.Unlock()
+
+	vpcRace := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Vpc",
+		"metadata": map[string]any{
+			"name":        "vpc-race",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{"cidr_block": "10.40.0.0/16"},
+	}}
+	syncer.onVpcUpsert(vpcRace)
+	if _, ok := store.GetSubnet("prod-core", "sub-interleave-del"); ok {
+		t.Fatalf("deleted subnet must not be resurrected by interleaved recomputeSubnetsForVpcLocked")
+	}
+
+	subMod := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Subnet",
+		"metadata": map[string]any{
+			"name":        "sub-interleave-mod",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{
+			"vpc":       "vpc-race-2",
+			"cidrBlock": "10.41.1.0/24",
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+			},
+		},
+	}}
+	syncer.onSubnetUpsert(subMod)
+
+	modHookCalled := false
+	syncer.mu.Lock()
+	syncer.afterSubnetListHook = func() {
+		if !modHookCalled {
+			modHookCalled = true
+			cur, ok := store.GetSubnet("prod-core", "sub-interleave-mod")
+			if ok {
+				cur.VpcId = "vpc-moved"
+				cur.Synced = false
+				store.UpsertSubnet(cur)
+			}
+		}
+	}
+	syncer.mu.Unlock()
+
+	vpcRace2 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Vpc",
+		"metadata": map[string]any{
+			"name":        "vpc-race-2",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{"cidr_block": "10.41.0.0/16"},
+	}}
+	syncer.onVpcUpsert(vpcRace2)
+	gotMod, ok := store.GetSubnet("prod-core", "sub-interleave-mod")
+	if !ok {
+		t.Fatalf("expected sub-interleave-mod to exist")
+	}
+	if gotMod.VpcId != "vpc-moved" || gotMod.Synced {
+		t.Fatalf("expected newer VpcId=vpc-moved and Synced=false to be preserved, got VpcId=%s Synced=%v", gotMod.VpcId, gotMod.Synced)
+	}
+}
+
+func TestConcurrentVpcAndSubnetInformerCallbacksConverge(t *testing.T) {
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "")
+
+	vpcObj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Vpc",
+		"metadata": map[string]any{
+			"name":        "vpc-conc",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{"cidr_block": "10.42.0.0/16"},
+	}}
+	subObj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1",
+		"kind":       "Subnet",
+		"metadata": map[string]any{
+			"name":        "sub-conc",
+			"annotations": map[string]any{"ark.cloud/tenant": "prod-core"},
+		},
+		"spec": map[string]any{
+			"vpc":       "vpc-conc",
+			"cidrBlock": "10.42.1.0/24",
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+			},
+		},
+	}}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			syncer.onVpcUpsert(vpcObj)
+			syncer.onVpcDelete(vpcObj)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			syncer.onSubnetUpsert(subObj)
+			syncer.onSubnetDelete(subObj)
+		}
+	}()
+	wg.Wait()
+
+	syncer.onSubnetUpsert(subObj)
+	syncer.onVpcUpsert(vpcObj)
+	if sub, ok := store.GetSubnet("prod-core", "sub-conc"); !ok || !sub.Synced {
+		t.Fatalf("expected sub-conc Synced=true after concurrent convergence, got ok=%v sub=%+v", ok, sub)
+	}
+	syncer.onVpcDelete(vpcObj)
+	if sub, ok := store.GetSubnet("prod-core", "sub-conc"); !ok || sub.Synced {
+		t.Fatalf("expected sub-conc Synced=false after final VPC delete, got ok=%v sub=%+v", ok, sub)
 	}
 }

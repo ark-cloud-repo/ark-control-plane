@@ -40,34 +40,36 @@ var (
 )
 
 type ClusterSyncer struct {
-	client           dynamic.Interface
-	disc             discovery.DiscoveryInterface
-	namespace        string
-	fluxNamespace    string
-	factory          dynamicinformer.DynamicSharedInformerFactory
-	fluxFactory      dynamicinformer.DynamicSharedInformerFactory
-	store            *cache.Store
-	synced           []k8scache.InformerSynced
-	vmSynced         k8scache.InformerSynced
-	vmiSynced        k8scache.InformerSynced
-	podSynced        k8scache.InformerSynced
-	vmStore          k8scache.Store
-	vmiStore         k8scache.Store
-	podStore         k8scache.Store
-	preUpsertHook    func(schema.GroupVersionResource, *unstructured.Unstructured)
-	syncOverrideSet  bool
-	vmSyncedManual   bool
-	vmiSyncedManual  bool
-	podSyncedManual  bool
-	mu               sync.Mutex
-	extraFactory     dynamicinformer.DynamicSharedInformerFactory
-	extraFluxFactory dynamicinformer.DynamicSharedInformerFactory
-	pendingCRDs      []string
-	batchObserver    watchdog.RuntimeEventObserver
-	vmRuntime        map[string]*vmRuntimeState
-	podRuntime       map[string]bool
-	subnetReady      map[string]bool
-	traceAdapter     *informerTraceAdapter
+	client              dynamic.Interface
+	disc                discovery.DiscoveryInterface
+	namespace           string
+	fluxNamespace       string
+	factory             dynamicinformer.DynamicSharedInformerFactory
+	fluxFactory         dynamicinformer.DynamicSharedInformerFactory
+	store               *cache.Store
+	synced              []k8scache.InformerSynced
+	vmSynced            k8scache.InformerSynced
+	vmiSynced           k8scache.InformerSynced
+	podSynced           k8scache.InformerSynced
+	vmStore             k8scache.Store
+	vmiStore            k8scache.Store
+	podStore            k8scache.Store
+	preUpsertHook       func(schema.GroupVersionResource, *unstructured.Unstructured)
+	syncOverrideSet     bool
+	vmSyncedManual      bool
+	vmiSyncedManual     bool
+	podSyncedManual     bool
+	mu                  sync.Mutex
+	netMu               sync.Mutex
+	afterSubnetListHook func()
+	extraFactory        dynamicinformer.DynamicSharedInformerFactory
+	extraFluxFactory    dynamicinformer.DynamicSharedInformerFactory
+	pendingCRDs         []string
+	batchObserver       watchdog.RuntimeEventObserver
+	vmRuntime           map[string]*vmRuntimeState
+	podRuntime          map[string]bool
+	subnetReady         map[string]bool
+	traceAdapter        *informerTraceAdapter
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
@@ -1084,7 +1086,16 @@ func (s *ClusterSyncer) onFluxKustomizationUpsert(u *unstructured.Unstructured) 
 
 func (s *ClusterSyncer) onFluxKustomizationDelete(_ *unstructured.Unstructured) {}
 
+func isArkManagedObject(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	return u.GetLabels()["app.kubernetes.io/managed-by"] == "ark-control-plane"
+}
+
 func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	cidr, _, _ := unstructured.NestedString(u.Object, "spec", "cidr_block")
@@ -1113,7 +1124,7 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 	if standby, found, _ := unstructured.NestedBool(u.Object, "status", "standby"); found {
 		synced = standby
 	}
-	s.store.UpsertVpc(&arkv1.Vpc{
+	s.store.UpsertVpcWithManaged(&arkv1.Vpc{
 		Id:         id,
 		TenantId:   tenant,
 		Name:       u.GetName(),
@@ -1122,14 +1133,16 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 		Vni:        vni,
 		Mtu:        mtu,
 		Synced:     synced,
-	})
-	s.recomputeSubnetsForVpc(u.GetName(), id)
+	}, isArkManagedObject(u))
+	s.recomputeSubnetsForVpcLocked(u.GetName(), id)
 }
 
 func (s *ClusterSyncer) onVpcDelete(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	s.store.DeleteVpc(id)
-	s.recomputeSubnetsForVpc(u.GetName(), id)
+	s.recomputeSubnetsForVpcLocked(u.GetName(), id)
 }
 
 func subnetConditionReady(u *unstructured.Unstructured) bool {
@@ -1160,7 +1173,7 @@ func (s *ClusterSyncer) parentVpcExists(vpcID string) bool {
 	return ok
 }
 
-func (s *ClusterSyncer) recomputeSubnetsForVpc(vpcIDs ...string) {
+func (s *ClusterSyncer) recomputeSubnetsForVpcLocked(vpcIDs ...string) {
 	targets := make(map[string]bool, len(vpcIDs))
 	for _, id := range vpcIDs {
 		if trimmed := strings.TrimSpace(id); trimmed != "" {
@@ -1175,21 +1188,29 @@ func (s *ClusterSyncer) recomputeSubnetsForVpc(vpcIDs ...string) {
 	for k, v := range s.subnetReady {
 		readyCopy[k] = v
 	}
+	hook := s.afterSubnetListHook
 	s.mu.Unlock()
 
-	for _, sub := range s.store.ListSubnets("", "") {
-		if !targets[strings.TrimSpace(sub.VpcId)] {
+	snaps := s.store.ListSubnetsWithGen()
+	if hook != nil {
+		hook()
+	}
+
+	for _, snap := range snaps {
+		sub := snap.Subnet
+		if sub == nil || !targets[strings.TrimSpace(sub.VpcId)] {
 			continue
 		}
 		synced := readyCopy[sub.Id] && s.parentVpcExists(sub.VpcId)
 		if sub.Synced != synced {
-			sub.Synced = synced
-			s.store.UpsertSubnet(sub)
+			s.store.UpdateSubnetSyncedIfGen(sub.Id, snap.Gen, sub.VpcId, synced)
 		}
 	}
 }
 
 func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	vpcID, _, _ := unstructured.NestedString(u.Object, "spec", "vpc_id")
@@ -1254,7 +1275,7 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 	s.subnetReady[id] = ready
 	s.mu.Unlock()
 
-	s.store.UpsertSubnet(&arkv1.Subnet{
+	s.store.UpsertSubnetWithManaged(&arkv1.Subnet{
 		Id:           id,
 		TenantId:     tenant,
 		VpcId:        vpcID,
@@ -1268,10 +1289,12 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		TotalIps:     totalIPs,
 		Synced:       ready && s.parentVpcExists(vpcID),
 		Relations:    &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: id},
-	})
+	}, isArkManagedObject(u))
 }
 
 func (s *ClusterSyncer) onSubnetDelete(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	s.mu.Lock()
 	delete(s.subnetReady, id)

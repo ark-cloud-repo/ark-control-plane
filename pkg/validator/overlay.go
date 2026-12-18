@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 )
 
@@ -35,6 +36,7 @@ type gitVpcEntry struct {
 	dirTenant string
 	docTenant string
 	prefix    netip.Prefix
+	valid     bool
 }
 
 type gitSubnetEntry struct {
@@ -43,6 +45,7 @@ type gitSubnetEntry struct {
 	vpcID     string
 	prefix    netip.Prefix
 	gatewayIP string
+	valid     bool
 }
 
 type stagedOverlay struct {
@@ -54,6 +57,9 @@ type stagedOverlay struct {
 	deletedClusterSubnets map[string]bool
 	gitVpcs               map[string][]gitVpcEntry
 	gitSubnets            map[string][]gitSubnetEntry
+	hasGitFiles           bool
+	gitPaths              map[string]bool
+	pathWasInGit          func(string) bool
 	volumes               map[string]bool
 	workloads             map[string]bool
 	workloadUsage         map[string]stagedWorkloadUsage
@@ -74,6 +80,7 @@ func newStagedOverlay() *stagedOverlay {
 		deletedClusterSubnets: make(map[string]bool),
 		gitVpcs:               make(map[string][]gitVpcEntry),
 		gitSubnets:            make(map[string][]gitSubnetEntry),
+		gitPaths:              make(map[string]bool),
 		volumes:               make(map[string]bool),
 		workloads:             make(map[string]bool),
 		workloadUsage:         make(map[string]stagedWorkloadUsage),
@@ -85,7 +92,9 @@ func newStagedOverlay() *stagedOverlay {
 	}
 }
 
-func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
+func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte, pathWasInGit func(string) bool) {
+	o.hasGitFiles = gitFiles != nil
+	o.pathWasInGit = pathWasInGit
 	if len(gitFiles) == 0 {
 		return
 	}
@@ -93,6 +102,7 @@ func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
 	subnetDir, _ := adapters.KindDir(arkv1.ResourceKind_RESOURCE_KIND_SUBNET)
 	paths := make([]string, 0, len(gitFiles))
 	for p := range gitFiles {
+		o.gitPaths[p] = true
 		if strings.HasPrefix(p, "tenants/") && strings.HasSuffix(p, "/manifest.yaml") {
 			paths = append(paths, p)
 		}
@@ -110,25 +120,36 @@ func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
 		if dirName == "" || (kdir != vpcDir && kdir != subnetDir) {
 			continue
 		}
+		expectedKind := arkv1.ResourceKind_RESOURCE_KIND_VPC
+		if kdir == subnetDir {
+			expectedKind = arkv1.ResourceKind_RESOURCE_KIND_SUBNET
+		}
 		doc, parseErr := adapters.ParseManifest(gitFiles[p])
 		docTenant := ""
+		valid := false
 		names := []string{dirName}
 		if parseErr == nil && doc != nil {
 			docTenant = doc.EffectiveTenant()
-			if docName := strings.TrimSpace(doc.Metadata.Name); docName != "" && docName != dirName {
+			docName := strings.TrimSpace(doc.Metadata.Name)
+			if docName != "" && docName != dirName {
 				names = append(names, docName)
+			}
+			if docName == dirName {
+				if _, ownErr := doc.ResolveOwnedTenantForKind(dirTenant, expectedKind); ownErr == nil {
+					valid = true
+				}
 			}
 		}
 		if kdir == vpcDir {
 			var prefix netip.Prefix
-			if parseErr == nil && doc != nil && doc.Spec != nil {
+			if valid && doc.Spec != nil {
 				if cidr := strings.TrimSpace(strVal(doc.Spec["cidr_block"])); cidr != "" {
 					if parsed, err := netip.ParsePrefix(cidr); err == nil {
 						prefix = parsed
 					}
 				}
 			}
-			entry := gitVpcEntry{dirTenant: dirTenant, docTenant: docTenant, prefix: prefix}
+			entry := gitVpcEntry{dirTenant: dirTenant, docTenant: docTenant, prefix: prefix, valid: valid}
 			for _, name := range names {
 				o.gitVpcs[name] = append(o.gitVpcs[name], entry)
 			}
@@ -137,7 +158,7 @@ func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
 		var vpcID string
 		var gatewayIP string
 		var prefix netip.Prefix
-		if parseErr == nil && doc != nil && doc.Spec != nil {
+		if valid && doc.Spec != nil {
 			vpcID = strings.TrimSpace(strVal(doc.Spec["vpc_id"]))
 			gatewayIP = strings.TrimSpace(strVal(doc.Spec["gateway_ip"]))
 			if cidr := strings.TrimSpace(strVal(doc.Spec["cidr_block"])); cidr != "" {
@@ -152,11 +173,47 @@ func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
 			vpcID:     vpcID,
 			prefix:    prefix,
 			gatewayIP: gatewayIP,
+			valid:     valid,
 		}
 		for _, name := range names {
 			o.gitSubnets[name] = append(o.gitSubnets[name], entry)
 		}
 	}
+}
+
+func (o *stagedOverlay) isStaleStoreNetwork(
+	kind arkv1.ResourceKind,
+	obsTenant, refName, existingID, existingName string,
+	store *cache.Store,
+) bool {
+	if o == nil || !o.hasGitFiles {
+		return false
+	}
+	seen := make(map[string]bool, 3)
+	for _, cand := range []string{refName, existingName, existingID} {
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		if obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed); err == nil {
+			if o.gitPaths[obsPath] {
+				return true
+			}
+			if o.pathWasInGit != nil && o.pathWasInGit(obsPath) {
+				return true
+			}
+		}
+	}
+	if store != nil {
+		if kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && store.IsArkManagedVpc(existingID) {
+			return true
+		}
+		if kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && store.IsArkManagedSubnet(existingID) {
+			return true
+		}
+	}
+	return false
 }
 
 func TopologicalSortOps(ops []*arkv1.TransactionOperation) []*arkv1.TransactionOperation {

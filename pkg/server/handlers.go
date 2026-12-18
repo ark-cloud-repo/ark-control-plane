@@ -1128,7 +1128,7 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 			return nil, connect.NewError(connect.CodeInternal, fErr)
 		}
 	}
-	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrderedWithFiles(ctx, preparedOps, gitFiles)
+	valid, timing, results, orderIDs := s.validator.ValidateOperationsOrderedWithGit(ctx, preparedOps, gitFiles, s.pathWasInGit)
 	if _, nsFail := s.validator.ValidateTenantNamespaces(ctx, preparedOps, gitFiles); nsFail != nil {
 		valid = false
 		results = append(results, nsFail)
@@ -1145,7 +1145,7 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 			if op.Spec != nil {
 				specMap = op.Spec.AsMap()
 			}
-			if netErr := s.validateOpClusterNetworks(op, specMap, gitFiles, simDeletes, simOwners, simSubnetVpcs); netErr != nil {
+			if netErr := s.validateOpClusterNetworks(op, specMap, gitFiles, simDeletes, simOwners, simSubnetVpcs, s.pathWasInGit); netErr != nil {
 				valid = false
 				if !hasFailedValidationResult(results, op.OperationId) {
 					results = append(results, &arkv1.OperationValidationResult{
@@ -1556,7 +1556,7 @@ func (s *services) applyTransactionCore(
 			return nil, false, connect.NewError(connect.CodeInternal, fErr)
 		}
 	}
-	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithFiles(ctx, orderedOps, preGitFiles)
+	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithGit(ctx, orderedOps, preGitFiles, s.pathWasInGit)
 	if !valid {
 		for _, r := range results {
 			if !r.Passed {
@@ -1643,6 +1643,9 @@ func (s *services) applyTransactionCore(
 			queuedDeletes := make(map[string]bool)
 			batchNetOwners := make(map[string]string)
 			batchSubnetVpcs := make(map[string]string)
+			leasePathWasInGit := func(p string) bool {
+				return lastCommitForPath != nil && lastCommitForPath(p) != ""
+			}
 
 			for _, op := range orderedOps {
 				if op == nil {
@@ -1731,7 +1734,7 @@ func (s *services) applyTransactionCore(
 					}
 				}
 
-				if netErr := s.validateOpClusterNetworks(opCopy, specMap, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs); netErr != nil {
+				if netErr := s.validateOpClusterNetworks(opCopy, specMap, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs, leasePathWasInGit); netErr != nil {
 					return nil, netErr
 				}
 
@@ -2068,7 +2071,7 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			}
 			return
 		}
-		s.store.UpsertVpc(&arkv1.Vpc{
+		s.store.UpsertVpcWithManaged(&arkv1.Vpc{
 			Id:         op.TargetName,
 			TenantId:   tenant,
 			Name:       op.TargetName,
@@ -2077,7 +2080,7 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			Vni:        uint32(intFromMap(spec, "vni")),
 			Mtu:        uint32(intFromMap(spec, "mtu")),
 			Synced:     true,
-		})
+		}, true)
 
 	case arkv1.ResourceKind_RESOURCE_KIND_SUBNET:
 		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
@@ -2088,7 +2091,7 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 		}
 		nat, _ := spec["nat_outgoing"].(bool)
 		vpcID := strFromMap(spec, "vpc_id")
-		s.store.UpsertSubnet(&arkv1.Subnet{
+		s.store.UpsertSubnetWithManaged(&arkv1.Subnet{
 			Id:          op.TargetName,
 			TenantId:    tenant,
 			VpcId:       vpcID,
@@ -2101,7 +2104,7 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			TotalIps:    253,
 			Synced:      true,
 			Relations:   &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: op.TargetName},
-		})
+		}, true)
 
 	case arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP:
 		wid := strFromMap(spec, "workload_id")
@@ -2236,12 +2239,68 @@ func lookupClusterNetworkInFiles(
 		if parseErr == nil && doc != nil && doc.EffectiveTenant() != normTenant {
 			return doc.EffectiveTenant(), true, nil, false
 		}
-		if !ownedFound {
+		validOwned := false
+		if parseErr == nil && doc != nil && strings.TrimSpace(doc.Metadata.Name) == dirName {
+			if _, ownErr := doc.ResolveOwnedTenantForKind(dirTenant, kind); ownErr == nil {
+				validOwned = true
+			}
+		}
+		if validOwned && !ownedFound {
 			ownedDoc = doc
 			ownedFound = true
 		}
 	}
 	return "", false, ownedDoc, ownedFound
+}
+
+func (s *services) pathWasInGit(filePath string) bool {
+	if s.engine == nil || strings.TrimSpace(filePath) == "" {
+		return false
+	}
+	rev, err := s.engine.LastCommitForPath(filePath)
+	return err == nil && rev != ""
+}
+
+func isStaleDeletedGitNetwork(
+	kind arkv1.ResourceKind,
+	obsTenant, refName, existingID, existingName string,
+	currentFiles map[string][]byte,
+	queuedDeletes map[string]bool,
+	pathWasInGit func(string) bool,
+	store *cache.Store,
+) bool {
+	seen := make(map[string]bool, 3)
+	for _, cand := range []string{refName, existingName, existingID} {
+		trimmed := strings.TrimSpace(cand)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed)
+		if err != nil {
+			continue
+		}
+		if queuedDeletes != nil && queuedDeletes[obsPath] {
+			return true
+		}
+		if currentFiles != nil {
+			if _, existsInGit := currentFiles[obsPath]; existsInGit {
+				return true
+			}
+			if pathWasInGit != nil && pathWasInGit(obsPath) {
+				return true
+			}
+		}
+	}
+	if currentFiles != nil && store != nil {
+		if kind == arkv1.ResourceKind_RESOURCE_KIND_VPC && store.IsArkManagedVpc(existingID) {
+			return true
+		}
+		if kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET && store.IsArkManagedSubnet(existingID) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkClusterNetworkConflictInFiles(
@@ -2305,6 +2364,7 @@ func (s *services) validateNetworkRefUnderLease(
 	queuedDeletes map[string]bool,
 	batchNetOwners map[string]string,
 	batchSubnetVpcs map[string]string,
+	pathWasInGit func(string) bool,
 ) error {
 	trimmed := strings.TrimSpace(netName)
 	if trimmed == "" {
@@ -2335,7 +2395,7 @@ func (s *services) validateNetworkRefUnderLease(
 		if s.store != nil {
 			if existing, ok := s.store.GetVpc("", trimmed); ok {
 				obsTenant := adapters.NormalizeTenant(existing.TenantId)
-				if obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed); err != nil || !queuedDeletes[obsPath] {
+				if !isStaleDeletedGitNetwork(kind, obsTenant, trimmed, existing.Id, existing.Name, currentFiles, queuedDeletes, pathWasInGit, s.store) {
 					if obsTenant != normTenant {
 						return fmt.Errorf("%w: vpc %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, trimmed, obsTenant)
 					}
@@ -2347,7 +2407,7 @@ func (s *services) validateNetworkRefUnderLease(
 	}
 
 	validateParentVPC := func(vpcID string) error {
-		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, normTenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs); err != nil {
+		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, normTenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs, pathWasInGit); err != nil {
 			if errors.Is(err, ErrClusterVpcNotFound) {
 				return fmt.Errorf("%w: subnet %s references missing parent vpc %s", ErrClusterSubnetParentVpcNotFound, trimmed, vpcID)
 			}
@@ -2376,7 +2436,7 @@ func (s *services) validateNetworkRefUnderLease(
 	if s.store != nil {
 		if existing, ok := s.store.GetSubnet("", trimmed); ok {
 			obsTenant := adapters.NormalizeTenant(existing.TenantId)
-			if obsPath, err := adapters.ManifestPath(obsTenant, kind, trimmed); err != nil || !queuedDeletes[obsPath] {
+			if !isStaleDeletedGitNetwork(kind, obsTenant, trimmed, existing.Id, existing.Name, currentFiles, queuedDeletes, pathWasInGit, s.store) {
 				if obsTenant != normTenant {
 					return fmt.Errorf("%w: subnet %s is owned by tenant %s", ErrClusterNetworkOwnerConflict, trimmed, obsTenant)
 				}
@@ -2394,6 +2454,7 @@ func (s *services) validateOpClusterNetworks(
 	queuedDeletes map[string]bool,
 	batchNetOwners map[string]string,
 	batchSubnetVpcs map[string]string,
+	pathWasInGit func(string) bool,
 ) error {
 	if op == nil {
 		return nil
@@ -2460,12 +2521,12 @@ func (s *services) validateOpClusterNetworks(
 	}
 	vpcIDs, subIDs := extractSpecNetworkRefs(op.Kind, specMap)
 	for _, vpcID := range vpcIDs {
-		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, tenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs); err != nil {
+		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_VPC, vpcID, tenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs, pathWasInGit); err != nil {
 			return err
 		}
 	}
 	for _, subID := range subIDs {
-		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, tenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs); err != nil {
+		if err := s.validateNetworkRefUnderLease(arkv1.ResourceKind_RESOURCE_KIND_SUBNET, subID, tenant, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs, pathWasInGit); err != nil {
 			return err
 		}
 	}
