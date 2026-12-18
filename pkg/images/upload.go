@@ -3,9 +3,12 @@ package images
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -13,6 +16,80 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+var (
+	rawURLPattern   = regexp.MustCompile(`https?://[^\s"']+`)
+	queryTokPattern = regexp.MustCompile(`(?i)([?&](?:token|sig|signature|x-amz-[^=\s]+|auth|key|password|secret)=[^\s&"']+)`)
+)
+
+func SanitizePublicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sanitizeURLImportError(err)
+}
+
+func SanitizePublicMessage(raw string) string {
+	cleaned := rawURLPattern.ReplaceAllString(raw, "[redacted-url]")
+	cleaned = queryTokPattern.ReplaceAllString(cleaned, "[redacted-param]")
+	return cleaned
+}
+
+func sanitizeURLImportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrSSRFBlockedTarget):
+		return fmt.Errorf("%w: target IP or host is blocked by SSRF policy", ErrSSRFBlockedTarget)
+	case errors.Is(err, ErrSSRFTooManyRedirects):
+		return fmt.Errorf("%w: exceeded maximum HTTP redirect hops", ErrSSRFTooManyRedirects)
+	case errors.Is(err, ErrInvalidImageURL):
+		return fmt.Errorf("%w: malformed or missing source URL", ErrInvalidImageURL)
+	case errors.Is(err, ErrPrivateLANDisallowed):
+		return fmt.Errorf("%w: private LAN import is disabled", ErrPrivateLANDisallowed)
+	case errors.Is(err, ErrHTTPDowngradeRejected):
+		return fmt.Errorf("%w: insecure HTTP URL or downgrade is blocked", ErrHTTPDowngradeRejected)
+	case errors.Is(err, ErrUploadBytesExceeded):
+		return fmt.Errorf("%w: image exceeds maximum allowed size", ErrUploadBytesExceeded)
+	case errors.Is(err, ErrVirtualSizeExceedsDisk):
+		return fmt.Errorf("%w: image virtual size exceeds target PVC capacity", ErrVirtualSizeExceedsDisk)
+	case errors.Is(err, ErrDiskSizeOverflow):
+		return fmt.Errorf("%w: requested disk size exceeds allowed bounds", ErrDiskSizeOverflow)
+	case errors.Is(err, ErrInvalidImageHeader):
+		return fmt.Errorf("%w: image header validation failed", ErrInvalidImageHeader)
+	case errors.Is(err, ErrChecksumMismatch):
+		return fmt.Errorf("%w: downloaded image SHA-256 checksum mismatch", ErrChecksumMismatch)
+	case errors.Is(err, ErrStoragePoolRequired):
+		return fmt.Errorf("%w: target storage pool is required", ErrStoragePoolRequired)
+	case errors.Is(err, ErrStoragePoolNotFound):
+		return fmt.Errorf("%w: target storage pool not found", ErrStoragePoolNotFound)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("URL_IMPORT_CANCELED: URL import cancelled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("URL_IMPORT_TIMEOUT: URL import timed out: %w", context.DeadlineExceeded)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return fmt.Errorf("URL_IMPORT_TIMEOUT: remote image fetch timed out")
+		}
+		if strings.Contains(strings.ToLower(urlErr.Error()), "redirect") {
+			return fmt.Errorf("URL_IMPORT_REDIRECT_FAILED: remote redirect rejected")
+		}
+		return fmt.Errorf("URL_IMPORT_CONNECT_FAILED: failed to fetch remote image")
+	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, "HTTP_") {
+		parts := strings.SplitN(msg, ":", 2)
+		return fmt.Errorf("%s: upstream image server returned HTTP error", strings.TrimSpace(parts[0]))
+	}
+	sanitized := SanitizePublicMessage(msg)
+	if sanitized != msg {
+		return fmt.Errorf("URL_IMPORT_FAILED: upstream image transfer failed")
+	}
+	return errors.New(sanitized)
+}
 
 func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1.InitImageUploadRequest) (*arkv1.InitImageUploadResponse, error) {
 	if req == nil || strings.TrimSpace(req.Name) == "" {
@@ -85,6 +162,7 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 		maxVirtualBytes: maxVirtualBytes,
 		maxUploadBytes:  r.maxUploadBytes,
 		expiresAt:       expiresAt,
+		cancelCh:        make(chan struct{}),
 		hasher:          newSHA256(),
 	}
 
@@ -138,6 +216,10 @@ func (r *Registry) UploadImageChunk(ctx context.Context, actor string, req *arkv
 		_, _ = r.abortSession(context.Background(), sess, "upload session expired")
 		return nil, fmt.Errorf("%w: upload session expired", ErrUploadSessionExpired)
 	}
+	if sess.writeInFlight {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("%w: concurrent chunk write in flight", ErrChunkSequenceMismatch)
+	}
 	if req.SequenceNumber != sess.nextSeq {
 		sess.mu.Unlock()
 		return nil, fmt.Errorf("%w: expected sequence_number %d, got %d", ErrChunkSequenceMismatch, sess.nextSeq, req.SequenceNumber)
@@ -152,15 +234,37 @@ func (r *Registry) UploadImageChunk(ctx context.Context, actor string, req *arkv
 		return nil, fmt.Errorf("%w: upload size %d exceeds allowed limit", ErrUploadBytesExceeded, nextBytes)
 	}
 
+	sess.writeInFlight = true
 	firstChunk := req.SequenceNumber == 0
+	cancelCh := sess.cancelCh
+	sess.mu.Unlock()
+
+	clearInFlight := func() {
+		sess.mu.Lock()
+		sess.writeInFlight = false
+		sess.mu.Unlock()
+	}
+
 	if firstChunk {
 		select {
 		case r.uploadSem <- struct{}{}:
-			sess.slotAcquired = true
+		case <-cancelCh:
+			clearInFlight()
+			return nil, fmt.Errorf("%w: upload session closed", ErrUploadSessionInvalid)
 		case <-ctx.Done():
-			sess.mu.Unlock()
+			clearInFlight()
 			return nil, ctx.Err()
 		}
+		sess.mu.Lock()
+		if sess.closed {
+			sess.writeInFlight = false
+			sess.mu.Unlock()
+			<-r.uploadSem
+			return nil, fmt.Errorf("%w: upload session closed", ErrUploadSessionInvalid)
+		}
+		sess.slotAcquired = true
+		sess.mu.Unlock()
+
 		r.mu.Lock()
 		if img, exists := r.images[sess.imageID]; exists {
 			img.Status = arkv1.ImageStatus_IMAGE_STATUS_UPLOADING
@@ -169,41 +273,80 @@ func (r *Registry) UploadImageChunk(ctx context.Context, actor string, req *arkv
 		r.mu.Unlock()
 	}
 
-	_, _ = sess.hasher.Write(req.Data)
+	var pw *io.PipeWriter
+	var headerSnapshot []byte
+	var remainder []byte
 
+	sess.mu.Lock()
+	if sess.closed {
+		sess.writeInFlight = false
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("%w: upload session closed", ErrUploadSessionInvalid)
+	}
 	if !sess.headerValidated {
+		copied := 0
 		if len(sess.headerBuf) < HeaderProbeBytes {
 			take := HeaderProbeBytes - len(sess.headerBuf)
 			if len(req.Data) < take {
 				take = len(req.Data)
 			}
 			sess.headerBuf = append(sess.headerBuf, req.Data[:take]...)
+			copied = take
 		}
+		remainder = req.Data[copied:]
 		minHdr := MinHeaderBytes(sess.format)
 		if len(sess.headerBuf) >= minHdr {
-			if err := r.validateAndOpenPipeLocked(sess, req.Data); err != nil {
+			var err error
+			pw, headerSnapshot, err = r.preparePipeForValidatedHeaderLocked(sess)
+			if err != nil {
+				sess.writeInFlight = false
 				sess.mu.Unlock()
 				_, _ = r.abortSession(context.Background(), sess, err.Error())
 				return nil, err
 			}
 		} else if sess.expectedBytes > 0 && nextBytes == sess.expectedBytes {
 			if _, inspectErr := InspectImageHeader(sess.format, sess.headerBuf, sess.maxVirtualBytes); inspectErr != nil {
+				sess.writeInFlight = false
 				sess.mu.Unlock()
 				_, _ = r.abortSession(context.Background(), sess, inspectErr.Error())
 				return nil, inspectErr
 			}
 		}
 	} else {
-		if _, wErr := sess.pipeWriter.Write(req.Data); wErr != nil {
-			sess.mu.Unlock()
-			_, _ = r.abortSession(context.Background(), sess, wErr.Error())
-			return nil, wErr
+		pw = sess.pipeWriter
+		remainder = req.Data
+	}
+	sess.mu.Unlock()
+
+	// INVARIANT: Perform blocking pipe writes outside sess.mu so AbortImageUpload and SweepExpiredUploads never stall.
+	if pw != nil {
+		if len(headerSnapshot) > 0 {
+			if _, wErr := pw.Write(headerSnapshot); wErr != nil {
+				clearInFlight()
+				_, _ = r.abortSession(context.Background(), sess, wErr.Error())
+				return nil, wErr
+			}
+		}
+		if len(remainder) > 0 {
+			if _, wErr := pw.Write(remainder); wErr != nil {
+				clearInFlight()
+				_, _ = r.abortSession(context.Background(), sess, wErr.Error())
+				return nil, wErr
+			}
 		}
 	}
 
+	sess.mu.Lock()
+	if sess.closed {
+		sess.writeInFlight = false
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("%w: upload session closed", ErrUploadSessionInvalid)
+	}
+	_, _ = sess.hasher.Write(req.Data)
 	sess.bytesReceived = nextBytes
 	sess.nextSeq++
-	sess.expiresAt = now.Add(r.uploadIdleTimeout)
+	sess.expiresAt = r.now().Add(r.uploadIdleTimeout)
+	sess.writeInFlight = false
 
 	pct := computeUploadPct(sess.bytesReceived, sess.expectedBytes, false)
 	nextSeq := sess.nextSeq
@@ -235,10 +378,10 @@ func (r *Registry) UploadImageChunk(ctx context.Context, actor string, req *arkv
 	}, nil
 }
 
-func (r *Registry) validateAndOpenPipeLocked(sess *uploadSession, currentChunk []byte) error {
+func (r *Registry) preparePipeForValidatedHeaderLocked(sess *uploadSession) (*io.PipeWriter, []byte, error) {
 	virtGiB, inspectErr := InspectImageHeader(sess.format, sess.headerBuf, sess.maxVirtualBytes)
 	if inspectErr != nil {
-		return inspectErr
+		return nil, nil, inspectErr
 	}
 	sess.headerValidated = true
 
@@ -246,6 +389,7 @@ func (r *Registry) validateAndOpenPipeLocked(sess *uploadSession, currentChunk [
 	pr, pw := io.Pipe()
 	doneCh := make(chan error, 1)
 	sess.streamCancel = streamCancel
+	sess.pipeReader = pr
 	sess.pipeWriter = pw
 	sess.streamDone = doneCh
 	sess.streamOpened = true
@@ -263,27 +407,9 @@ func (r *Registry) validateAndOpenPipeLocked(sess *uploadSession, currentChunk [
 	}
 	r.mu.Unlock()
 
-	if len(sess.headerBuf) > 0 {
-		if _, wErr := sess.pipeWriter.Write(sess.headerBuf); wErr != nil {
-			return wErr
-		}
-		if len(currentChunk) > 0 && len(currentChunk) > len(sess.headerBuf) {
-			extraOffset := 0
-			if sess.bytesReceived == 0 {
-				extraOffset = len(sess.headerBuf)
-			} else if len(sess.headerBuf) > int(sess.bytesReceived) {
-				prevBuffered := int(sess.bytesReceived)
-				extraOffset = len(sess.headerBuf) - prevBuffered
-			}
-			if extraOffset > 0 && extraOffset < len(currentChunk) {
-				if _, wErr := sess.pipeWriter.Write(currentChunk[extraOffset:]); wErr != nil {
-					return wErr
-				}
-			}
-		}
-		sess.headerBuf = nil
-	}
-	return nil
+	headerSnapshot := append([]byte(nil), sess.headerBuf...)
+	sess.headerBuf = nil
+	return pw, headerSnapshot, nil
 }
 
 func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *arkv1.CompleteImageUploadRequest) (*arkv1.CatalogImage, error) {
@@ -306,6 +432,15 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 		sess.mu.Unlock()
 		return nil, fmt.Errorf("%w: invalid upload session token or actor", ErrUploadSessionInvalid)
 	}
+	if r.now().After(sess.expiresAt) {
+		sess.mu.Unlock()
+		_, _ = r.abortSession(context.Background(), sess, "upload session expired")
+		return nil, fmt.Errorf("%w: upload session expired", ErrUploadSessionExpired)
+	}
+	if sess.writeInFlight {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("%w: chunk write is still in flight", ErrChunkSequenceMismatch)
+	}
 	if sess.nextSeq == 0 || req.TotalChunks != sess.nextSeq || req.TotalBytes != sess.bytesReceived {
 		sess.mu.Unlock()
 		return nil, fmt.Errorf("%w: expected %d chunks / %d bytes, got %d / %d", ErrUploadCompleteMismatch, sess.nextSeq, sess.bytesReceived, req.TotalChunks, req.TotalBytes)
@@ -315,10 +450,29 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 		return nil, fmt.Errorf("%w: uploaded %d bytes != expected %d bytes", ErrUploadCompleteMismatch, sess.bytesReceived, sess.expectedBytes)
 	}
 	if !sess.headerValidated {
-		if err := r.validateAndOpenPipeLocked(sess, nil); err != nil {
+		sess.writeInFlight = true
+		pw, headerSnapshot, err := r.preparePipeForValidatedHeaderLocked(sess)
+		if err != nil {
+			sess.writeInFlight = false
 			sess.mu.Unlock()
 			_, _ = r.abortSession(ctx, sess, err.Error())
 			return nil, err
+		}
+		sess.mu.Unlock()
+		if len(headerSnapshot) > 0 {
+			if _, wErr := pw.Write(headerSnapshot); wErr != nil {
+				sess.mu.Lock()
+				sess.writeInFlight = false
+				sess.mu.Unlock()
+				_, _ = r.abortSession(ctx, sess, wErr.Error())
+				return nil, wErr
+			}
+		}
+		sess.mu.Lock()
+		sess.writeInFlight = false
+		if sess.closed {
+			sess.mu.Unlock()
+			return nil, fmt.Errorf("%w: upload session closed", ErrUploadSessionInvalid)
 		}
 	}
 
@@ -337,19 +491,51 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, wantSHA, actualSHA)
 	}
 
-	_ = sess.pipeWriter.Close()
+	pr := sess.pipeReader
+	pw := sess.pipeWriter
 	doneCh := sess.streamDone
 	cancel := sess.streamCancel
 	sess.closed = true
 	sess.token = ""
+	sess.cancelOnce.Do(func() {
+		if sess.cancelCh != nil {
+			close(sess.cancelCh)
+		}
+	})
 	sess.mu.Unlock()
 
-	streamErr := <-doneCh
+	if pw != nil {
+		_ = pw.Close()
+	}
+	var streamErr error
+	if doneCh != nil {
+		select {
+		case streamErr = <-doneCh:
+		case <-ctx.Done():
+			if cancel != nil {
+				cancel()
+			}
+			if pr != nil {
+				_ = pr.CloseWithError(ctx.Err())
+			}
+			<-doneCh
+			streamErr = ctx.Err()
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}
 	if streamErr == nil {
 		streamErr = r.backend.WaitDataSourceReady(ctx, req.ImageId)
+	}
+	var virtGiB uint64
+	r.mu.Lock()
+	if img, ok := r.images[req.ImageId]; ok && img != nil {
+		virtGiB = img.VirtualDiskGib
+	}
+	r.mu.Unlock()
+	if streamErr == nil {
+		streamErr = r.backend.MarkImageVerified(ctx, req.ImageId, actualSHA, req.TotalBytes, virtGiB)
 	}
 	r.releaseUploadSession(sess)
 
@@ -358,7 +544,7 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 		r.mu.Lock()
 		if img, ok := r.images[req.ImageId]; ok {
 			img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
-			img.StatusMessage = streamErr.Error()
+			img.StatusMessage = SanitizePublicMessage(streamErr.Error())
 			img.ProgressPct = 0
 		}
 		snapshot := proto.Clone(r.images[req.ImageId]).(*arkv1.CatalogImage)
@@ -449,16 +635,26 @@ func (r *Registry) abortSession(ctx context.Context, sess *uploadSession, reason
 	}
 	sess.closed = true
 	sess.token = ""
+	sess.cancelOnce.Do(func() {
+		if sess.cancelCh != nil {
+			close(sess.cancelCh)
+		}
+	})
+	pr := sess.pipeReader
 	pw := sess.pipeWriter
 	doneCh := sess.streamDone
 	cancel := sess.streamCancel
 	sess.mu.Unlock()
 
+	abortErr := fmt.Errorf("upload aborted: %s", reason)
 	if cancel != nil {
 		cancel()
 	}
+	if pr != nil {
+		_ = pr.CloseWithError(abortErr)
+	}
 	if pw != nil {
-		_ = pw.CloseWithError(fmt.Errorf("upload aborted: %s", reason))
+		_ = pw.CloseWithError(abortErr)
 	}
 	if doneCh != nil {
 		<-doneCh
@@ -470,7 +666,7 @@ func (r *Registry) abortSession(ctx context.Context, sess *uploadSession, reason
 	var snapshot *arkv1.CatalogImage
 	if img, ok := r.images[sess.imageID]; ok {
 		img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
-		img.StatusMessage = reason
+		img.StatusMessage = SanitizePublicMessage(reason)
 		img.ProgressPct = 0
 		snapshot = proto.Clone(img).(*arkv1.CatalogImage)
 	}
@@ -511,11 +707,11 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	}
 	_, _, initialClass, err := ResolveAndSelectPinnedIP(ctx, req.SourceUrl, r.ssrfPolicy)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeURLImportError(err)
 	}
 	pvcGiB, maxVirtualBytes, err := ComputePvcGiBAndMaxVirtualBytes(0, req.VirtualDiskGib, r.maxPvcGiB)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeURLImportError(err)
 	}
 
 	id := allocateImageID(req.Name)
@@ -557,9 +753,15 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	}
 
 	r.mu.Lock()
+	r.activeImports[id] = true
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
 	obs := r.observer
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.activeImports, id)
+		r.mu.Unlock()
+	}()
 	if obs != nil {
 		obs.OnCreateImageFromUrl(id, initialClass)
 	}
@@ -572,22 +774,24 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	})
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(req.SourceUrl), nil)
 	if err != nil {
-		r.failUrlImport(id, err.Error())
-		return nil, err
+		cleanErr := sanitizeURLImportError(err)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		r.failUrlImport(id, err.Error())
-		return nil, err
+		cleanErr := sanitizeURLImportError(err)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := fmt.Sprintf("HTTP_%d: upstream image server returned status %d", resp.StatusCode, resp.StatusCode)
-		r.failUrlImport(id, msg)
-		return nil, fmt.Errorf("%s", msg)
+		cleanErr := fmt.Errorf("HTTP_%d: upstream image server returned status %d", resp.StatusCode, resp.StatusCode)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 	if resp.ContentLength > 0 && uint64(resp.ContentLength) > r.maxUploadBytes {
-		sizeErr := fmt.Errorf("%w: Content-Length %d exceeds max_upload_bytes %d", ErrUploadBytesExceeded, resp.ContentLength, r.maxUploadBytes)
+		sizeErr := sanitizeURLImportError(fmt.Errorf("%w: Content-Length %d exceeds max_upload_bytes %d", ErrUploadBytesExceeded, resp.ContentLength, r.maxUploadBytes))
 		r.failUrlImport(id, sizeErr.Error())
 		return nil, sizeErr
 	}
@@ -595,14 +799,16 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	headerBuf := make([]byte, HeaderProbeBytes)
 	n, readErr := io.ReadFull(resp.Body, headerBuf)
 	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
-		r.failUrlImport(id, readErr.Error())
-		return nil, readErr
+		cleanErr := sanitizeURLImportError(readErr)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 	headerSlice := headerBuf[:n]
 	virtGiB, inspectErr := InspectImageHeader(req.Format, headerSlice, maxVirtualBytes)
 	if inspectErr != nil {
-		r.failUrlImport(id, inspectErr.Error())
-		return nil, inspectErr
+		cleanErr := sanitizeURLImportError(inspectErr)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 
 	hasher := newSHA256()
@@ -621,7 +827,7 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	isRaw := req.Format == arkv1.ImageFormat_IMAGE_FORMAT_RAW || req.Format == arkv1.ImageFormat_IMAGE_FORMAT_IMG
 	if len(headerSlice) > 0 {
 		if uint64(len(headerSlice)) > r.maxUploadBytes || (isRaw && uint64(len(headerSlice)) > maxVirtualBytes) {
-			sizeErr := fmt.Errorf("%w: URL stream exceeds capacity", ErrVirtualSizeExceedsDisk)
+			sizeErr := sanitizeURLImportError(fmt.Errorf("%w: URL stream exceeds capacity", ErrVirtualSizeExceedsDisk))
 			_ = pw.CloseWithError(sizeErr)
 			streamCancel()
 			<-doneCh
@@ -629,11 +835,12 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 			return nil, sizeErr
 		}
 		if _, wErr := pw.Write(headerSlice); wErr != nil {
-			_ = pw.CloseWithError(wErr)
+			cleanErr := sanitizeURLImportError(wErr)
+			_ = pw.CloseWithError(cleanErr)
 			streamCancel()
 			<-doneCh
-			r.failUrlImport(id, wErr.Error())
-			return nil, wErr
+			r.failUrlImport(id, cleanErr.Error())
+			return nil, cleanErr
 		}
 		_, _ = hasher.Write(headerSlice)
 		totalBytes += uint64(len(headerSlice))
@@ -644,7 +851,7 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 		if nr > 0 {
 			nextTotal := totalBytes + uint64(nr)
 			if nextTotal > r.maxUploadBytes {
-				sizeErr := fmt.Errorf("%w: URL stream exceeded max_upload_bytes %d", ErrUploadBytesExceeded, r.maxUploadBytes)
+				sizeErr := sanitizeURLImportError(fmt.Errorf("%w: URL stream exceeded max_upload_bytes %d", ErrUploadBytesExceeded, r.maxUploadBytes))
 				_ = pw.CloseWithError(sizeErr)
 				streamCancel()
 				<-doneCh
@@ -652,7 +859,7 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 				return nil, sizeErr
 			}
 			if isRaw && nextTotal > maxVirtualBytes {
-				sizeErr := fmt.Errorf("%w: RAW image size %d exceeds target PVC bytes %d", ErrVirtualSizeExceedsDisk, nextTotal, maxVirtualBytes)
+				sizeErr := sanitizeURLImportError(fmt.Errorf("%w: RAW image size %d exceeds target PVC bytes %d", ErrVirtualSizeExceedsDisk, nextTotal, maxVirtualBytes))
 				_ = pw.CloseWithError(sizeErr)
 				streamCancel()
 				<-doneCh
@@ -660,11 +867,12 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 				return nil, sizeErr
 			}
 			if _, wErr := pw.Write(copyBuf[:nr]); wErr != nil {
-				_ = pw.CloseWithError(wErr)
+				cleanErr := sanitizeURLImportError(wErr)
+				_ = pw.CloseWithError(cleanErr)
 				streamCancel()
 				<-doneCh
-				r.failUrlImport(id, wErr.Error())
-				return nil, wErr
+				r.failUrlImport(id, cleanErr.Error())
+				return nil, cleanErr
 			}
 			_, _ = hasher.Write(copyBuf[:nr])
 			totalBytes = nextTotal
@@ -673,33 +881,32 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 			break
 		}
 		if rErr != nil {
-			_ = pw.CloseWithError(rErr)
+			cleanErr := sanitizeURLImportError(rErr)
+			_ = pw.CloseWithError(cleanErr)
 			streamCancel()
 			<-doneCh
-			r.failUrlImport(id, rErr.Error())
-			return nil, rErr
+			r.failUrlImport(id, cleanErr.Error())
+			return nil, cleanErr
 		}
 	}
 	_ = pw.Close()
 	if streamErr := <-doneCh; streamErr != nil {
-		r.failUrlImport(id, streamErr.Error())
-		return nil, streamErr
+		cleanErr := sanitizeURLImportError(streamErr)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
 	if wantSHA := strings.TrimSpace(strings.ToLower(req.Sha256Checksum)); wantSHA != "" && wantSHA != actualSHA {
-		csErr := fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, wantSHA, actualSHA)
+		csErr := fmt.Errorf("%w: downloaded SHA-256 checksum mismatch", ErrChecksumMismatch)
 		r.failUrlImport(id, csErr.Error())
 		return nil, csErr
 	}
 	if err := r.backend.WaitDataSourceReady(ctx, id); err != nil {
-		r.failUrlImport(id, err.Error())
-		return nil, err
+		cleanErr := sanitizeURLImportError(err)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
 	}
-
-	r.mu.Lock()
-	cur := r.images[id]
-	cur.SizeBytes = totalBytes
 	if isRaw {
 		computedGiB := (totalBytes + GiB - 1) / GiB
 		if computedGiB < 1 {
@@ -707,6 +914,15 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 		}
 		virtGiB = computedGiB
 	}
+	if err := r.backend.MarkImageVerified(ctx, id, actualSHA, totalBytes, virtGiB); err != nil {
+		cleanErr := sanitizeURLImportError(err)
+		r.failUrlImport(id, cleanErr.Error())
+		return nil, cleanErr
+	}
+
+	r.mu.Lock()
+	cur := r.images[id]
+	cur.SizeBytes = totalBytes
 	cur.VirtualDiskGib = virtGiB
 	cur.Sha256Checksum = actualSHA
 	cur.ProgressPct = 100
@@ -725,11 +941,12 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 
 func (r *Registry) failUrlImport(id, reason string) {
 	_ = r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
+	cleanReason := SanitizePublicMessage(reason)
 	r.mu.Lock()
 	var snapshot *arkv1.CatalogImage
 	if img, ok := r.images[id]; ok {
 		img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
-		img.StatusMessage = reason
+		img.StatusMessage = cleanReason
 		img.ProgressPct = 0
 		snapshot = proto.Clone(img).(*arkv1.CatalogImage)
 	}

@@ -33,12 +33,14 @@ var (
 )
 
 type SSRFPolicy struct {
-	AllowPrivateLAN bool
-	AllowHTTP       bool
-	AllowedCIDRs    []*net.IPNet
-	ClusterNodeIPs  func() []net.IP
-	LookupIPAddr    func(context.Context, string) ([]net.IPAddr, error)
-	DialContext     func(context.Context, string, string) (net.Conn, error)
+	AllowPrivateLAN       bool
+	AllowHTTP             bool
+	AllowedCIDRs          []*net.IPNet
+	RequireClusterNodeIPs bool
+	ClusterNodeIPsSynced  func() bool
+	ClusterNodeIPs        func() []net.IP
+	LookupIPAddr          func(context.Context, string) ([]net.IPAddr, error)
+	DialContext           func(context.Context, string, string) (net.Conn, error)
 }
 
 var (
@@ -213,6 +215,11 @@ func validateTargetIPAndPort(ip net.IP, port string, policy SSRFPolicy) (IPClass
 	if policy.ClusterNodeIPs != nil {
 		nodeIPs = policy.ClusterNodeIPs()
 	}
+	if policy.RequireClusterNodeIPs {
+		if policy.ClusterNodeIPsSynced == nil || !policy.ClusterNodeIPsSynced() || len(nodeIPs) == 0 {
+			return IPClassBlocked, fmt.Errorf("%w: cluster node IP list is not synced", ErrSSRFBlockedTarget)
+		}
+	}
 	cls := ClassifyIP(ip, nodeIPs)
 	switch cls {
 	case IPClassBlocked:
@@ -337,8 +344,17 @@ func NewPinnedHTTPClient(policy SSRFPolicy, timeout time.Duration, onHop func(IP
 			if len(via) > MaxRedirectHops {
 				return fmt.Errorf("%w: exceeded %d HTTP redirects", ErrSSRFTooManyRedirects, MaxRedirectHops)
 			}
-			if _, _, err := ValidateURLSyntaxAndScheme(req.URL.String(), policy); err != nil {
+			u, port, err := ValidateURLSyntaxAndScheme(req.URL.String(), policy)
+			if err != nil {
 				return err
+			}
+			if parsedIP := net.ParseIP(u.Hostname()); parsedIP != nil {
+				if cls, vErr := validateTargetIPAndPort(parsedIP, port, policy); vErr != nil {
+					if onHop != nil {
+						onHop(cls)
+					}
+					return vErr
+				}
 			}
 			if len(via) > 0 {
 				prev := via[len(via)-1].URL

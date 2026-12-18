@@ -708,7 +708,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 		rec.RecordCommitVmCloudInit("vm1", imgID)
 
 		secNameV1 := cResp.Msg.Workload.Spec.CloudInit.SecretName
-		secV1, ok := ciStore.GetSecret("default", secNameV1)
+		secV1, ok := ciStore.LookupSecret("default", secNameV1)
 		if !ok || secV1.Immutable == nil || !*secV1.Immutable || !strings.Contains(string(secV1.Data["userdata"]), "$6$") {
 			t.Fatalf("expected immutable Secret with $6$ hash, got ok=%v sec=%+v", ok, secV1)
 		}
@@ -756,7 +756,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 			t.Fatalf("GcUnreferencedSecrets: %v", gcErr)
 		}
 		_ = curFiles
-		if _, stillThere := ciStore.GetSecret("default", ciRefV2.SecretName); stillThere {
+		if _, stillThere := ciStore.LookupSecret("default", ciRefV2.SecretName); stillThere {
 			t.Fatalf("expected failed-commit Secret %s to be GC'd", ciRefV2.SecretName)
 		}
 
@@ -948,7 +948,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 		secV2 := u1.Msg.Workload.Spec.CloudInit.SecretName
 		rec.RecordCommitVmCloudInit("vm1", imgID)
 
-		if _, stillV1 := ciStore.GetSecret("default", secV1); !stillV1 {
+		if _, stillV1 := ciStore.LookupSecret("default", secV1); !stillV1 {
 			t.Fatalf("expected old Secret %s kept while live VM still uses it", secV1)
 		}
 
@@ -957,7 +957,7 @@ func TestPhase6ImageLifecycleConformScenarios(t *testing.T) {
 		files, _ := srv.engine.CurrentTreeFiles()
 		_, _ = srv.CloudInitManager().GcUnreferencedSecrets(ctx, "default", map[string]struct{}{secV2: {}})
 		_ = files
-		if _, goneV1 := ciStore.GetSecret("default", secV1); goneV1 {
+		if _, goneV1 := ciStore.LookupSecret("default", secV1); goneV1 {
 			t.Fatalf("expected rotated-out Secret %s to be GC'd once live VM synced", secV1)
 		}
 

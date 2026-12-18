@@ -310,7 +310,14 @@ func main() {
 		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
 	}
 
-	ssrfPolicy, cidrErr := parseImageSSRFPolicy(*imageImportAllowPrivateLAN, *imageImportAllowHTTP, *imageImportAllowedCIDRs)
+	var syncer *k8s.ClusterSyncer
+	var nodesSyncedFn func() bool
+	if *mode == "kubernetes" {
+		syncer = k8s.NewClusterSyncerWithFluxNamespace(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll, *fluxNamespace)
+		nodesSyncedFn = syncer.HasNodesSynced
+	}
+
+	ssrfPolicy, cidrErr := buildProductionImageSSRFPolicy(*imageImportAllowPrivateLAN, *imageImportAllowHTTP, *imageImportAllowedCIDRs, *mode == "kubernetes", nodesSyncedFn, store)
 	if cidrErr != nil {
 		log.Fatalf("invalid --image-import-allowed-cidrs: %v", cidrErr)
 	}
@@ -345,30 +352,50 @@ func main() {
 		},
 	})
 	ciMgr := images.NewCloudInitManager(ciStore)
+	ciMgr.SetLiveSynced(*mode != "kubernetes")
 	val.SetImageLookup(imgReg.GetImage)
+	val.SetCloudInitSecretValidator(ciMgr.VerifyExistingSecret)
+	engine.SetTreeObserver(func(_ string, files map[string][]byte) {
+		imgReg.SyncGitReferences(files)
+	})
+
+	tryCompleteImageRecovery := func() {
+		if *mode != "kubernetes" || syncer == nil {
+			return
+		}
+		if !syncer.HasImageAndWorkloadInformersSynced() {
+			return
+		}
+		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
+			log.Printf("sync git image references: %v", err)
+			return
+		}
+		imgReg.SetLiveSynced(true)
+		ciMgr.SetLiveSynced(true)
+		if imgReg.IsRecovering() {
+			imgReg.CompleteRestartRecovery()
+		}
+	}
 
 	nodeIP := ""
 	if *mode == "kubernetes" {
-		syncer := k8s.NewClusterSyncerWithFluxNamespace(dynClient, kubeClient.Discovery(), store, metav1.NamespaceAll, *fluxNamespace)
 		syncer.SetBatchObserver(bw)
 		syncer.SetImageObserver(&clusterImageObserver{reg: imgReg, ciMgr: ciMgr})
+		syncer.SetRequiredInformersSyncedCallback(tryCompleteImageRecovery)
 		syncCtx, syncCancel := context.WithTimeout(rootCtx, 30*time.Second)
 		if err := syncer.StartWithSyncTimeout(rootCtx, syncCtx); err != nil {
 			syncCancel()
 			log.Fatalf("start cluster syncer: %v", err)
 		}
 		syncCancel()
-		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
-			log.Printf("sync git image references: %v", err)
-		}
-		imgReg.CompleteRestartRecovery()
+		tryCompleteImageRecovery()
 		nodeIP = firstControllerIP(store.ListNodes())
 	} else {
 		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
 			log.Printf("sync git image references: %v", err)
 		}
 	}
-	go runImageHousekeeping(rootCtx, imgReg, ciMgr, engine, store)
+	go runImageHousekeeping(rootCtx, imgReg, ciMgr, engine, store, tryCompleteImageRecovery)
 
 	if *pluginsDir != "" {
 		count, err := plugins.ScanAndRegister(*pluginsDir, store)
@@ -629,6 +656,28 @@ func (o *clusterImageObserver) SyncLiveSecretRefs(tenantRefs map[string]map[stri
 	}
 }
 
+func buildProductionImageSSRFPolicy(
+	allowLAN, allowHTTP bool,
+	rawCIDRs string,
+	requireClusterNodeIPs bool,
+	nodesSynced func() bool,
+	store *cache.Store,
+) (images.SSRFPolicy, error) {
+	policy, err := parseImageSSRFPolicy(allowLAN, allowHTTP, rawCIDRs)
+	if err != nil {
+		return images.SSRFPolicy{}, err
+	}
+	policy.RequireClusterNodeIPs = requireClusterNodeIPs
+	policy.ClusterNodeIPsSynced = nodesSynced
+	policy.ClusterNodeIPs = func() []net.IP {
+		if store == nil {
+			return nil
+		}
+		return store.ListAllNodeInternalIPs()
+	}
+	return policy, nil
+}
+
 func parseImageSSRFPolicy(allowLAN, allowHTTP bool, rawCIDRs string) (images.SSRFPolicy, error) {
 	policy := images.SSRFPolicy{
 		AllowPrivateLAN: allowLAN,
@@ -650,6 +699,7 @@ func runImageHousekeeping(
 	ciMgr *images.CloudInitManager,
 	engine *gitengine.Engine,
 	store *cache.Store,
+	onTickRecovery func(),
 ) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -658,10 +708,13 @@ func runImageHousekeeping(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if onTickRecovery != nil && imgReg != nil && imgReg.IsRecovering() {
+				onTickRecovery()
+			}
 			if imgReg != nil {
 				imgReg.SweepExpiredUploads(ctx)
 			}
-			if ciMgr != nil && engine != nil {
+			if ciMgr != nil && engine != nil && ciMgr.IsLiveSynced() {
 				files, err := engine.CurrentTreeFiles()
 				if err != nil {
 					continue
@@ -679,7 +732,7 @@ func runImageHousekeeping(
 					}
 				}
 				for t := range tenants {
-					_, _ = ciMgr.GcUnreferencedSecrets(ctx, t, gitSecrets[t])
+					_, _ = ciMgr.GcUnreferencedSecretsWithEngine(ctx, t, engine)
 				}
 			}
 		}

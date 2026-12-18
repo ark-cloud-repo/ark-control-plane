@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -112,6 +113,14 @@ func NewServerWithOptions(
 			DefaultPool: func() string {
 				return defaultStoragePoolFromStore(store)
 			},
+			SSRFPolicy: images.SSRFPolicy{
+				ClusterNodeIPs: func() []net.IP {
+					if store == nil {
+						return nil
+					}
+					return store.ListAllNodeInternalIPs()
+				},
+			},
 		})
 		if engine != nil {
 			_ = imgReg.SyncGitReferencesFromEngine(engine)
@@ -121,8 +130,14 @@ func NewServerWithOptions(
 	if ciMgr == nil {
 		ciMgr = images.NewCloudInitManager(images.NewMemoryCloudInitSecretStore())
 	}
+	if engine != nil && imgReg != nil {
+		engine.SetTreeObserver(func(_ string, files map[string][]byte) {
+			imgReg.SyncGitReferences(files)
+		})
+	}
 	if val != nil {
 		val.SetImageLookup(imgReg.GetImage)
+		val.SetCloudInitSecretValidator(ciMgr.VerifyExistingSecret)
 	}
 	crashFlag := &atomic.Bool{}
 	crashFlag.Store(opts.SimulateCrashBeforeWatchdog)

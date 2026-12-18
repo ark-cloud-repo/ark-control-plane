@@ -81,8 +81,10 @@ type ClusterSyncer struct {
 	cdiFactory          dynamicinformer.DynamicSharedInformerFactory
 	dvSynced            k8scache.InformerSynced
 	dsSynced            k8scache.InformerSynced
+	nodeSynced          k8scache.InformerSynced
 	dvStore             k8scache.Store
 	dsStore             k8scache.Store
+	onRequiredSynced    func()
 	vmRuntime           map[string]*vmRuntimeState
 	podRuntime          map[string]bool
 	subnetReady         map[string]bool
@@ -308,8 +310,49 @@ func (s *ClusterSyncer) register(
 	case gvrDataSource:
 		s.dsSynced = syncedFn
 		s.dsStore = store
+	case gvrNode:
+		s.nodeSynced = syncedFn
 	}
 	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) SetRequiredInformersSyncedCallback(fn func()) {
+	s.mu.Lock()
+	s.onRequiredSynced = fn
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) HasNodesSynced() bool {
+	s.mu.Lock()
+	nodeFn := s.nodeSynced
+	override := s.syncOverrideSet
+	s.mu.Unlock()
+	if override {
+		return true
+	}
+	return nodeFn != nil && nodeFn()
+}
+
+func (s *ClusterSyncer) HasImageAndWorkloadInformersSynced() bool {
+	s.mu.Lock()
+	override := s.syncOverrideSet
+	vmMan, vmiMan := s.vmSyncedManual, s.vmiSyncedManual
+	vmFn, vmiFn, dvFn, dsFn := s.vmSynced, s.vmiSynced, s.dvSynced, s.dsSynced
+	s.mu.Unlock()
+	if override {
+		return vmMan && vmiMan
+	}
+	return vmFn != nil && vmiFn != nil && dvFn != nil && dsFn != nil &&
+		vmFn() && vmiFn() && dvFn() && dsFn()
+}
+
+func (s *ClusterSyncer) notifyRequiredInformersSynced() {
+	s.mu.Lock()
+	cb := s.onRequiredSynced
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (s *ClusterSyncer) Start(ctx context.Context) error {
@@ -337,6 +380,7 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		return fmt.Errorf("failed to sync cluster informers")
 	}
 	s.recomputeLiveImageAndSecretRefs()
+	s.notifyRequiredInformersSynced()
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnRuntimeSyncComplete(runCtx)
 	}
@@ -478,6 +522,8 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					f.Start(ctx.Done())
 					go func() {
 						if k8scache.WaitForCacheSync(ctx.Done(), vmFn, vmiFn) {
+							s.recomputeLiveImageAndSecretRefs()
+							s.notifyRequiredInformersSynced()
 							if obs := s.getBatchObserver(); obs != nil {
 								obs.OnRuntimeSyncComplete(ctx)
 							}
@@ -511,6 +557,7 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					go func() {
 						if k8scache.WaitForCacheSync(ctx.Done(), dvFn, dsFn) {
 							s.recomputeLiveImageAndSecretRefs()
+							s.notifyRequiredInformersSynced()
 						}
 					}()
 				}
@@ -1470,14 +1517,21 @@ func (s *ClusterSyncer) onPVCDelete(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 	var internalIP string
+	var internalIPs []string
 	if addrs, ok, _ := unstructured.NestedSlice(u.Object, "status", "addresses"); ok {
 		for _, item := range addrs {
 			if m, ok := item.(map[string]any); ok && m["type"] == "InternalIP" {
-				internalIP, _ = m["address"].(string)
-				break
+				if addr, _ := m["address"].(string); strings.TrimSpace(addr) != "" {
+					trimmed := strings.TrimSpace(addr)
+					if internalIP == "" {
+						internalIP = trimmed
+					}
+					internalIPs = append(internalIPs, trimmed)
+				}
 			}
 		}
 	}
+	s.store.SetNodeInternalIPs(u.GetName(), internalIPs)
 	ready := false
 	if conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions"); ok {
 		for _, item := range conds {
@@ -2023,11 +2077,7 @@ func (s *ClusterSyncer) onDataVolumeUpsert(u *unstructured.Unstructured) {
 	}
 	if u.GetNamespace() == "ark-images" {
 		if u.GetLabels()["ark.cloud/catalog-image"] == "true" {
-			if obs := s.getImageObserver(); obs != nil {
-				if img := s.catalogImageFromDataVolume(u); img != nil {
-					obs.UpsertObservedImage(img)
-				}
-			}
+			s.reconcileObservedCatalogImage(u.GetName())
 		}
 		return
 	}
@@ -2054,26 +2104,7 @@ func (s *ClusterSyncer) onDataSourceUpsert(u *unstructured.Unstructured) {
 	if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
 		return
 	}
-	obs := s.getImageObserver()
-	if obs == nil {
-		return
-	}
-	if conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions"); ok {
-		for _, item := range conds {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			cType, _ := m["type"].(string)
-			status, _ := m["status"].(string)
-			if cType == "Ready" && strings.EqualFold(status, "True") {
-				if img := catalogImageFromAnnotations(u, arkv1.ImageStatus_IMAGE_STATUS_READY, "DataSource ready"); img != nil {
-					obs.UpsertObservedImage(img)
-				}
-				return
-			}
-		}
-	}
+	s.reconcileObservedCatalogImage(u.GetName())
 }
 
 func (s *ClusterSyncer) onDataSourceDelete(u *unstructured.Unstructured) {
@@ -2088,19 +2119,8 @@ func (s *ClusterSyncer) onDataSourceDelete(u *unstructured.Unstructured) {
 	}
 }
 
-func (s *ClusterSyncer) isCatalogDataSourceReady(id string) bool {
-	s.mu.Lock()
-	dsStore := s.dsStore
-	s.mu.Unlock()
-	if dsStore == nil {
-		return false
-	}
-	obj, exists, err := dsStore.GetByKey("ark-images/" + id)
-	if err != nil || !exists {
-		return false
-	}
-	ds, ok := obj.(*unstructured.Unstructured)
-	if !ok || ds == nil {
+func isDataSourceReadyObj(ds *unstructured.Unstructured) bool {
+	if ds == nil {
 		return false
 	}
 	conds, ok, _ := unstructured.NestedSlice(ds.Object, "status", "conditions")
@@ -2121,38 +2141,98 @@ func (s *ClusterSyncer) isCatalogDataSourceReady(id string) bool {
 	return false
 }
 
-func (s *ClusterSyncer) catalogImageFromDataVolume(u *unstructured.Unstructured) *arkv1.CatalogImage {
-	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
-	status := arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
-	detail := phase
-	switch {
-	case strings.EqualFold(phase, "Succeeded"):
-		if s.isCatalogDataSourceReady(u.GetName()) {
-			status = arkv1.ImageStatus_IMAGE_STATUS_READY
-			detail = "DataSource ready"
-		} else {
-			status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
-			detail = "Finalizing DataSource"
+func hasVerifiedAnnotation(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	anns := u.GetAnnotations()
+	return anns != nil && strings.EqualFold(strings.TrimSpace(anns["ark.cloud/image-verified"]), "true")
+}
+
+func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
+	obs := s.getImageObserver()
+	if obs == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	s.mu.Lock()
+	dvStore, dsStore := s.dvStore, s.dsStore
+	s.mu.Unlock()
+
+	key := "ark-images/" + id
+	var dv, ds *unstructured.Unstructured
+	if dvStore != nil {
+		if obj, exists, err := dvStore.GetByKey(key); err == nil && exists {
+			dv, _ = obj.(*unstructured.Unstructured)
 		}
-	case strings.EqualFold(phase, "Failed"):
+	}
+	if dsStore != nil {
+		if obj, exists, err := dsStore.GetByKey(key); err == nil && exists {
+			ds, _ = obj.(*unstructured.Unstructured)
+		}
+	}
+	if dv == nil && ds == nil {
+		return
+	}
+
+	dvPhase := ""
+	if dv != nil {
+		dvPhase, _, _ = unstructured.NestedString(dv.Object, "status", "phase")
+	}
+	dsReady := isDataSourceReadyObj(ds)
+	verified := hasVerifiedAnnotation(ds) || hasVerifiedAnnotation(dv)
+
+	status := arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+	detail := dvPhase
+	switch {
+	case dv != nil && strings.EqualFold(dvPhase, "Failed"):
 		status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
 		detail = "DataVolume import failed"
-	case strings.EqualFold(phase, "UploadReady"):
+	case dv != nil && strings.EqualFold(dvPhase, "Succeeded") && dsReady && verified:
+		status = arkv1.ImageStatus_IMAGE_STATUS_READY
+		detail = "Ready"
+	case dv != nil && strings.EqualFold(dvPhase, "Succeeded"):
+		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+		detail = "Awaiting verification and DataSource readiness"
+	case dsReady:
+		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+		detail = "Awaiting DataVolume verification"
+	case strings.EqualFold(dvPhase, "UploadReady"):
 		detail = "Awaiting upload stream"
 	}
-	img := catalogImageFromAnnotations(u, status, detail)
-	if img == nil {
-		return nil
+
+	metaSrc := ds
+	if dv != nil {
+		metaSrc = dv
 	}
-	if storageRaw, ok, _ := unstructured.NestedString(u.Object, "spec", "storage", "resources", "requests", "storage"); ok {
-		if gib := parseStorageGiB(storageRaw); gib > 0 && img.MinDiskGib == 0 {
-			img.MinDiskGib = gib
+	img := catalogImageFromAnnotations(metaSrc, status, detail)
+	if img == nil {
+		return
+	}
+	if ds != nil {
+		dsImg := catalogImageFromAnnotations(ds, status, detail)
+		if dsImg != nil {
+			if img.Sha256Checksum == "" {
+				img.Sha256Checksum = dsImg.Sha256Checksum
+			}
+			if img.SizeBytes == 0 {
+				img.SizeBytes = dsImg.SizeBytes
+			}
+			if img.VirtualDiskGib == 0 {
+				img.VirtualDiskGib = dsImg.VirtualDiskGib
+			}
 		}
 	}
-	if sc, ok, _ := unstructured.NestedString(u.Object, "spec", "storage", "storageClassName"); ok && img.StoragePool == "" {
-		img.StoragePool = sc
+	if dv != nil {
+		if storageRaw, ok, _ := unstructured.NestedString(dv.Object, "spec", "storage", "resources", "requests", "storage"); ok {
+			if gib := parseStorageGiB(storageRaw); gib > 0 && img.MinDiskGib == 0 {
+				img.MinDiskGib = gib
+			}
+		}
+		if sc, ok, _ := unstructured.NestedString(dv.Object, "spec", "storage", "storageClassName"); ok && img.StoragePool == "" {
+			img.StoragePool = sc
+		}
 	}
-	return img
+	obs.UpsertObservedImage(img)
 }
 
 func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.ImageStatus, detail string) *arkv1.CatalogImage {
@@ -2175,16 +2255,31 @@ func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.Imag
 			srcEnum = arkv1.ImageSourceType(v)
 		}
 	}
+	var sizeBytes uint64
+	if rawSize := strings.TrimSpace(anns["ark.cloud/image-size-bytes"]); rawSize != "" {
+		if parsed, err := strconv.ParseUint(rawSize, 10, 64); err == nil {
+			sizeBytes = parsed
+		}
+	}
+	var virtGiB uint64
+	if rawVirt := strings.TrimSpace(anns["ark.cloud/image-virtual-gib"]); rawVirt != "" {
+		if parsed, err := strconv.ParseUint(rawVirt, 10, 64); err == nil {
+			virtGiB = parsed
+		}
+	}
 	img := &arkv1.CatalogImage{
-		Id:            u.GetName(),
-		Name:          strings.TrimSpace(anns["ark.cloud/image-name"]),
-		OsFamily:      strings.TrimSpace(anns["ark.cloud/image-os"]),
-		Arch:          strings.TrimSpace(anns["ark.cloud/image-arch"]),
-		Format:        fmtEnum,
-		SourceType:    srcEnum,
-		StoragePool:   strings.TrimSpace(anns["ark.cloud/storage-pool"]),
-		Status:        status,
-		StatusMessage: detail,
+		Id:             u.GetName(),
+		Name:           strings.TrimSpace(anns["ark.cloud/image-name"]),
+		OsFamily:       strings.TrimSpace(anns["ark.cloud/image-os"]),
+		Arch:           strings.TrimSpace(anns["ark.cloud/image-arch"]),
+		Format:         fmtEnum,
+		SourceType:     srcEnum,
+		StoragePool:    strings.TrimSpace(anns["ark.cloud/storage-pool"]),
+		SizeBytes:      sizeBytes,
+		VirtualDiskGib: virtGiB,
+		Sha256Checksum: strings.TrimSpace(anns["ark.cloud/image-sha256"]),
+		Status:         status,
+		StatusMessage:  detail,
 	}
 	if img.Name == "" {
 		img.Name = u.GetName()

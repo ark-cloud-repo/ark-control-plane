@@ -4,15 +4,20 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -22,6 +27,17 @@ const (
 	AnnotationFluxPrune  = "kustomize.toolkit.fluxcd.io/prune"
 )
 
+var (
+	ErrCloudInitSecretNotFound           = errors.New("CLOUD_INIT_SECRET_NOT_FOUND")
+	ErrCloudInitSecretUnapproved         = errors.New("CLOUD_INIT_SECRET_UNAPPROVED")
+	ErrCloudInitSystemNamespaceForbidden = errors.New("CLOUD_INIT_SYSTEM_NAMESPACE_FORBIDDEN")
+)
+
+func isForbiddenCloudInitTenant(tenant string) bool {
+	trimmed := strings.TrimSpace(tenant)
+	return trimmed == "" || adapters.IsSystemNamespace(trimmed) || trimmed == ImagesNamespace
+}
+
 type CloudInitObserver interface {
 	OnPrepareCloudInitSecret(vmName, secretName string)
 	OnFailCloudInitCommit(vmName, secretName string)
@@ -30,8 +46,9 @@ type CloudInitObserver interface {
 
 type CloudInitSecretStore interface {
 	CreateImmutableSecret(ctx context.Context, tenant string, sec *corev1.Secret) error
+	GetSecret(ctx context.Context, tenant, name string) (*corev1.Secret, error)
 	ListCloudInitSecrets(ctx context.Context, tenant string) ([]corev1.Secret, error)
-	DeleteSecret(ctx context.Context, tenant, name string) error
+	DeleteSecret(ctx context.Context, tenant, name string, uid types.UID) error
 }
 
 type K8sCloudInitSecretStore struct {
@@ -43,6 +60,9 @@ func NewK8sCloudInitSecretStore(kube kubernetes.Interface) *K8sCloudInitSecretSt
 }
 
 func (k *K8sCloudInitSecretStore) CreateImmutableSecret(ctx context.Context, tenant string, sec *corev1.Secret) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	if k.kube == nil {
 		return fmt.Errorf("kubernetes client unavailable")
 	}
@@ -50,7 +70,20 @@ func (k *K8sCloudInitSecretStore) CreateImmutableSecret(ctx context.Context, ten
 	return err
 }
 
+func (k *K8sCloudInitSecretStore) GetSecret(ctx context.Context, tenant, name string) (*corev1.Secret, error) {
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	if k.kube == nil {
+		return nil, fmt.Errorf("kubernetes client unavailable")
+	}
+	return k.kube.CoreV1().Secrets(tenant).Get(ctx, name, metav1.GetOptions{})
+}
+
 func (k *K8sCloudInitSecretStore) ListCloudInitSecrets(ctx context.Context, tenant string) ([]corev1.Secret, error) {
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	if k.kube == nil {
 		return nil, nil
 	}
@@ -63,11 +96,18 @@ func (k *K8sCloudInitSecretStore) ListCloudInitSecrets(ctx context.Context, tena
 	return list.Items, nil
 }
 
-func (k *K8sCloudInitSecretStore) DeleteSecret(ctx context.Context, tenant, name string) error {
+func (k *K8sCloudInitSecretStore) DeleteSecret(ctx context.Context, tenant, name string, uid types.UID) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	if k.kube == nil {
 		return nil
 	}
-	err := k.kube.CoreV1().Secrets(tenant).Delete(ctx, name, metav1.DeleteOptions{})
+	opts := metav1.DeleteOptions{}
+	if uid != "" {
+		opts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	err := k.kube.CoreV1().Secrets(tenant).Delete(ctx, name, opts)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -76,6 +116,7 @@ func (k *K8sCloudInitSecretStore) DeleteSecret(ctx context.Context, tenant, name
 
 type MemoryCloudInitSecretStore struct {
 	mu      sync.Mutex
+	nextUID uint64
 	secrets map[string]map[string]*corev1.Secret
 }
 
@@ -86,6 +127,9 @@ func NewMemoryCloudInitSecretStore() *MemoryCloudInitSecretStore {
 }
 
 func (m *MemoryCloudInitSecretStore) CreateImmutableSecret(_ context.Context, tenant string, sec *corev1.Secret) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.secrets[tenant] == nil {
@@ -94,11 +138,33 @@ func (m *MemoryCloudInitSecretStore) CreateImmutableSecret(_ context.Context, te
 	if _, exists := m.secrets[tenant][sec.Name]; exists {
 		return fmt.Errorf("secret %s/%s already exists", tenant, sec.Name)
 	}
-	m.secrets[tenant][sec.Name] = sec.DeepCopy()
+	copied := sec.DeepCopy()
+	if copied.UID == "" {
+		m.nextUID++
+		copied.UID = types.UID(fmt.Sprintf("uid-%d", m.nextUID))
+	}
+	m.secrets[tenant][sec.Name] = copied
 	return nil
 }
 
+func (m *MemoryCloudInitSecretStore) GetSecret(_ context.Context, tenant, name string) (*corev1.Secret, error) {
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.secrets[tenant] != nil {
+		if sec, ok := m.secrets[tenant][name]; ok {
+			return sec.DeepCopy(), nil
+		}
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, name)
+}
+
 func (m *MemoryCloudInitSecretStore) ListCloudInitSecrets(_ context.Context, tenant string) ([]corev1.Secret, error) {
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]corev1.Secret, 0, len(m.secrets[tenant]))
@@ -108,16 +174,38 @@ func (m *MemoryCloudInitSecretStore) ListCloudInitSecrets(_ context.Context, ten
 	return out, nil
 }
 
-func (m *MemoryCloudInitSecretStore) DeleteSecret(_ context.Context, tenant, name string) error {
+func (m *MemoryCloudInitSecretStore) DeleteSecret(_ context.Context, tenant, name string, uid types.UID) error {
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.secrets[tenant] != nil {
-		delete(m.secrets[tenant], name)
+		if sec, ok := m.secrets[tenant][name]; ok {
+			if uid != "" && sec.UID != uid {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, name, fmt.Errorf("UID mismatch %q != %q", sec.UID, uid))
+			}
+			delete(m.secrets[tenant], name)
+		}
 	}
 	return nil
 }
 
-func (m *MemoryCloudInitSecretStore) GetSecret(tenant, name string) (*corev1.Secret, bool) {
+func (m *MemoryCloudInitSecretStore) PutRawSecretForTest(tenant string, sec *corev1.Secret) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.secrets[tenant] == nil {
+		m.secrets[tenant] = make(map[string]*corev1.Secret)
+	}
+	copied := sec.DeepCopy()
+	if copied.UID == "" {
+		m.nextUID++
+		copied.UID = types.UID(fmt.Sprintf("uid-%d", m.nextUID))
+	}
+	m.secrets[tenant][sec.Name] = copied
+}
+
+func (m *MemoryCloudInitSecretStore) LookupSecret(tenant, name string) (*corev1.Secret, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.secrets[tenant] == nil {
@@ -131,12 +219,14 @@ func (m *MemoryCloudInitSecretStore) GetSecret(tenant, name string) (*corev1.Sec
 }
 
 type CloudInitManager struct {
-	mu       sync.Mutex
-	store    CloudInitSecretStore
-	seqByVM  map[string]uint64
-	inFlight map[string]bool
-	liveRefs map[string]map[string]struct{}
-	observer CloudInitObserver
+	mu                   sync.Mutex
+	store                CloudInitSecretStore
+	seqByVM              map[string]uint64
+	inFlight             map[string]int
+	liveRefs             map[string]map[string]struct{}
+	liveSynced           bool
+	beforeVerifyDeleteFn func(tenant, secretName string)
+	observer             CloudInitObserver
 }
 
 func NewCloudInitManager(store CloudInitSecretStore) *CloudInitManager {
@@ -144,11 +234,30 @@ func NewCloudInitManager(store CloudInitSecretStore) *CloudInitManager {
 		store = NewMemoryCloudInitSecretStore()
 	}
 	return &CloudInitManager{
-		store:    store,
-		seqByVM:  make(map[string]uint64),
-		inFlight: make(map[string]bool),
-		liveRefs: make(map[string]map[string]struct{}),
+		store:      store,
+		seqByVM:    make(map[string]uint64),
+		inFlight:   make(map[string]int),
+		liveRefs:   make(map[string]map[string]struct{}),
+		liveSynced: true,
 	}
+}
+
+func (m *CloudInitManager) SetLiveSynced(synced bool) {
+	m.mu.Lock()
+	m.liveSynced = synced
+	m.mu.Unlock()
+}
+
+func (m *CloudInitManager) IsLiveSynced() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.liveSynced
+}
+
+func (m *CloudInitManager) SetBeforeVerifyDeleteHookForTest(fn func(tenant, secretName string)) {
+	m.mu.Lock()
+	m.beforeVerifyDeleteFn = fn
+	m.mu.Unlock()
 }
 
 func (m *CloudInitManager) SetObserver(obs CloudInitObserver) {
@@ -199,6 +308,9 @@ func (m *CloudInitManager) PrepareSecret(
 ) (*arkv1.CloudInitReference, func(committed bool), error) {
 	if !HasCloudInitCredentials(in) {
 		return nil, func(bool) {}, nil
+	}
+	if isForbiddenCloudInitTenant(tenant) {
+		return nil, nil, fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
 	}
 	username := strings.TrimSpace(in.Username)
 	if username == "" {
@@ -272,7 +384,7 @@ func (m *CloudInitManager) PrepareSecret(
 	secretName := fmt.Sprintf("%s-cloudinit-v%d-%s", vmName, nextSeq, shortHash)
 	inFlightKey := tenant + "/" + secretName
 	if !dryRun {
-		m.inFlight[inFlightKey] = true
+		m.inFlight[inFlightKey]++
 	}
 	obs := m.observer
 	m.mu.Unlock()
@@ -310,7 +422,11 @@ func (m *CloudInitManager) PrepareSecret(
 
 	if err := m.store.CreateImmutableSecret(ctx, tenant, sec); err != nil {
 		m.mu.Lock()
-		delete(m.inFlight, inFlightKey)
+		if m.inFlight[inFlightKey] <= 1 {
+			delete(m.inFlight, inFlightKey)
+		} else {
+			m.inFlight[inFlightKey]--
+		}
 		m.mu.Unlock()
 		return nil, nil, fmt.Errorf("create immutable cloud-init Secret %s/%s: %w", tenant, secretName, err)
 	}
@@ -318,22 +434,78 @@ func (m *CloudInitManager) PrepareSecret(
 		obs.OnPrepareCloudInitSecret(vmName, secretName)
 	}
 
-	released := false
+	var relOnce sync.Once
 	releaseFn := func(committed bool) {
-		m.mu.Lock()
-		if released {
+		relOnce.Do(func() {
+			m.mu.Lock()
+			if m.inFlight[inFlightKey] <= 1 {
+				delete(m.inFlight, inFlightKey)
+			} else {
+				m.inFlight[inFlightKey]--
+			}
+			curObs := m.observer
 			m.mu.Unlock()
-			return
-		}
-		released = true
-		delete(m.inFlight, inFlightKey)
-		curObs := m.observer
-		m.mu.Unlock()
-		if !committed && curObs != nil {
-			curObs.OnFailCloudInitCommit(vmName, secretName)
-		}
+			if !committed && curObs != nil {
+				curObs.OnFailCloudInitCommit(vmName, secretName)
+			}
+		})
 	}
 	return ref, releaseFn, nil
+}
+
+func (m *CloudInitManager) VerifyExistingSecret(ctx context.Context, tenant, vmName, secretName string) error {
+	trimmedName := strings.TrimSpace(secretName)
+	if trimmedName == "" {
+		return nil
+	}
+	if isForbiddenCloudInitTenant(tenant) {
+		return fmt.Errorf("%w: tenant %q is forbidden for cloud-init secrets", ErrCloudInitSystemNamespaceForbidden, tenant)
+	}
+	sec, err := m.store.GetSecret(ctx, tenant, trimmedName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: cloud-init Secret %s/%s does not exist", ErrCloudInitSecretNotFound, tenant, trimmedName)
+		}
+		return err
+	}
+	if sec == nil || sec.Immutable == nil || !*sec.Immutable ||
+		(sec.Namespace != "" && sec.Namespace != tenant) ||
+		len(sec.Data["userdata"]) == 0 ||
+		sec.Labels[LabelCloudInitSecret] != "true" ||
+		sec.Labels[LabelCloudInitWork] != strings.TrimSpace(vmName) {
+		return fmt.Errorf("%w: cloud-init Secret %s/%s is not an approved immutable secret for VM %s", ErrCloudInitSecretUnapproved, tenant, trimmedName, vmName)
+	}
+	return nil
+}
+
+func (m *CloudInitManager) VerifyAndReserveExistingSecret(ctx context.Context, tenant, vmName, secretName string) (func(), error) {
+	trimmedName := strings.TrimSpace(secretName)
+	if trimmedName == "" {
+		return func() {}, nil
+	}
+	inFlightKey := tenant + "/" + trimmedName
+	m.mu.Lock()
+	m.inFlight[inFlightKey]++
+	m.mu.Unlock()
+
+	release := func() {
+		m.mu.Lock()
+		if m.inFlight[inFlightKey] <= 1 {
+			delete(m.inFlight, inFlightKey)
+		} else {
+			m.inFlight[inFlightKey]--
+		}
+		m.mu.Unlock()
+	}
+
+	if err := m.VerifyExistingSecret(ctx, tenant, vmName, trimmedName); err != nil {
+		release()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(release)
+	}, nil
 }
 
 func (m *CloudInitManager) SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{}) {
@@ -350,25 +522,92 @@ func (m *CloudInitManager) SyncLiveSecretRefs(tenantRefs map[string]map[string]s
 	m.liveRefs = copied
 }
 
-func (m *CloudInitManager) GcUnreferencedSecrets(ctx context.Context, tenant string, gitSecretRefs map[string]struct{}) ([]string, error) {
+func (m *CloudInitManager) GcUnreferencedSecretsWithEngine(ctx context.Context, tenant string, engine *gitengine.Engine) ([]string, error) {
+	if engine == nil || isForbiddenCloudInitTenant(tenant) || !m.IsLiveSynced() {
+		return nil, nil
+	}
 	secrets, err := m.store.ListCloudInitSecrets(ctx, tenant)
 	if err != nil {
 		return nil, err
 	}
 	var deleted []string
 	for _, sec := range secrets {
+		m.mu.Lock()
+		hook := m.beforeVerifyDeleteFn
+		m.mu.Unlock()
+		if hook != nil {
+			hook(tenant, sec.Name)
+		}
+		var didDelete bool
+		snapErr := engine.WithTreeSnapshotLocked(func(_ string, latestFiles map[string][]byte) error {
+			gitSecrets := adapters.ExtractGitCloudInitSecretsByTenant(latestFiles)[tenant]
+			if _, inGit := gitSecrets[sec.Name]; inGit {
+				return nil
+			}
+			m.mu.Lock()
+			liveSynced := m.liveSynced
+			_, inLive := m.liveRefs[tenant][sec.Name]
+			pending := m.inFlight[tenant+"/"+sec.Name] > 0
+			obs := m.observer
+			m.mu.Unlock()
+			if !liveSynced || inLive || pending {
+				return nil
+			}
+			dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID)
+			if dErr != nil {
+				if apierrors.IsNotFound(dErr) || apierrors.IsConflict(dErr) {
+					return nil
+				}
+				return dErr
+			}
+			didDelete = true
+			if obs != nil {
+				obs.OnGcCloudInitSecret(sec.Labels[LabelCloudInitWork], sec.Name)
+			}
+			return nil
+		})
+		if snapErr != nil {
+			return deleted, snapErr
+		}
+		if didDelete {
+			deleted = append(deleted, sec.Name)
+		}
+	}
+	return deleted, nil
+}
+
+func (m *CloudInitManager) GcUnreferencedSecrets(ctx context.Context, tenant string, gitSecretRefs map[string]struct{}) ([]string, error) {
+	if isForbiddenCloudInitTenant(tenant) || !m.IsLiveSynced() {
+		return nil, nil
+	}
+	secrets, err := m.store.ListCloudInitSecrets(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	var deleted []string
+	for _, sec := range secrets {
+		m.mu.Lock()
+		hook := m.beforeVerifyDeleteFn
+		m.mu.Unlock()
+		if hook != nil {
+			hook(tenant, sec.Name)
+		}
 		if _, inGit := gitSecretRefs[sec.Name]; inGit {
 			continue
 		}
 		m.mu.Lock()
+		liveSynced := m.liveSynced
 		_, inLive := m.liveRefs[tenant][sec.Name]
-		_, pending := m.inFlight[tenant+"/"+sec.Name]
+		pending := m.inFlight[tenant+"/"+sec.Name] > 0
 		obs := m.observer
 		m.mu.Unlock()
-		if inLive || pending {
+		if !liveSynced || inLive || pending {
 			continue
 		}
-		if dErr := m.store.DeleteSecret(ctx, tenant, sec.Name); dErr != nil {
+		if dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID); dErr != nil {
+			if apierrors.IsNotFound(dErr) || apierrors.IsConflict(dErr) {
+				continue
+			}
 			return deleted, dErr
 		}
 		deleted = append(deleted, sec.Name)

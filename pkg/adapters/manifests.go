@@ -139,6 +139,8 @@ type ManifestDocument struct {
 	Metadata   ManifestMetadata  `yaml:"metadata"`
 	Spec       map[string]any    `yaml:"spec,omitempty"`
 	Data       map[string]string `yaml:"data,omitempty"`
+	RoleRef    map[string]any    `yaml:"roleRef,omitempty"`
+	Subjects   []map[string]any  `yaml:"subjects,omitempty"`
 	RawSpec    map[string]any    `yaml:"-"`
 }
 
@@ -296,13 +298,51 @@ func ParseManagedManifestPath(p string) (string, arkv1.ResourceKind, bool, bool)
 }
 
 func IsManagedTenantManifestPath(p string) bool {
-	return strings.HasSuffix(p, "/manifest.yaml") || strings.HasSuffix(p, "/namespace.yaml")
+	return strings.HasSuffix(p, "/manifest.yaml") ||
+		strings.HasSuffix(p, "/namespace.yaml") ||
+		strings.HasSuffix(p, "/cloudinit-rbac.yaml") ||
+		strings.HasSuffix(p, "/cdi-importer-deny-egress.yaml")
+}
+
+func parseSpecialTenantFile(p string) (string, string, bool) {
+	clean := path.Clean(strings.TrimPrefix(strings.TrimSpace(p), "/"))
+	parts := strings.Split(clean, "/")
+	if len(parts) == 3 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" {
+		switch parts[2] {
+		case "cloudinit-rbac.yaml", "cdi-importer-deny-egress.yaml":
+			return NormalizeTenant(parts[1]), parts[2], true
+		}
+	}
+	return "", "", false
 }
 
 func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error) {
 	doc, err := ParseManifest(raw)
 	if err != nil {
 		return nil, "", fmt.Errorf("%s: %w", p, err)
+	}
+	if specialTenant, specialFile, isSpecial := parseSpecialTenantFile(p); isSpecial {
+		switch specialFile {
+		case "cloudinit-rbac.yaml":
+			if doc.Kind != "RoleBinding" || doc.Metadata.Name != "ark-cloudinit-secret-manager" || NormalizeTenant(doc.Metadata.Namespace) != specialTenant {
+				return nil, "", fmt.Errorf("%s: invalid cloudinit-rbac RoleBinding metadata", p)
+			}
+			if stringVal(doc.RoleRef, "kind") != "ClusterRole" || stringVal(doc.RoleRef, "name") != "ark-cloudinit-secret-manager" {
+				return nil, "", fmt.Errorf("%s: cloudinit-rbac must reference ClusterRole/ark-cloudinit-secret-manager", p)
+			}
+			if len(doc.Subjects) != 1 || stringVal(doc.Subjects[0], "kind") != "ServiceAccount" || stringVal(doc.Subjects[0], "name") != "ark-control-plane" || stringVal(doc.Subjects[0], "namespace") != "ark-system" {
+				return nil, "", fmt.Errorf("%s: cloudinit-rbac must bind only ServiceAccount ark-system/ark-control-plane", p)
+			}
+		case "cdi-importer-deny-egress.yaml":
+			if doc.Kind != "NetworkPolicy" || doc.Metadata.Name != "ark-cdi-importer-deny-egress" || NormalizeTenant(doc.Metadata.Namespace) != specialTenant {
+				return nil, "", fmt.Errorf("%s: invalid cdi-importer-deny-egress NetworkPolicy metadata", p)
+			}
+		}
+		tenant, rErr := doc.ResolveOwnedTenant(specialTenant)
+		if rErr != nil {
+			return nil, "", fmt.Errorf("%s: %w", p, rErr)
+		}
+		return doc, tenant, nil
 	}
 	pathTenant, pathKind, isNamespace, ok := ParseManagedManifestPath(p)
 	if !ok {
@@ -585,6 +625,77 @@ func NamespaceManifestPath(tenant string) string {
 	return path.Join("tenants", NormalizeTenant(tenant), "namespace.yaml")
 }
 
+func TenantCloudInitRBACPath(tenant string) string {
+	return path.Join("tenants", NormalizeTenant(tenant), "cloudinit-rbac.yaml")
+}
+
+func TenantCDIImporterDenyEgressPath(tenant string) string {
+	return path.Join("tenants", NormalizeTenant(tenant), "cdi-importer-deny-egress.yaml")
+}
+
+func BuildTenantCloudInitRoleBindingYAML(tenant string) ([]byte, error) {
+	ns := NormalizeTenant(tenant)
+	doc := ManifestDocument{
+		APIVersion: "rbac.authorization.k8s.io/v1",
+		Kind:       "RoleBinding",
+		Metadata: ManifestMetadata{
+			Name:      "ark-cloudinit-secret-manager",
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+				"ark.cloud/tenant":             ns,
+			},
+			Annotations: map[string]string{
+				"ark.cloud/tenant":                  ns,
+				"kustomize.toolkit.fluxcd.io/prune": "disabled",
+			},
+		},
+		RoleRef: map[string]any{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "ark-cloudinit-secret-manager",
+		},
+		Subjects: []map[string]any{
+			{
+				"kind":      "ServiceAccount",
+				"name":      "ark-control-plane",
+				"namespace": "ark-system",
+			},
+		},
+	}
+	return yaml.Marshal(doc)
+}
+
+func BuildTenantCDIImporterDenyEgressYAML(tenant string) ([]byte, error) {
+	ns := NormalizeTenant(tenant)
+	doc := ManifestDocument{
+		APIVersion: "networking.k8s.io/v1",
+		Kind:       "NetworkPolicy",
+		Metadata: ManifestMetadata{
+			Name:      "ark-cdi-importer-deny-egress",
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+				"ark.cloud/tenant":             ns,
+			},
+			Annotations: map[string]string{
+				"ark.cloud/tenant":                  ns,
+				"kustomize.toolkit.fluxcd.io/prune": "disabled",
+			},
+		},
+		Spec: map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]any{
+					"cdi.kubevirt.io": "importer",
+				},
+			},
+			"policyTypes": []string{"Egress"},
+			"egress":      []any{},
+		},
+	}
+	return yaml.Marshal(doc)
+}
+
 func BuildNamespaceYAML(tenant string) ([]byte, error) {
 	ns := NormalizeTenant(tenant)
 	doc := ManifestDocument{
@@ -649,6 +760,42 @@ func HasPlaintextSecretInSpec(spec map[string]any) bool {
 		}
 	}
 	return false
+}
+
+func ExtractVMCloudInitSecretName(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	doc, err := ParseManifest(raw)
+	if err != nil || doc == nil || doc.Kind != "VirtualMachine" {
+		return ""
+	}
+	rawSpec := doc.RawSpec
+	if rawSpec == nil {
+		rawSpec = doc.Spec
+	}
+	for _, item := range nestedAnySlice(rawSpec, "template", "spec", "volumes") {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cin, ok := m["cloudInitNoCloud"].(map[string]any); ok {
+			if sr, ok := cin["secretRef"].(map[string]any); ok {
+				if name := strings.TrimSpace(stringVal(sr, "name")); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	if doc.Metadata.Annotations != nil {
+		if name := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/cloud-init-secret"]); name != "" {
+			return name
+		}
+	}
+	if ci, ok := rawSpec["cloud_init"].(map[string]any); ok {
+		return strings.TrimSpace(stringVal(ci, "secret_name"))
+	}
+	return ""
 }
 
 func ExtractGitCloudInitSecretsByTenant(files map[string][]byte) map[string]map[string]struct{} {

@@ -960,17 +960,54 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if cErr != nil {
 		return nil, cErr
 	}
+	var secretReleases []func()
 	rbCommitted := false
 	defer func() {
 		if !rbCommitted {
 			for _, fn := range cloneHandles {
 				fn(false)
 			}
+			for _, rel := range secretReleases {
+				rel()
+			}
 		}
 	}()
+	if s.cloudInitMgr != nil {
+		for p, raw := range targetFiles {
+			if !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, "/manifest.yaml") {
+				continue
+			}
+			doc, parseErr := adapters.ParseManifest(raw)
+			if parseErr != nil || doc == nil || doc.Kind != "VirtualMachine" {
+				continue
+			}
+			secName := adapters.ExtractVMCloudInitSecretName(raw)
+			if secName == "" {
+				continue
+			}
+			relSec, sErr := s.cloudInitMgr.VerifyAndReserveExistingSecret(ctx, doc.EffectiveTenant(), doc.Metadata.Name, secName)
+			if sErr != nil {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, sErr)
+			}
+			secretReleases = append(secretReleases, relSec)
+		}
+	}
 
 	id := auth.FromContext(ctx)
-	ev, rev, files, err := s.engine.RollbackToBefore(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId)
+	ev, rev, files, err := s.engine.RollbackToBeforeWithHook(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg.ActivityId, func(_ string, committedFiles map[string][]byte) {
+		if s.imageReg != nil {
+			s.imageReg.SyncGitReferencesAndRelease(committedFiles, cloneRes)
+		} else {
+			for _, fn := range cloneHandles {
+				fn(true)
+			}
+		}
+		cloneHandles = nil
+		for _, rel := range secretReleases {
+			rel()
+		}
+		secretReleases = nil
+	})
 	if errors.Is(err, gitengine.ErrActivityNotFound) {
 		return nil, connect.NewError(connect.CodeNotFound, err)
 	}
@@ -983,13 +1020,6 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if err := s.store.SyncFromGitTree(files, rev); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
-	if s.imageReg != nil {
-		s.imageReg.SyncGitReferencesAndRelease(files, cloneRes)
-	} else {
-		for _, fn := range cloneHandles {
-			fn(true)
-		}
-	}
 	rbCommitted = true
 	tenants := make(map[string]struct{})
 	for t := range adapters.ExtractGitCloudInitSecretsByTenant(preFiles) {
@@ -1001,7 +1031,7 @@ func (s *services) ExecuteRollback(ctx context.Context, req *connect.Request[ark
 	if ev != nil && strings.TrimSpace(ev.TenantId) != "" {
 		tenants[adapters.NormalizeTenant(ev.TenantId)] = struct{}{}
 	}
-	s.gcCloudInitForTenants(ctx, files, tenants)
+	s.gcCloudInitForTenants(ctx, tenants)
 	s.store.RecordActivity(ev)
 	rbPaths := make([]string, 0, len(files))
 	for p := range files {
@@ -1629,6 +1659,7 @@ func (s *services) applyTransactionCoreWithCloudInit(
 	var cloneHandles []func(bool)
 	var cloneReservations []images.CloneReservation
 	var secretHandles []func(bool)
+	var retainedSecretReleases []func()
 	var preGitFiles map[string][]byte
 	defer func() {
 		if !committed {
@@ -1642,14 +1673,14 @@ func (s *services) applyTransactionCoreWithCloudInit(
 					fn(false)
 				}
 			}
-			if len(secretHandles) > 0 {
-				cleanupFiles := preGitFiles
-				if s.engine != nil {
-					if curFiles, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
-						cleanupFiles = curFiles
-					}
+			for _, fn := range retainedSecretReleases {
+				if fn != nil {
+					fn()
 				}
-				s.gcCloudInitForTenants(context.Background(), cleanupFiles, affectedTenants)
+			}
+			if len(secretHandles) > 0 {
+				_ = preGitFiles
+				s.gcCloudInitForTenants(context.Background(), affectedTenants)
 			}
 			s.store.AbortBatchReservation(batchRes)
 		}
@@ -1863,6 +1894,25 @@ func (s *services) applyTransactionCoreWithCloudInit(
 
 				if ciMap, hasCI := ciRefByOpID[opCopy.OperationId]; hasCI && ciMap != nil {
 					specMap["cloud_init"] = ciMap
+				} else if opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && opCopy.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+					if rawCIMap, ok := specMap["cloud_init"].(map[string]any); ok {
+						if reqSec := strings.TrimSpace(strFromMap(rawCIMap, "secret_name")); reqSec != "" {
+							if opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
+								return nil, fmt.Errorf("%w: caller-supplied cloud_init.secret_name is forbidden on create", images.ErrCloudInitSecretUnapproved)
+							}
+							priorSec := adapters.ExtractVMCloudInitSecretName(priorYAML)
+							if priorSec == "" || priorSec != reqSec {
+								return nil, fmt.Errorf("%w: cloud_init.secret_name %q does not match prior manifest", images.ErrCloudInitSecretUnapproved, reqSec)
+							}
+							if s.cloudInitMgr != nil {
+								relSec, sErr := s.cloudInitMgr.VerifyAndReserveExistingSecret(ctx, tenant, opCopy.TargetName, reqSec)
+								if sErr != nil {
+									return nil, sErr
+								}
+								retainedSecretReleases = append(retainedSecretReleases, relSec)
+							}
+						}
+					}
 				}
 				if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
 					for _, k := range []string{"image_format", "image_source_type", "image_min_disk_gib"} {
@@ -1994,11 +2044,38 @@ func (s *services) applyTransactionCoreWithCloudInit(
 				Actions:        actions,
 				PendingBatchID: batchID,
 				PendingBatch:   rawPending,
+				OnCommitted: func(_ string, committedFiles map[string][]byte) {
+					if s.imageReg != nil {
+						s.imageReg.SyncGitReferencesAndRelease(committedFiles, cloneReservations)
+					} else {
+						for _, fn := range cloneHandles {
+							if fn != nil {
+								fn(true)
+							}
+						}
+					}
+					cloneHandles = nil
+					for _, fn := range secretHandles {
+						if fn != nil {
+							fn(true)
+						}
+					}
+					secretHandles = nil
+					for _, fn := range retainedSecretReleases {
+						if fn != nil {
+							fn()
+						}
+					}
+					retainedSecretReleases = nil
+				},
 			}, nil
 		},
 	)
 	if err != nil {
 		s.store.AbortBatchReservation(batchRes)
+		if errors.Is(err, images.ErrCloudInitSecretNotFound) || errors.Is(err, images.ErrCloudInitSecretUnapproved) || errors.Is(err, images.ErrCloudInitSystemNamespaceForbidden) {
+			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		if errors.Is(err, ErrWatchdogRequired) || errors.Is(err, ErrUnsettledDeletePending) || errors.Is(err, ErrUnsettledTransactionPending) {
 			return nil, false, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
@@ -2039,27 +2116,7 @@ func (s *services) applyTransactionCoreWithCloudInit(
 	for _, op := range mergedOps {
 		s.applyOpToStore(op, rev)
 	}
-	var postFiles map[string][]byte
-	if s.engine != nil {
-		postFiles, _ = s.engine.CurrentTreeFiles()
-	}
-	if s.imageReg != nil && postFiles != nil {
-		s.imageReg.SyncGitReferencesAndRelease(postFiles, cloneReservations)
-	} else {
-		for _, fn := range cloneHandles {
-			if fn != nil {
-				fn(true)
-			}
-		}
-	}
-	cloneHandles = nil
-	for _, fn := range secretHandles {
-		if fn != nil {
-			fn(true)
-		}
-	}
-	secretHandles = nil
-	s.gcCloudInitForTenants(ctx, postFiles, affectedTenants)
+	s.gcCloudInitForTenants(ctx, affectedTenants)
 	committed = true
 
 	if s.stagedObserver != nil {
@@ -2723,27 +2780,50 @@ func maybePrependNamespaceOp(
 	if adapters.IsAutoManagedNamespaceExcluded(tenant) {
 		return nil
 	}
-	if approvedNS != nil && !approvedNS[tenant] {
-		return nil
-	}
 	if store != nil && store.IsExternalNamespace(tenant) {
 		return nil
 	}
 	nsPath := adapters.NamespaceManifestPath(tenant)
-	if emittedNS[nsPath] {
+	_, nsInGit := currentFiles[nsPath]
+	managedApproved := approvedNS == nil || approvedNS[tenant]
+	if !managedApproved && !nsInGit {
 		return nil
 	}
-	if _, exists := currentFiles[nsPath]; exists {
+	if !emittedNS[nsPath] {
 		emittedNS[nsPath] = true
-		return nil
+		if !nsInGit {
+			nsBytes, err := adapters.BuildNamespaceYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
+			*committedPaths = append([]string{nsPath}, *committedPaths...)
+		}
 	}
-	nsBytes, err := adapters.BuildNamespaceYAML(tenant)
-	if err != nil {
-		return err
+	rbacPath := adapters.TenantCloudInitRBACPath(tenant)
+	if !emittedNS[rbacPath] {
+		emittedNS[rbacPath] = true
+		if _, exists := currentFiles[rbacPath]; !exists {
+			rbacBytes, err := adapters.BuildTenantCloudInitRoleBindingYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append(*bundleOps, gitengine.BundleOp{Path: rbacPath, Content: rbacBytes})
+			*committedPaths = append(*committedPaths, rbacPath)
+		}
 	}
-	emittedNS[nsPath] = true
-	*bundleOps = append([]gitengine.BundleOp{{Path: nsPath, Content: nsBytes}}, *bundleOps...)
-	*committedPaths = append([]string{nsPath}, *committedPaths...)
+	netPolPath := adapters.TenantCDIImporterDenyEgressPath(tenant)
+	if !emittedNS[netPolPath] {
+		emittedNS[netPolPath] = true
+		if _, exists := currentFiles[netPolPath]; !exists {
+			netPolBytes, err := adapters.BuildTenantCDIImporterDenyEgressYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append(*bundleOps, gitengine.BundleOp{Path: netPolPath, Content: netPolBytes})
+			*committedPaths = append(*committedPaths, netPolPath)
+		}
+	}
 	return nil
 }
 

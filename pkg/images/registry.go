@@ -34,6 +34,7 @@ var (
 	ErrImageNotReady          = errors.New("IMAGE_NOT_READY")
 	ErrImageInUse             = errors.New("IMAGE_IN_USE")
 	ErrImageRegistryRecovery  = errors.New("IMAGE_REGISTRY_RECOVERING")
+	ErrImageWatchOverflow     = errors.New("WATCH_STREAM_OVERFLOW")
 	ErrUploadSessionInvalid   = errors.New("UPLOAD_SESSION_INVALID")
 	ErrUploadSessionExpired   = errors.New("UPLOAD_SESSION_EXPIRED")
 	ErrChunkSequenceMismatch  = errors.New("CHUNK_SEQUENCE_MISMATCH")
@@ -67,20 +68,22 @@ type TraceObserver interface {
 }
 
 type RegistryOptions struct {
-	Backend           Backend
-	StartRecovering   bool
-	MaxUploadSlots    int
-	MaxPvcGiB         uint64
-	MaxUploadBytes    uint64
-	UploadIdleTimeout time.Duration
-	SSRFPolicy        SSRFPolicy
-	PoolExists        func(pool string) bool
-	DefaultPool       func() string
-	Now               func() time.Time
-	Observer          TraceObserver
+	Backend            Backend
+	StartRecovering    bool
+	MaxUploadSlots     int
+	MaxPvcGiB          uint64
+	MaxUploadBytes     uint64
+	UploadIdleTimeout  time.Duration
+	UploadReadyTimeout time.Duration
+	SSRFPolicy         SSRFPolicy
+	PoolExists         func(pool string) bool
+	DefaultPool        func() string
+	Now                func() time.Time
+	Observer           TraceObserver
 }
 
 type CloneReservation struct {
+	ID      uint64
 	ImageID string
 	Tenant  string
 	VMName  string
@@ -103,7 +106,11 @@ type uploadSession struct {
 	headerValidated bool
 	slotAcquired    bool
 	streamOpened    bool
+	writeInFlight   bool
+	cancelCh        chan struct{}
+	cancelOnce      sync.Once
 	streamCancel    context.CancelFunc
+	pipeReader      *io.PipeReader
 	pipeWriter      *io.PipeWriter
 	streamDone      chan error
 	hasher          hash.Hash
@@ -111,26 +118,31 @@ type uploadSession struct {
 }
 
 type Registry struct {
-	mu                sync.Mutex
-	backend           Backend
-	images            map[string]*arkv1.CatalogImage
-	uploads           map[string]*uploadSession
-	uploadSem         chan struct{}
-	watchers          map[uint64]chan *arkv1.WatchImagesResponse
-	nextWatchID       uint64
-	recovering        bool
-	cloneReservations map[string]map[string]struct{}
-	gitRefs           map[string]map[string]struct{}
-	liveRefs          map[string]map[string]struct{}
-	maxUploadSlots    int
-	maxPvcGiB         uint64
-	maxUploadBytes    uint64
-	uploadIdleTimeout time.Duration
-	ssrfPolicy        SSRFPolicy
-	poolExists        func(string) bool
-	defaultPool       func() string
-	now               func() time.Time
-	observer          TraceObserver
+	mu                 sync.Mutex
+	backend            Backend
+	images             map[string]*arkv1.CatalogImage
+	uploads            map[string]*uploadSession
+	activeImports      map[string]bool
+	uploadSem          chan struct{}
+	watchers           map[uint64]chan *arkv1.WatchImagesResponse
+	nextWatchID        uint64
+	recovering         bool
+	gitSynced          bool
+	liveSynced         bool
+	nextReservationID  uint64
+	cloneReservations  map[string]map[uint64]string
+	gitRefs            map[string]map[string]struct{}
+	liveRefs           map[string]map[string]struct{}
+	maxUploadSlots     int
+	maxPvcGiB          uint64
+	maxUploadBytes     uint64
+	uploadIdleTimeout  time.Duration
+	uploadReadyTimeout time.Duration
+	ssrfPolicy         SSRFPolicy
+	poolExists         func(string) bool
+	defaultPool        func() string
+	now                func() time.Time
+	observer           TraceObserver
 }
 
 func NewRegistry(opts RegistryOptions) *Registry {
@@ -154,29 +166,40 @@ func NewRegistry(opts RegistryOptions) *Registry {
 	if idle <= 0 {
 		idle = DefaultUploadIdleTimeout
 	}
+	readyTimeout := opts.UploadReadyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = DefaultUploadReadyTimeout
+	}
+	if kb, ok := backend.(*K8sBackend); ok && opts.UploadReadyTimeout > 0 {
+		kb.SetUploadReadyTimeout(opts.UploadReadyTimeout)
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Registry{
-		backend:           backend,
-		images:            make(map[string]*arkv1.CatalogImage),
-		uploads:           make(map[string]*uploadSession),
-		uploadSem:         make(chan struct{}, slots),
-		watchers:          make(map[uint64]chan *arkv1.WatchImagesResponse),
-		recovering:        opts.StartRecovering,
-		cloneReservations: make(map[string]map[string]struct{}),
-		gitRefs:           make(map[string]map[string]struct{}),
-		liveRefs:          make(map[string]map[string]struct{}),
-		maxUploadSlots:    slots,
-		maxPvcGiB:         maxPvc,
-		maxUploadBytes:    maxUp,
-		uploadIdleTimeout: idle,
-		ssrfPolicy:        opts.SSRFPolicy,
-		poolExists:        opts.PoolExists,
-		defaultPool:       opts.DefaultPool,
-		now:               nowFn,
-		observer:          opts.Observer,
+		backend:            backend,
+		images:             make(map[string]*arkv1.CatalogImage),
+		uploads:            make(map[string]*uploadSession),
+		activeImports:      make(map[string]bool),
+		uploadSem:          make(chan struct{}, slots),
+		watchers:           make(map[uint64]chan *arkv1.WatchImagesResponse),
+		recovering:         opts.StartRecovering,
+		gitSynced:          !opts.StartRecovering,
+		liveSynced:         !opts.StartRecovering,
+		cloneReservations:  make(map[string]map[uint64]string),
+		gitRefs:            make(map[string]map[string]struct{}),
+		liveRefs:           make(map[string]map[string]struct{}),
+		maxUploadSlots:     slots,
+		maxPvcGiB:          maxPvc,
+		maxUploadBytes:     maxUp,
+		uploadIdleTimeout:  idle,
+		uploadReadyTimeout: readyTimeout,
+		ssrfPolicy:         opts.SSRFPolicy,
+		poolExists:         opts.PoolExists,
+		defaultPool:        opts.DefaultPool,
+		now:                nowFn,
+		observer:           opts.Observer,
 	}
 }
 
@@ -193,13 +216,26 @@ func (r *Registry) SetObserver(obs TraceObserver) {
 func (r *Registry) BeginRestartRecovery() {
 	r.mu.Lock()
 	r.recovering = true
-	r.cloneReservations = make(map[string]map[string]struct{})
-	r.recomputeActiveClonesLocked()
+	r.cloneReservations = make(map[string]map[uint64]string)
+	changed := r.recomputeActiveClonesLocked()
 	obs := r.observer
 	r.mu.Unlock()
+	r.publishWatchList(changed)
 	if obs != nil {
 		obs.OnRestartControlPlane()
 	}
+}
+
+func (r *Registry) SetLiveSynced(synced bool) {
+	r.mu.Lock()
+	r.liveSynced = synced
+	r.mu.Unlock()
+}
+
+func (r *Registry) MarkGitUnsynced() {
+	r.mu.Lock()
+	r.gitSynced = false
+	r.mu.Unlock()
 }
 
 func (r *Registry) CompleteRestartRecovery() {
@@ -215,18 +251,21 @@ func (r *Registry) CompleteRestartRecovery() {
 func (r *Registry) IsRecovering() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.recovering
+	return r.recovering || !r.gitSynced || !r.liveSynced
 }
 
 func (r *Registry) SyncGitReferencesFromEngine(engine *gitengine.Engine) error {
 	if engine == nil {
 		return nil
 	}
-	files, err := engine.CurrentTreeFiles()
+	err := engine.WithTreeSnapshotLocked(func(_ string, files map[string][]byte) error {
+		r.SyncGitReferences(files)
+		return nil
+	})
 	if err != nil {
+		r.MarkGitUnsynced()
 		return err
 	}
-	r.SyncGitReferences(files)
 	return nil
 }
 
@@ -234,29 +273,43 @@ func (r *Registry) SyncGitReferences(files map[string][]byte) {
 	refs := ExtractGitImageReferences(files)
 	r.mu.Lock()
 	r.gitRefs = refs
-	r.recomputeActiveClonesLocked()
+	r.gitSynced = true
+	changed := r.recomputeActiveClonesLocked()
 	r.mu.Unlock()
+	r.publishWatchList(changed)
 }
 
 func (r *Registry) SyncGitReferencesAndRelease(files map[string][]byte, reservations []CloneReservation) {
 	refs := ExtractGitImageReferences(files)
 	r.mu.Lock()
 	r.gitRefs = refs
+	r.gitSynced = true
 	for _, res := range reservations {
 		imgID := strings.TrimSpace(res.ImageID)
 		if imgID == "" {
 			continue
 		}
-		ownerKey := adapters.NormalizeTenant(res.Tenant) + "/" + strings.TrimSpace(res.VMName)
-		if m := r.cloneReservations[imgID]; m != nil {
-			delete(m, ownerKey)
-			if len(m) == 0 {
-				delete(r.cloneReservations, imgID)
+		m := r.cloneReservations[imgID]
+		if m == nil {
+			continue
+		}
+		if res.ID != 0 {
+			delete(m, res.ID)
+		} else {
+			ownerKey := adapters.NormalizeTenant(res.Tenant) + "/" + strings.TrimSpace(res.VMName)
+			for rid, owner := range m {
+				if owner == ownerKey {
+					delete(m, rid)
+				}
 			}
 		}
+		if len(m) == 0 {
+			delete(r.cloneReservations, imgID)
+		}
 	}
-	r.recomputeActiveClonesLocked()
+	changed := r.recomputeActiveClonesLocked()
 	r.mu.Unlock()
+	r.publishWatchList(changed)
 }
 
 func (r *Registry) SyncLiveReferences(refs map[string]map[string]struct{}) {
@@ -270,8 +323,9 @@ func (r *Registry) SyncLiveReferences(refs map[string]map[string]struct{}) {
 	}
 	r.mu.Lock()
 	r.liveRefs = copied
-	r.recomputeActiveClonesLocked()
+	changed := r.recomputeActiveClonesLocked()
 	r.mu.Unlock()
+	r.publishWatchList(changed)
 }
 
 func ExtractGitImageReferences(files map[string][]byte) map[string]map[string]struct{} {
@@ -338,10 +392,11 @@ func ExtractImageIDsFromManifest(doc *adapters.ManifestDocument) []string {
 	return out
 }
 
-func (r *Registry) recomputeActiveClonesLocked() {
+func (r *Registry) recomputeActiveClonesLocked() []*arkv1.CatalogImage {
+	var changed []*arkv1.CatalogImage
 	for id, img := range r.images {
 		union := make(map[string]struct{})
-		for owner := range r.cloneReservations[id] {
+		for _, owner := range r.cloneReservations[id] {
 			union[owner] = struct{}{}
 		}
 		for owner := range r.gitRefs[id] {
@@ -350,7 +405,18 @@ func (r *Registry) recomputeActiveClonesLocked() {
 		for owner := range r.liveRefs[id] {
 			union[owner] = struct{}{}
 		}
-		img.ActiveClones = uint32(len(union))
+		nextCount := uint32(len(union))
+		if img.ActiveClones != nextCount {
+			img.ActiveClones = nextCount
+			changed = append(changed, proto.Clone(img).(*arkv1.CatalogImage))
+		}
+	}
+	return changed
+}
+
+func (r *Registry) publishWatchList(items []*arkv1.CatalogImage) {
+	for _, item := range items {
+		r.publishWatchLockedOut(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, item, "")
 	}
 }
 
@@ -370,20 +436,14 @@ func (r *Registry) UpsertObservedImage(img *arkv1.CatalogImage) {
 	}
 	r.mu.Lock()
 	cloned := proto.Clone(img).(*arkv1.CatalogImage)
+	if r.uploads[cloned.Id] != nil || r.activeImports[cloned.Id] {
+		r.mu.Unlock()
+		return
+	}
 	if existing, ok := r.images[cloned.Id]; ok {
-		if existing.Status == arkv1.ImageStatus_IMAGE_STATUS_UPLOADING ||
-			existing.Status == arkv1.ImageStatus_IMAGE_STATUS_PENDING_UPLOAD ||
-			existing.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+		if existing.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
 			r.mu.Unlock()
 			return
-		}
-		if existing.Status == arkv1.ImageStatus_IMAGE_STATUS_IMPORTING && cloned.Status == arkv1.ImageStatus_IMAGE_STATUS_IMPORTING {
-			if cloned.ProgressPct == 0 {
-				cloned.ProgressPct = existing.ProgressPct
-			}
-			if cloned.StatusMessage == "" {
-				cloned.StatusMessage = existing.StatusMessage
-			}
 		}
 		if cloned.Name == "" {
 			cloned.Name = existing.Name
@@ -435,7 +495,7 @@ func (r *Registry) RemoveObservedImage(id string) {
 		return
 	}
 	r.mu.Lock()
-	if _, ok := r.uploads[trimmed]; ok {
+	if _, ok := r.uploads[trimmed]; ok || r.activeImports[trimmed] {
 		r.mu.Unlock()
 		return
 	}
@@ -449,9 +509,13 @@ func (r *Registry) RemoveObservedImage(id string) {
 }
 
 func (r *Registry) ListImages(statusFilter arkv1.ImageStatus, formatFilter arkv1.ImageFormat, query string) []*arkv1.CatalogImage {
-	q := strings.ToLower(strings.TrimSpace(query))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.listImagesLocked(statusFilter, formatFilter, query)
+}
+
+func (r *Registry) listImagesLocked(statusFilter arkv1.ImageStatus, formatFilter arkv1.ImageFormat, query string) []*arkv1.CatalogImage {
+	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]*arkv1.CatalogImage, 0, len(r.images))
 	for _, img := range r.images {
 		if statusFilter != arkv1.ImageStatus_IMAGE_STATUS_UNSPECIFIED && img.Status != statusFilter {
@@ -473,53 +537,82 @@ func (r *Registry) ListImages(statusFilter arkv1.ImageStatus, formatFilter arkv1
 	return out
 }
 
-func (r *Registry) ReserveClone(imageID, tenant, vmName string) (func(committed bool), error) {
+func (r *Registry) ReserveClone(imageID, tenant, vmName string) (CloneReservation, func(committed bool), error) {
 	trimmedID := strings.TrimSpace(imageID)
 	if trimmedID == "" {
-		return func(bool) {}, nil
+		return CloneReservation{}, func(bool) {}, nil
 	}
-	ownerKey := adapters.NormalizeTenant(tenant) + "/" + strings.TrimSpace(vmName)
+	normTenant := adapters.NormalizeTenant(tenant)
+	trimmedVM := strings.TrimSpace(vmName)
+	ownerKey := normTenant + "/" + trimmedVM
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.recovering {
-		return nil, fmt.Errorf("%w: image registry is recovering state", ErrImageRegistryRecovery)
+	if r.recovering || !r.gitSynced || !r.liveSynced {
+		r.mu.Unlock()
+		return CloneReservation{}, nil, fmt.Errorf("%w: image registry is recovering state", ErrImageRegistryRecovery)
 	}
 	img, ok := r.images[trimmedID]
 	if !ok {
-		return nil, fmt.Errorf("%w: image %s not found", ErrImageNotFound, trimmedID)
+		r.mu.Unlock()
+		return CloneReservation{}, nil, fmt.Errorf("%w: image %s not found", ErrImageNotFound, trimmedID)
 	}
 	if img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
-		return nil, fmt.Errorf("%w: image %s is in status %s", ErrImageNotReady, trimmedID, img.Status.String())
+		r.mu.Unlock()
+		return CloneReservation{}, nil, fmt.Errorf("%w: image %s is in status %s", ErrImageNotReady, trimmedID, img.Status.String())
 	}
 	_, alreadyInGit := r.gitRefs[trimmedID][ownerKey]
-	if r.cloneReservations[trimmedID] == nil {
-		r.cloneReservations[trimmedID] = make(map[string]struct{})
+	alreadyReserved := false
+	for _, owner := range r.cloneReservations[trimmedID] {
+		if owner == ownerKey {
+			alreadyReserved = true
+			break
+		}
 	}
-	r.cloneReservations[trimmedID][ownerKey] = struct{}{}
-	r.recomputeActiveClonesLocked()
+	r.nextReservationID++
+	resID := r.nextReservationID
+	if r.cloneReservations[trimmedID] == nil {
+		r.cloneReservations[trimmedID] = make(map[uint64]string)
+	}
+	r.cloneReservations[trimmedID][resID] = ownerKey
+	changed := r.recomputeActiveClonesLocked()
 	obs := r.observer
-	if obs != nil && !alreadyInGit {
+	r.mu.Unlock()
+
+	r.publishWatchList(changed)
+	if obs != nil && !alreadyInGit && !alreadyReserved {
 		obs.OnReserveClone(vmName, trimmedID)
 	}
 
-	released := false
-	return func(committed bool) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if released {
-			return
-		}
-		released = true
-		if m := r.cloneReservations[trimmedID]; m != nil {
-			delete(m, ownerKey)
-			if len(m) == 0 {
-				delete(r.cloneReservations, trimmedID)
+	res := CloneReservation{
+		ID:      resID,
+		ImageID: trimmedID,
+		Tenant:  normTenant,
+		VMName:  trimmedVM,
+	}
+	var releaseOnce sync.Once
+	return res, func(committed bool) {
+		releaseOnce.Do(func() {
+			r.mu.Lock()
+			stillReservedBySameOwner := false
+			if m := r.cloneReservations[trimmedID]; m != nil {
+				delete(m, resID)
+				for _, owner := range m {
+					if owner == ownerKey {
+						stillReservedBySameOwner = true
+						break
+					}
+				}
+				if len(m) == 0 {
+					delete(r.cloneReservations, trimmedID)
+				}
 			}
-		}
-		r.recomputeActiveClonesLocked()
-		if !committed && !alreadyInGit && r.observer != nil {
-			r.observer.OnAbortCloneReservation(vmName)
-		}
+			relChanged := r.recomputeActiveClonesLocked()
+			relObs := r.observer
+			r.mu.Unlock()
+			r.publishWatchList(relChanged)
+			if !committed && !alreadyInGit && !stillReservedBySameOwner && relObs != nil {
+				relObs.OnAbortCloneReservation(vmName)
+			}
+		})
 	}, nil
 }
 
@@ -573,7 +666,7 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 		return fmt.Errorf("%w: image id is required", ErrImageNotFound)
 	}
 	r.mu.Lock()
-	if r.recovering {
+	if r.recovering || !r.gitSynced || !r.liveSynced {
 		r.mu.Unlock()
 		return fmt.Errorf("%w: image registry recovery is still in progress", ErrImageRegistryRecovery)
 	}
@@ -582,9 +675,9 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 		r.mu.Unlock()
 		return fmt.Errorf("%w: image %s not found", ErrImageNotFound, trimmedID)
 	}
-	if _, uploading := r.uploads[trimmedID]; uploading {
+	if _, uploading := r.uploads[trimmedID]; uploading || r.activeImports[trimmedID] {
 		r.mu.Unlock()
-		return fmt.Errorf("%w: image %s has an active upload session", ErrImageInUse, trimmedID)
+		return fmt.Errorf("%w: image %s has an active upload or import session", ErrImageInUse, trimmedID)
 	}
 	if img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY &&
 		img.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED &&
@@ -625,11 +718,17 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 }
 
 func (r *Registry) WatchImages(ctx context.Context) <-chan *arkv1.WatchImagesResponse {
+	ch, _ := r.SubscribeAndSnapshot(ctx)
+	return ch
+}
+
+func (r *Registry) SubscribeAndSnapshot(ctx context.Context) (<-chan *arkv1.WatchImagesResponse, []*arkv1.CatalogImage) {
 	ch := make(chan *arkv1.WatchImagesResponse, 64)
 	r.mu.Lock()
 	r.nextWatchID++
 	id := r.nextWatchID
 	r.watchers[id] = ch
+	snapshot := r.listImagesLocked(arkv1.ImageStatus_IMAGE_STATUS_UNSPECIFIED, arkv1.ImageFormat_IMAGE_FORMAT_UNSPECIFIED, "")
 	r.mu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -640,7 +739,7 @@ func (r *Registry) WatchImages(ctx context.Context) <-chan *arkv1.WatchImagesRes
 		}
 		r.mu.Unlock()
 	}()
-	return ch
+	return ch, snapshot
 }
 
 func (r *Registry) publishWatchLockedOut(evType arkv1.WatchEventType, img *arkv1.CatalogImage, deletedID string) {
@@ -653,10 +752,12 @@ func (r *Registry) publishWatchLockedOut(evType arkv1.WatchEventType, img *arkv1
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, ch := range r.watchers {
+	for id, ch := range r.watchers {
 		select {
 		case ch <- msg:
 		default:
+			delete(r.watchers, id)
+			close(ch)
 		}
 	}
 }

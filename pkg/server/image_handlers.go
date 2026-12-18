@@ -186,8 +186,7 @@ func (s *services) WatchImages(
 	if s.imageReg == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("image registry unavailable"))
 	}
-	ch := s.imageReg.WatchImages(ctx)
-	snapshot := s.imageReg.ListImages(arkv1.ImageStatus_IMAGE_STATUS_UNSPECIFIED, arkv1.ImageFormat_IMAGE_FORMAT_UNSPECIFIED, "")
+	ch, snapshot := s.imageReg.SubscribeAndSnapshot(ctx)
 	for _, img := range snapshot {
 		if err := stream.Send(&arkv1.WatchImagesResponse{
 			EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
@@ -196,13 +195,21 @@ func (s *services) WatchImages(
 			return err
 		}
 	}
+	if err := stream.Send(&arkv1.WatchImagesResponse{
+		EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
+	}); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case msg, ok := <-ch:
 			if !ok {
-				return nil
+				if ctx.Err() != nil {
+					return nil
+				}
+				return connect.NewError(connect.CodeAborted, images.ErrImageWatchOverflow)
 			}
 			if err := stream.Send(msg); err != nil {
 				return err
@@ -304,7 +311,7 @@ func imageConnectError(err error) error {
 		errors.Is(err, images.ErrStoragePoolNotFound):
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	default:
-		return connect.NewError(connect.CodeInvalidArgument, err)
+		return connect.NewError(connect.CodeInvalidArgument, images.SanitizePublicError(err))
 	}
 }
 
@@ -363,17 +370,13 @@ func (s *services) enrichAndPrepareTransactionOps(
 		}
 		tenant := adapters.NormalizeTenant(opClone.TenantId)
 		if reserveClones {
-			rel, rErr := s.imageReg.ReserveClone(imgID, tenant, opClone.TargetName)
+			res, rel, rErr := s.imageReg.ReserveClone(imgID, tenant, opClone.TargetName)
 			if rErr != nil {
 				releaseAll(false)
 				return nil, nil, nil, imageConnectError(rErr)
 			}
 			handles = append(handles, rel)
-			reservations = append(reservations, images.CloneReservation{
-				ImageID: imgID,
-				Tenant:  tenant,
-				VMName:  opClone.TargetName,
-			})
+			reservations = append(reservations, res)
 		}
 		if img, ok := s.imageReg.GetImage(imgID); ok && img != nil {
 			enrichVMImageSpec(specMap, img, s.store)
@@ -436,7 +439,7 @@ func (s *services) reserveCloneImagesFromFiles(files map[string][]byte) ([]func(
 			if len(parts) != 2 {
 				continue
 			}
-			rel, err := s.imageReg.ReserveClone(imgID, parts[0], parts[1])
+			res, rel, err := s.imageReg.ReserveClone(imgID, parts[0], parts[1])
 			if err != nil {
 				for _, fn := range handles {
 					fn(false)
@@ -444,11 +447,7 @@ func (s *services) reserveCloneImagesFromFiles(files map[string][]byte) ([]func(
 				return nil, nil, imageConnectError(err)
 			}
 			handles = append(handles, rel)
-			reservations = append(reservations, images.CloneReservation{
-				ImageID: imgID,
-				Tenant:  parts[0],
-				VMName:  parts[1],
-			})
+			reservations = append(reservations, res)
 		}
 	}
 	return handles, reservations, nil
@@ -465,7 +464,7 @@ func (s *services) reserveCloneImagesForVMDoc(tenant, vmName string, doc *adapte
 	var handles []func(bool)
 	var reservations []images.CloneReservation
 	for _, imgID := range ids {
-		rel, err := s.imageReg.ReserveClone(imgID, tenant, vmName)
+		res, rel, err := s.imageReg.ReserveClone(imgID, tenant, vmName)
 		if err != nil {
 			for _, fn := range handles {
 				fn(false)
@@ -473,22 +472,17 @@ func (s *services) reserveCloneImagesForVMDoc(tenant, vmName string, doc *adapte
 			return nil, nil, imageConnectError(err)
 		}
 		handles = append(handles, rel)
-		reservations = append(reservations, images.CloneReservation{
-			ImageID: imgID,
-			Tenant:  tenant,
-			VMName:  vmName,
-		})
+		reservations = append(reservations, res)
 	}
 	return handles, reservations, nil
 }
 
-func (s *services) gcCloudInitForTenants(ctx context.Context, files map[string][]byte, tenants map[string]struct{}) {
-	if s.cloudInitMgr == nil || len(tenants) == 0 {
+func (s *services) gcCloudInitForTenants(ctx context.Context, tenants map[string]struct{}) {
+	if s.cloudInitMgr == nil || s.engine == nil || len(tenants) == 0 {
 		return
 	}
-	gitSecrets := adapters.ExtractGitCloudInitSecretsByTenant(files)
 	for tenant := range tenants {
-		_, _ = s.cloudInitMgr.GcUnreferencedSecrets(ctx, tenant, gitSecrets[tenant])
+		_, _ = s.cloudInitMgr.GcUnreferencedSecretsWithEngine(ctx, tenant, s.engine)
 	}
 }
 

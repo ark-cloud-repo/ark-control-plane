@@ -406,7 +406,7 @@ func TestCloneReservationLockAndRestartRecovery(t *testing.T) {
 	}
 	imgID := initResp.Image.Id
 
-	release, err := reg.ReserveClone(imgID, "prod-core", "vm-1")
+	_, release, err := reg.ReserveClone(imgID, "prod-core", "vm-1")
 	if err != nil {
 		t.Fatalf("ReserveClone: %v", err)
 	}
@@ -469,7 +469,7 @@ func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareSecret v1: %v", err)
 	}
-	sec1, ok := store.GetSecret("prod-core", ref1.SecretName)
+	sec1, ok := store.LookupSecret("prod-core", ref1.SecretName)
 	if !ok || sec1.Immutable == nil || !*sec1.Immutable {
 		t.Fatalf("expected immutable secret v1")
 	}
@@ -499,7 +499,7 @@ func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
 	if err != nil || len(deleted) != 1 || deleted[0] != ref2.SecretName {
 		t.Fatalf("expected GC to delete only aborted v2 (%s), got %v err=%v", ref2.SecretName, deleted, err)
 	}
-	if _, stillExists := store.GetSecret("prod-core", ref1.SecretName); !stillExists {
+	if _, stillExists := store.LookupSecret("prod-core", ref1.SecretName); !stillExists {
 		t.Fatalf("expected committed v1 secret %s to remain intact", ref1.SecretName)
 	}
 }

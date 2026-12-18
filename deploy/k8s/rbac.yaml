@@ -18,9 +18,6 @@ rules:
   - apiGroups: [""]
     resources: ["nodes", "pods", "pods/exec", "persistentvolumeclaims", "namespaces"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list", "create", "delete"]
   - apiGroups: ["cdi.kubevirt.io"]
     resources: ["datavolumes", "datasources"]
     verbs: ["get", "list", "watch"]
@@ -48,6 +45,29 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: ark-control-plane
+subjects:
+  - kind: ServiceAccount
+    name: ark-control-plane
+    namespace: ark-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ark-cloudinit-secret-manager
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ark-cloudinit-secret-manager
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ark-cloudinit-secret-manager
 subjects:
   - kind: ServiceAccount
     name: ark-control-plane
