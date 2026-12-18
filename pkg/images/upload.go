@@ -132,7 +132,11 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 		return nil, err
 	}
 	if err := r.backend.CreateDataSource(ctx, id, labels, annotations); err != nil {
-		_ = r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+		if delErr := r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD); delErr != nil {
+			r.mu.Lock()
+			r.pendingCleanups[id] = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
 
@@ -660,6 +664,11 @@ func (r *Registry) SweepExpiredUploads(ctx context.Context) int {
 		if err := r.backend.DeleteImageObjects(ctx, item.id, item.sourceType); err == nil {
 			r.mu.Lock()
 			delete(r.pendingCleanups, item.id)
+			if img, ok := r.images[item.id]; ok && img != nil && strings.HasSuffix(img.StatusMessage, " (cleanup pending retry)") {
+				img.StatusMessage = strings.TrimSuffix(img.StatusMessage, " (cleanup pending retry)")
+				snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+				r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+			}
 			r.mu.Unlock()
 			count++
 		}
@@ -819,7 +828,11 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 		return nil, err
 	}
 	if err := r.backend.CreateDataSource(ctx, id, labels, annotations); err != nil {
-		_ = r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
+		if delErr := r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL); delErr != nil {
+			r.mu.Lock()
+			r.pendingCleanups[id] = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
 

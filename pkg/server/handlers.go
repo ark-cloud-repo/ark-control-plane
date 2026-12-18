@@ -1764,6 +1764,13 @@ func (s *services) applyTransactionCoreWithCloudInit(
 			if prereqRev != nil {
 				effectiveExpectedHead = prereqRev.Id
 				preGitFiles = updatedFiles
+			} else if strings.TrimSpace(expectedHeadRev) == "" && s.engine != nil {
+				if latestHead, hErr := s.engine.HeadRevision(); hErr == nil && latestHead != "" {
+					effectiveExpectedHead = latestHead
+				}
+				if updatedFiles != nil {
+					preGitFiles = updatedFiles
+				}
 			}
 			for _, t := range ciTenants {
 				if wErr := s.cloudInitMgr.WaitTenantReady(ctx, t); wErr != nil {
