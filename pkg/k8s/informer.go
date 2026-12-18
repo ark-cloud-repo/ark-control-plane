@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -39,33 +40,36 @@ var (
 )
 
 type ClusterSyncer struct {
-	client           dynamic.Interface
-	disc             discovery.DiscoveryInterface
-	namespace        string
-	fluxNamespace    string
-	factory          dynamicinformer.DynamicSharedInformerFactory
-	fluxFactory      dynamicinformer.DynamicSharedInformerFactory
-	store            *cache.Store
-	synced           []k8scache.InformerSynced
-	vmSynced         k8scache.InformerSynced
-	vmiSynced        k8scache.InformerSynced
-	podSynced        k8scache.InformerSynced
-	vmStore          k8scache.Store
-	vmiStore         k8scache.Store
-	podStore         k8scache.Store
-	preUpsertHook    func(schema.GroupVersionResource, *unstructured.Unstructured)
-	syncOverrideSet  bool
-	vmSyncedManual   bool
-	vmiSyncedManual  bool
-	podSyncedManual  bool
-	mu               sync.Mutex
-	extraFactory     dynamicinformer.DynamicSharedInformerFactory
-	extraFluxFactory dynamicinformer.DynamicSharedInformerFactory
-	pendingCRDs      []string
-	batchObserver    watchdog.RuntimeEventObserver
-	vmRuntime        map[string]*vmRuntimeState
-	podRuntime       map[string]bool
-	traceAdapter     *informerTraceAdapter
+	client              dynamic.Interface
+	disc                discovery.DiscoveryInterface
+	namespace           string
+	fluxNamespace       string
+	factory             dynamicinformer.DynamicSharedInformerFactory
+	fluxFactory         dynamicinformer.DynamicSharedInformerFactory
+	store               *cache.Store
+	synced              []k8scache.InformerSynced
+	vmSynced            k8scache.InformerSynced
+	vmiSynced           k8scache.InformerSynced
+	podSynced           k8scache.InformerSynced
+	vmStore             k8scache.Store
+	vmiStore            k8scache.Store
+	podStore            k8scache.Store
+	preUpsertHook       func(schema.GroupVersionResource, *unstructured.Unstructured)
+	syncOverrideSet     bool
+	vmSyncedManual      bool
+	vmiSyncedManual     bool
+	podSyncedManual     bool
+	mu                  sync.Mutex
+	netMu               sync.Mutex
+	afterSubnetListHook func()
+	extraFactory        dynamicinformer.DynamicSharedInformerFactory
+	extraFluxFactory    dynamicinformer.DynamicSharedInformerFactory
+	pendingCRDs         []string
+	batchObserver       watchdog.RuntimeEventObserver
+	vmRuntime           map[string]*vmRuntimeState
+	podRuntime          map[string]bool
+	subnetReady         map[string]bool
+	traceAdapter        *informerTraceAdapter
 }
 
 func (s *ClusterSyncer) SetBatchObserver(obs watchdog.RuntimeEventObserver) {
@@ -93,6 +97,7 @@ func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace st
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
 		podRuntime:    make(map[string]bool),
+		subnetReady:   make(map[string]bool),
 	}
 	if client == nil {
 		return s
@@ -139,6 +144,7 @@ func NewClusterSyncerWithFluxNamespace(
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
 		podRuntime:    make(map[string]bool),
+		subnetReady:   make(map[string]bool),
 	}
 
 	s.registerCore(factory)
@@ -1080,7 +1086,16 @@ func (s *ClusterSyncer) onFluxKustomizationUpsert(u *unstructured.Unstructured) 
 
 func (s *ClusterSyncer) onFluxKustomizationDelete(_ *unstructured.Unstructured) {}
 
+func isArkManagedObject(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	return u.GetLabels()["app.kubernetes.io/managed-by"] == "ark-control-plane"
+}
+
 func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	cidr, _, _ := unstructured.NestedString(u.Object, "spec", "cidr_block")
@@ -1109,7 +1124,7 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 	if standby, found, _ := unstructured.NestedBool(u.Object, "status", "standby"); found {
 		synced = standby
 	}
-	s.store.UpsertVpc(&arkv1.Vpc{
+	s.store.UpsertVpcWithManaged(&arkv1.Vpc{
 		Id:         id,
 		TenantId:   tenant,
 		Name:       u.GetName(),
@@ -1118,14 +1133,84 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 		Vni:        vni,
 		Mtu:        mtu,
 		Synced:     synced,
-	})
+	}, isArkManagedObject(u))
+	s.recomputeSubnetsForVpcLocked(u.GetName(), id)
 }
 
 func (s *ClusterSyncer) onVpcDelete(u *unstructured.Unstructured) {
-	s.store.DeleteVpc(resourceID(u))
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	id := resourceID(u)
+	s.store.DeleteVpc(id)
+	s.recomputeSubnetsForVpcLocked(u.GetName(), id)
+}
+
+func subnetConditionReady(u *unstructured.Unstructured) bool {
+	conditions, found, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	if !found {
+		return false
+	}
+	for _, item := range conditions {
+		cond, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		condType, _ := cond["type"].(string)
+		condStatus, _ := cond["status"].(string)
+		if condType == "Ready" {
+			return strings.EqualFold(condStatus, "True")
+		}
+	}
+	return false
+}
+
+func (s *ClusterSyncer) parentVpcExists(vpcID string) bool {
+	trimmed := strings.TrimSpace(vpcID)
+	if trimmed == "" || adapters.IsSharedVpcName(trimmed) {
+		return true
+	}
+	_, ok := s.store.GetVpc("", trimmed)
+	return ok
+}
+
+func (s *ClusterSyncer) recomputeSubnetsForVpcLocked(vpcIDs ...string) {
+	targets := make(map[string]bool, len(vpcIDs))
+	for _, id := range vpcIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			targets[trimmed] = true
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	s.mu.Lock()
+	readyCopy := make(map[string]bool, len(s.subnetReady))
+	for k, v := range s.subnetReady {
+		readyCopy[k] = v
+	}
+	hook := s.afterSubnetListHook
+	s.mu.Unlock()
+
+	snaps := s.store.ListSubnetsWithGen()
+	if hook != nil {
+		hook()
+	}
+
+	for _, snap := range snaps {
+		sub := snap.Subnet
+		if sub == nil || !targets[strings.TrimSpace(sub.VpcId)] {
+			continue
+		}
+		synced := readyCopy[sub.Id] && s.parentVpcExists(sub.VpcId)
+		if sub.Synced != synced {
+			s.store.UpdateSubnetSyncedIfGen(sub.Id, snap.Gen, sub.VpcId, synced)
+		}
+	}
 }
 
 func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	vpcID, _, _ := unstructured.NestedString(u.Object, "spec", "vpc_id")
@@ -1182,7 +1267,15 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		totalIPs = 253
 	}
 
-	s.store.UpsertSubnet(&arkv1.Subnet{
+	ready := subnetConditionReady(u)
+	s.mu.Lock()
+	if s.subnetReady == nil {
+		s.subnetReady = make(map[string]bool)
+	}
+	s.subnetReady[id] = ready
+	s.mu.Unlock()
+
+	s.store.UpsertSubnetWithManaged(&arkv1.Subnet{
 		Id:           id,
 		TenantId:     tenant,
 		VpcId:        vpcID,
@@ -1194,13 +1287,19 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		NatOutgoing:  nat,
 		AllocatedIps: usingIPs,
 		TotalIps:     totalIPs,
-		Synced:       true,
+		Synced:       ready && s.parentVpcExists(vpcID),
 		Relations:    &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: id},
-	})
+	}, isArkManagedObject(u))
 }
 
 func (s *ClusterSyncer) onSubnetDelete(u *unstructured.Unstructured) {
-	s.store.DeleteSubnet(resourceID(u))
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	id := resourceID(u)
+	s.mu.Lock()
+	delete(s.subnetReady, id)
+	s.mu.Unlock()
+	s.store.DeleteSubnet(id)
 }
 
 func (s *ClusterSyncer) onPVCUpsert(u *unstructured.Unstructured) {

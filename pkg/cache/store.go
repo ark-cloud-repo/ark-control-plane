@@ -29,7 +29,11 @@ type Store struct {
 	workloads         map[string]*arkv1.Workload
 	workloadMilliCPU  map[string]int64
 	vpcs              map[string]*arkv1.Vpc
+	arkManagedVpcs    map[string]bool
 	subnets           map[string]*arkv1.Subnet
+	arkManagedSubnets map[string]bool
+	subnetGen         map[string]uint64
+	nextSubnetGen     uint64
 	volumes           map[string]*arkv1.Volume
 	snapshots         map[string]*arkv1.VolumeSnapshot
 	pools             map[string]*arkv1.StoragePool
@@ -85,7 +89,10 @@ func NewStore(singleNode bool) *Store {
 		workloads:          make(map[string]*arkv1.Workload),
 		workloadMilliCPU:   make(map[string]int64),
 		vpcs:               make(map[string]*arkv1.Vpc),
+		arkManagedVpcs:     make(map[string]bool),
 		subnets:            make(map[string]*arkv1.Subnet),
+		arkManagedSubnets:  make(map[string]bool),
+		subnetGen:          make(map[string]uint64),
 		volumes:            make(map[string]*arkv1.Volume),
 		snapshots:          make(map[string]*arkv1.VolumeSnapshot),
 		pools:              make(map[string]*arkv1.StoragePool),
@@ -487,11 +494,25 @@ func (s *Store) GetVpc(tenant, id string) (*arkv1.Vpc, bool) {
 }
 
 func (s *Store) UpsertVpc(v *arkv1.Vpc) {
+	s.UpsertVpcWithManaged(v, false)
+}
+
+func (s *Store) UpsertVpcWithManaged(v *arkv1.Vpc, arkManaged bool) {
 	clone := proto.Clone(v).(*arkv1.Vpc)
 	s.mu.Lock()
 	s.vpcs[clone.Id] = clone
+	if s.arkManagedVpcs == nil {
+		s.arkManagedVpcs = make(map[string]bool)
+	}
+	s.arkManagedVpcs[clone.Id] = arkManaged
 	s.mu.Unlock()
 	s.PublishTopology(clone.TenantId, clone.Id)
+}
+
+func (s *Store) IsArkManagedVpc(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.arkManagedVpcs[id]
 }
 
 func (s *Store) DeleteVpc(id string) bool {
@@ -499,12 +520,32 @@ func (s *Store) DeleteVpc(id string) bool {
 	v, ok := s.vpcs[id]
 	if ok {
 		delete(s.vpcs, id)
+		delete(s.arkManagedVpcs, id)
 	}
 	s.mu.Unlock()
 	if ok {
 		s.PublishTopology(v.TenantId, v.Id)
 	}
 	return ok
+}
+
+type SubnetSnapshot struct {
+	Subnet *arkv1.Subnet
+	Gen    uint64
+}
+
+func (s *Store) ListSubnetsWithGen() []SubnetSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]SubnetSnapshot, 0, len(s.subnets))
+	for _, sub := range s.subnets {
+		out = append(out, SubnetSnapshot{
+			Subnet: proto.Clone(sub).(*arkv1.Subnet),
+			Gen:    s.subnetGen[sub.Id],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Subnet.Name < out[j].Subnet.Name })
+	return out
 }
 
 func (s *Store) ListSubnets(tenant, vpcID string) []*arkv1.Subnet {
@@ -536,12 +577,48 @@ func (s *Store) GetSubnet(tenant, id string) (*arkv1.Subnet, bool) {
 }
 
 func (s *Store) UpsertSubnet(sub *arkv1.Subnet) {
+	s.UpsertSubnetWithManaged(sub, false)
+}
+
+func (s *Store) UpsertSubnetWithManaged(sub *arkv1.Subnet, arkManaged bool) {
 	clone := proto.Clone(sub).(*arkv1.Subnet)
 	s.mu.Lock()
 	s.subnets[clone.Id] = clone
+	if s.arkManagedSubnets == nil {
+		s.arkManagedSubnets = make(map[string]bool)
+	}
+	s.arkManagedSubnets[clone.Id] = arkManaged
+	if s.subnetGen == nil {
+		s.subnetGen = make(map[string]uint64)
+	}
+	s.nextSubnetGen++
+	s.subnetGen[clone.Id] = s.nextSubnetGen
 	s.recomputeSubnetCountsLocked()
 	s.mu.Unlock()
 	s.PublishTopology(clone.TenantId, clone.VpcId)
+}
+
+func (s *Store) IsArkManagedSubnet(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.arkManagedSubnets[id]
+}
+
+func (s *Store) UpdateSubnetSyncedIfGen(id string, expectedGen uint64, expectedVpcID string, synced bool) bool {
+	s.mu.Lock()
+	cur, ok := s.subnets[id]
+	if !ok || s.subnetGen[id] != expectedGen || strings.TrimSpace(cur.VpcId) != strings.TrimSpace(expectedVpcID) || cur.Synced == synced {
+		s.mu.Unlock()
+		return false
+	}
+	cur.Synced = synced
+	s.nextSubnetGen++
+	s.subnetGen[id] = s.nextSubnetGen
+	tenantID := cur.TenantId
+	vpcID := cur.VpcId
+	s.mu.Unlock()
+	s.PublishTopology(tenantID, vpcID)
+	return true
 }
 
 func (s *Store) DeleteSubnet(id string) bool {
@@ -549,6 +626,8 @@ func (s *Store) DeleteSubnet(id string) bool {
 	sub, ok := s.subnets[id]
 	if ok {
 		delete(s.subnets, id)
+		delete(s.arkManagedSubnets, id)
+		delete(s.subnetGen, id)
 	}
 	s.mu.Unlock()
 	if ok {

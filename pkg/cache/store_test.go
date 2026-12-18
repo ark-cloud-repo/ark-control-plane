@@ -555,3 +555,64 @@ func TestStoreNamespaceLifecycleAndExternalCheck(t *testing.T) {
 		t.Fatalf("deleted namespace must not be reported as external")
 	}
 }
+
+func TestStoreManagedNetworkFlagsAndSubnetGenCAS(t *testing.T) {
+	store := NewStore(false)
+	store.UpsertVpc(&arkv1.Vpc{Id: "vpc-ext", TenantId: "prod-core", Name: "vpc-ext", CidrBlock: "10.10.0.0/16", Synced: true})
+	store.UpsertVpcWithManaged(&arkv1.Vpc{Id: "vpc-ark", TenantId: "prod-core", Name: "vpc-ark", CidrBlock: "10.11.0.0/16", Synced: true}, true)
+	if store.IsArkManagedVpc("vpc-ext") {
+		t.Fatalf("expected external vpc-ext IsArkManagedVpc=false")
+	}
+	if !store.IsArkManagedVpc("vpc-ark") {
+		t.Fatalf("expected managed vpc-ark IsArkManagedVpc=true")
+	}
+	store.DeleteVpc("vpc-ark")
+	if store.IsArkManagedVpc("vpc-ark") {
+		t.Fatalf("expected deleted vpc-ark IsArkManagedVpc=false")
+	}
+
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-ext", TenantId: "prod-core", VpcId: "vpc-ext", Name: "sub-ext", Synced: false})
+	store.UpsertSubnetWithManaged(&arkv1.Subnet{Id: "sub-ark", TenantId: "prod-core", VpcId: "vpc-ark", Name: "sub-ark", Synced: false}, true)
+	if store.IsArkManagedSubnet("sub-ext") {
+		t.Fatalf("expected external sub-ext IsArkManagedSubnet=false")
+	}
+	if !store.IsArkManagedSubnet("sub-ark") {
+		t.Fatalf("expected managed sub-ark IsArkManagedSubnet=true")
+	}
+
+	snaps := store.ListSubnetsWithGen()
+	var arkSnap, extSnap SubnetSnapshot
+	for _, sn := range snaps {
+		if sn.Subnet.Id == "sub-ark" {
+			arkSnap = sn
+		}
+		if sn.Subnet.Id == "sub-ext" {
+			extSnap = sn
+		}
+	}
+	if arkSnap.Gen == 0 || extSnap.Gen == 0 {
+		t.Fatalf("expected positive generation counters, got ark=%d ext=%d", arkSnap.Gen, extSnap.Gen)
+	}
+	if !store.UpdateSubnetSyncedIfGen("sub-ark", arkSnap.Gen, "vpc-ark", true) {
+		t.Fatalf("expected UpdateSubnetSyncedIfGen with matching gen and vpc to succeed")
+	}
+	if got, _ := store.GetSubnet("prod-core", "sub-ark"); !got.Synced {
+		t.Fatalf("expected sub-ark Synced=true after CAS update")
+	}
+	if store.UpdateSubnetSyncedIfGen("sub-ark", arkSnap.Gen, "vpc-ark", false) {
+		t.Fatalf("expected stale gen UpdateSubnetSyncedIfGen to fail")
+	}
+	if store.UpdateSubnetSyncedIfGen("sub-ext", extSnap.Gen, "wrong-vpc", true) {
+		t.Fatalf("expected mismatched vpcID UpdateSubnetSyncedIfGen to fail")
+	}
+	store.DeleteSubnet("sub-ark")
+	if store.IsArkManagedSubnet("sub-ark") {
+		t.Fatalf("expected deleted sub-ark IsArkManagedSubnet=false")
+	}
+	if store.UpdateSubnetSyncedIfGen("sub-ark", arkSnap.Gen+1, "vpc-ark", false) {
+		t.Fatalf("expected UpdateSubnetSyncedIfGen on deleted subnet to return false without resurrecting")
+	}
+	if _, ok := store.GetSubnet("prod-core", "sub-ark"); ok {
+		t.Fatalf("deleted subnet sub-ark must stay absent")
+	}
+}
