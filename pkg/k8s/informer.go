@@ -2135,6 +2135,11 @@ func (s *ClusterSyncer) reconcileObservedOCIImage(id string, fallback *unstructu
 		detail = "Missing OCI registry reference"
 	}
 
+	observedSourceRef := ociRef
+	if !managed {
+		observedSourceRef = ""
+	}
+
 	img := &arkv1.CatalogImage{
 		Id:            id,
 		Name:          strings.TrimSpace(data["name"]),
@@ -2142,7 +2147,7 @@ func (s *ClusterSyncer) reconcileObservedOCIImage(id string, fallback *unstructu
 		Arch:          strings.TrimSpace(data["arch"]),
 		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
 		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
-		SourceRef:     ociRef,
+		SourceRef:     observedSourceRef,
 		Status:        status,
 		ProgressPct:   progress,
 		StatusMessage: detail,

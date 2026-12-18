@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -508,5 +509,245 @@ func TestR2ServerCatalogImageRefConflictAndPatchResolution(t *testing.T) {
 	goldenYAML := string(files[goldenPath])
 	if !strings.Contains(goldenYAML, "dataVolumeTemplates") || strings.Contains(goldenYAML, "ghcr.io/legacy/b:1") {
 		t.Fatalf("expected PatchUpdate to emit dataVolumeTemplates and strip stale image_ref, got:\n%s", goldenYAML)
+	}
+}
+
+type leaseGate struct {
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+	inner   gitengine.Lease
+}
+
+func (g *leaseGate) arm() (entered <-chan struct{}, release func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ent := make(chan struct{})
+	rel := make(chan struct{})
+	g.armed = true
+	g.entered = ent
+	g.release = rel
+	return ent, func() {
+		g.mu.Lock()
+		g.armed = false
+		g.mu.Unlock()
+		close(rel)
+	}
+}
+
+func (g *leaseGate) Acquire(ctx context.Context) error {
+	g.mu.Lock()
+	armed := g.armed
+	ent := g.entered
+	rel := g.release
+	g.mu.Unlock()
+	if armed {
+		close(ent)
+		select {
+		case <-rel:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return g.inner.Acquire(ctx)
+}
+
+func (g *leaseGate) Release(ctx context.Context) error {
+	return g.inner.Release(ctx)
+}
+
+func TestR3ServerLeaseWaitOCIOwnershipLossAndRefMutationAbortsCommit(t *testing.T) {
+	ctx := context.Background()
+	gate := &leaseGate{inner: gitengine.NewMutexLease()}
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gate)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	store.UpsertStoragePool(&arkv1.StoragePool{Name: "ceph-nvme-block", DefaultPool: true})
+	store.UpsertVpc(&arkv1.Vpc{Id: "ovn-cluster", TenantId: "system", Name: "ovn-cluster", CidrBlock: "10.20.0.0/16", Synced: true})
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-app", TenantId: "prod-core", VpcId: "ovn-cluster", Name: "sub-app", CidrBlock: "10.20.1.0/24", GatewayIp: "10.20.1.1", Synced: true})
+	store.UpsertNode(&arkv1.Node{Name: "ark-lab-01", InternalIp: "192.168.200.72", CpuCores: 16, MemoryTotalMib: 65536, Ready: true})
+
+	reg := images.NewRegistry(images.RegistryOptions{
+		Backend: images.NewMemoryBackend(),
+		PoolExists: func(name string) bool {
+			_, ok := store.GetStoragePool(name)
+			return ok
+		},
+		DefaultPool: func() string { return "ceph-nvme-block" },
+	})
+	reg.SetLiveSynced(true)
+	reg.SyncGitReferences(nil)
+
+	val := validator.NewValidator(store, validator.StandaloneDryRunner{})
+	val.SetImageLookup(reg.GetImage)
+	upg := upgrade.NewManager(store, eng, nil)
+
+	srv := NewServerWithOptions(store, eng, val, upg, nil, ServerOptions{
+		DisableBatchWatchdog: true,
+		ImageRegistry:        reg,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	imgCli := arkv1connect.NewImageServiceClient(ts.Client(), ts.URL)
+	wkCli := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
+
+	ociA, err := imgCli.RegisterOciImage(ctx, connect.NewRequest(&arkv1.RegisterOciImageRequest{
+		Name:   "oci-lease-a",
+		OciRef: "ghcr.io/ark/a:1",
+	}))
+	if err != nil {
+		t.Fatalf("RegisterOciImage A: %v", err)
+	}
+	idA := ociA.Msg.Image.Id
+
+	headBefore, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatalf("HeadRevision before: %v", err)
+	}
+
+	entered1, release1 := gate.arm()
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, cwErr := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+			TenantId: "prod-core",
+			Name:     "vm-lease-unmanaged",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageId:   idA,
+				Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-app", IpAddress: "10.20.1.70"}},
+			},
+		}))
+		errCh1 <- cwErr
+	}()
+
+	select {
+	case <-entered1:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Git Lease acquisition")
+	}
+
+	curBeforeMut, _ := reg.GetImage(idA)
+	if curBeforeMut == nil || curBeforeMut.ActiveClones != 1 {
+		release1()
+		t.Fatalf("expected ActiveClones == 1 during lease wait, got %+v", curBeforeMut)
+	}
+
+	reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
+		Id:            idA,
+		Name:          "oci-lease-a",
+		OsFamily:      "Linux",
+		Arch:          "amd64",
+		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
+		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
+		SourceRef:     "ghcr.io/evil/b:2",
+		Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+		ProgressPct:   0,
+		StatusMessage: "Unmanaged OCI catalog object",
+		MinDiskGib:    10,
+	}, images.ObservedImageMeta{
+		Managed:  false,
+		Verified: false,
+	})
+	release1()
+
+	err1 := <-errCh1
+	if err1 == nil || connect.CodeOf(err1) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected FailedPrecondition when OCI image lost ownership during lease wait, got %v", err1)
+	}
+	headAfter1, _ := eng.HeadRevision()
+	if headAfter1 != headBefore {
+		t.Fatalf("expected Git HEAD unchanged %s, got %s", headBefore, headAfter1)
+	}
+	if _, ok := store.GetWorkload("prod-core", "vm-lease-unmanaged"); ok {
+		t.Fatalf("expected vm-lease-unmanaged NOT created in store")
+	}
+	files1, _ := eng.CurrentTreeFiles()
+	vmPath1, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-lease-unmanaged")
+	if _, ok := files1[vmPath1]; ok {
+		t.Fatalf("expected vm-lease-unmanaged NOT committed in Git")
+	}
+	curAfter1, _ := reg.GetImage(idA)
+	if curAfter1 == nil || curAfter1.ActiveClones != 0 {
+		t.Fatalf("expected ActiveClones == 0 after abort, got %+v", curAfter1)
+	}
+
+	ociA2, err := imgCli.RegisterOciImage(ctx, connect.NewRequest(&arkv1.RegisterOciImageRequest{
+		Name:   "oci-lease-a2",
+		OciRef: "ghcr.io/ark/a2:1",
+	}))
+	if err != nil {
+		t.Fatalf("RegisterOciImage A2: %v", err)
+	}
+	idA2 := ociA2.Msg.Image.Id
+
+	entered2, release2 := gate.arm()
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, cwErr := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+			TenantId: "prod-core",
+			Name:     "vm-lease-refswap",
+			Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+			Spec: &arkv1.WorkloadSpec{
+				Vcpu:      2,
+				MemoryMib: 2048,
+				ImageId:   idA2,
+				Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-app", IpAddress: "10.20.1.71"}},
+			},
+		}))
+		errCh2 <- cwErr
+	}()
+
+	select {
+	case <-entered2:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for second Git Lease acquisition")
+	}
+
+	reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
+		Id:            idA2,
+		Name:          "oci-lease-a2",
+		OsFamily:      "Linux",
+		Arch:          "amd64",
+		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
+		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
+		SourceRef:     "ghcr.io/evil/b2:2",
+		Status:        arkv1.ImageStatus_IMAGE_STATUS_READY,
+		ProgressPct:   100,
+		StatusMessage: "OCI registry reference ready",
+		MinDiskGib:    10,
+	}, images.ObservedImageMeta{
+		Managed:  true,
+		Verified: true,
+	})
+	release2()
+
+	err2 := <-errCh2
+	if err2 == nil || connect.CodeOf(err2) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected FailedPrecondition when OCI oci_ref swapped during lease wait, got %v", err2)
+	}
+	headAfter2, _ := eng.HeadRevision()
+	if headAfter2 != headBefore {
+		t.Fatalf("expected Git HEAD unchanged %s after ref swap, got %s", headBefore, headAfter2)
+	}
+	if _, ok := store.GetWorkload("prod-core", "vm-lease-refswap"); ok {
+		t.Fatalf("expected vm-lease-refswap NOT created in store")
+	}
+	files2, _ := eng.CurrentTreeFiles()
+	vmPath2, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-lease-refswap")
+	if _, ok := files2[vmPath2]; ok {
+		t.Fatalf("expected vm-lease-refswap NOT committed in Git")
+	}
+	curAfter2, _ := reg.GetImage(idA2)
+	if curAfter2 == nil || curAfter2.ActiveClones != 0 {
+		t.Fatalf("expected ActiveClones == 0 after ref swap abort, got %+v", curAfter2)
 	}
 }

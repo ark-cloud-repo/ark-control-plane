@@ -354,14 +354,22 @@ func rawOpForEnrichment(
 	return nil
 }
 
+type reservedImageSnapshot struct {
+	ImageID    string
+	SourceType arkv1.ImageSourceType
+	Format     arkv1.ImageFormat
+	SourceRef  string
+}
+
 func (s *services) enrichAndPrepareTransactionOps(
 	ops []*arkv1.TransactionOperation,
 	rawOps []*arkv1.TransactionOperation,
 	reserveClones bool,
-) ([]*arkv1.TransactionOperation, []func(bool), []images.CloneReservation, error) {
+) ([]*arkv1.TransactionOperation, []func(bool), []images.CloneReservation, map[int]reservedImageSnapshot, error) {
 	enriched := make([]*arkv1.TransactionOperation, len(ops))
 	var handles []func(bool)
 	var reservations []images.CloneReservation
+	snapshots := make(map[int]reservedImageSnapshot)
 
 	rawByOpID := make(map[string]*arkv1.TransactionOperation, len(rawOps))
 	for _, rop := range rawOps {
@@ -400,7 +408,7 @@ func (s *services) enrichAndPrepareTransactionOps(
 			res, rel, rErr := s.imageReg.ReserveClone(imgID, tenant, opClone.TargetName)
 			if rErr != nil {
 				releaseAll(false)
-				return nil, nil, nil, imageConnectError(rErr)
+				return nil, nil, nil, nil, imageConnectError(rErr)
 			}
 			handles = append(handles, rel)
 			reservations = append(reservations, res)
@@ -413,19 +421,61 @@ func (s *services) enrichAndPrepareTransactionOps(
 		if !ok || img == nil {
 			if reserveClones {
 				releaseAll(false)
-				return nil, nil, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("IMAGE_NOT_READY: catalog image %s unavailable", imgID))
+				return nil, nil, nil, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s unavailable", images.ErrImageNotReady, imgID))
 			}
 			continue
 		}
+		if reserveClones {
+			if img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+				releaseAll(false)
+				return nil, nil, nil, nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s is %s", images.ErrImageNotReady, imgID, img.Status.String()))
+			}
+			snapshots[i] = reservedImageSnapshot{
+				ImageID:    img.Id,
+				SourceType: img.SourceType,
+				Format:     img.Format,
+				SourceRef:  strings.TrimSpace(img.SourceRef),
+			}
+		}
 		if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
 			releaseAll(false)
-			return nil, nil, nil, eErr
+			return nil, nil, nil, nil, eErr
 		}
 		if st, err := structpb.NewStruct(specMap); err == nil {
 			opClone.Spec = st
 		}
 	}
-	return enriched, handles, reservations, nil
+	return enriched, handles, reservations, snapshots, nil
+}
+
+func verifyCatalogImageForCommit(
+	imgID string,
+	img *arkv1.CatalogImage,
+	snap reservedImageSnapshot,
+	hasSnap bool,
+	priorSpec map[string]any,
+) error {
+	if img == nil || img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s is not ready", images.ErrImageNotReady, imgID))
+	}
+	if hasSnap {
+		if img.ActiveClones == 0 {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: clone reservation lost for catalog image %s", images.ErrImageNotReady, snap.ImageID))
+		}
+		if img.Id != snap.ImageID || img.SourceType != snap.SourceType || img.Format != snap.Format || strings.TrimSpace(img.SourceRef) != snap.SourceRef {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s changed before commit", images.ErrImageNotReady, snap.ImageID))
+		}
+		return nil
+	}
+	if priorSpec != nil && strings.TrimSpace(strFromMap(priorSpec, "image_id")) == img.Id {
+		isOCI := img.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI || img.Format == arkv1.ImageFormat_IMAGE_FORMAT_OCI
+		if isOCI {
+			if priorRef := strings.TrimSpace(strFromMap(priorSpec, "image_ref")); priorRef != "" && strings.TrimSpace(img.SourceRef) != priorRef {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog OCI image %s reference changed from committed manifest", images.ErrImageNotReady, img.Id))
+			}
+		}
+	}
+	return nil
 }
 
 func enrichVMImageSpec(specMap, rawSpec map[string]any, img *arkv1.CatalogImage, store *cache.Store) error {

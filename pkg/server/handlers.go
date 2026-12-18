@@ -1160,7 +1160,7 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
-	preparedOps, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, req.Msg.Operations, false)
+	preparedOps, _, _, _, err = s.enrichAndPrepareTransactionOps(preparedOps, req.Msg.Operations, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1600,7 +1600,8 @@ func (s *services) applyTransactionCore(
 		}
 	}
 
-	orderedOps, cloneHandles, cloneReservations, err = s.enrichAndPrepareTransactionOps(orderedOps, rawOrdered, true)
+	var reservedImageSnaps map[int]reservedImageSnapshot
+	orderedOps, cloneHandles, cloneReservations, reservedImageSnaps, err = s.enrichAndPrepareTransactionOps(orderedOps, rawOrdered, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1793,11 +1794,27 @@ func (s *services) applyTransactionCore(
 					}
 				}
 				if opCopy.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE && opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && len(specMap) > 0 {
-					if imgID := strings.TrimSpace(strFromMap(specMap, "image_id")); imgID != "" {
+					snap, hasSnap := reservedImageSnaps[opIdx]
+					imgID := strings.TrimSpace(strFromMap(specMap, "image_id"))
+					if hasSnap && imgID != snap.ImageID {
+						return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: merged image_id %q does not match reserved %q", images.ErrImageNotReady, imgID, snap.ImageID))
+					}
+					if imgID != "" {
 						if s.imageReg != nil {
+							if !hasSnap {
+								res, rel, rErr := s.imageReg.ReserveClone(imgID, tenant, opCopy.TargetName)
+								if rErr != nil {
+									return nil, imageConnectError(rErr)
+								}
+								cloneHandles = append(cloneHandles, rel)
+								cloneReservations = append(cloneReservations, res)
+							}
 							img, ok := s.imageReg.GetImage(imgID)
 							if !ok || img == nil {
-								return nil, images.ErrImageNotReady
+								return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("%w: catalog image %s unavailable", images.ErrImageNotReady, imgID))
+							}
+							if vErr := verifyCatalogImageForCommit(imgID, img, snap, hasSnap, priorSpec); vErr != nil {
+								return nil, vErr
 							}
 							if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
 								return nil, eErr

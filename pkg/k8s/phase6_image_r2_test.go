@@ -1301,13 +1301,13 @@ func TestR6MixedOwnershipInformerMatrix(t *testing.T) {
 			rel(false)
 		}
 
-		mutatedA := makeOCI("a", "ghcr.io/ark/a:1", nil, "b")
+		mutatedA := makeOCI("a", "ghcr.io/evil/b:2", nil, "b")
 		_ = cmStore.Update(mutatedA)
 		syncer.onImageConfigMapUpsert(mutatedA)
 
 		curA, okA := reg.GetImage("a")
-		if !okA || curA.Status == arkv1.ImageStatus_IMAGE_STATUS_READY {
-			t.Fatalf("expected a demoted from READY after label strip + data.id mutation, got ok=%v cur=%+v", okA, curA)
+		if !okA || curA.Status == arkv1.ImageStatus_IMAGE_STATUS_READY || curA.SourceRef == "ghcr.io/evil/b:2" {
+			t.Fatalf("expected a demoted from READY without adopting untrusted oci_ref, got ok=%v cur=%+v", okA, curA)
 		}
 		if _, _, err := reg.ReserveClone("a", "prod-core", "vm-1"); !errors.Is(err, images.ErrImageNotReady) {
 			t.Fatalf("expected ErrImageNotReady for a after mutation, got %v", err)
