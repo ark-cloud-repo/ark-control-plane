@@ -141,6 +141,8 @@ type ManifestDocument struct {
 	Metadata   ManifestMetadata  `yaml:"metadata"`
 	Spec       map[string]any    `yaml:"spec,omitempty"`
 	Data       map[string]string `yaml:"data,omitempty"`
+	RoleRef    map[string]any    `yaml:"roleRef,omitempty"`
+	Subjects   []map[string]any  `yaml:"subjects,omitempty"`
 	RawSpec    map[string]any    `yaml:"-"`
 }
 
@@ -300,6 +302,7 @@ func ParseManagedManifestPath(p string) (string, arkv1.ResourceKind, bool, bool)
 func IsManagedTenantManifestPath(p string) bool {
 	return strings.HasSuffix(p, "/manifest.yaml") ||
 		strings.HasSuffix(p, "/namespace.yaml") ||
+		strings.HasSuffix(p, "/cloudinit-rbac.yaml") ||
 		strings.HasSuffix(p, "/cdi-importer-deny-egress.yaml")
 }
 
@@ -307,7 +310,8 @@ func parseSpecialTenantFile(p string) (string, string, bool) {
 	clean := path.Clean(strings.TrimPrefix(strings.TrimSpace(p), "/"))
 	parts := strings.Split(clean, "/")
 	if len(parts) == 3 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" {
-		if parts[2] == "cdi-importer-deny-egress.yaml" {
+		switch parts[2] {
+		case "cloudinit-rbac.yaml", "cdi-importer-deny-egress.yaml":
 			return NormalizeTenant(parts[1]), parts[2], true
 		}
 	}
@@ -320,7 +324,18 @@ func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error)
 		return nil, "", fmt.Errorf("%s: %w", p, err)
 	}
 	if specialTenant, specialFile, isSpecial := parseSpecialTenantFile(p); isSpecial {
-		if specialFile == "cdi-importer-deny-egress.yaml" {
+		switch specialFile {
+		case "cloudinit-rbac.yaml":
+			if doc.Kind != "RoleBinding" || doc.Metadata.Name != "ark-cloudinit-secret-manager" || NormalizeTenant(doc.Metadata.Namespace) != specialTenant {
+				return nil, "", fmt.Errorf("%s: invalid cloudinit-rbac RoleBinding metadata", p)
+			}
+			if stringVal(doc.RoleRef, "kind") != "ClusterRole" || stringVal(doc.RoleRef, "name") != "ark-cloudinit-secret-manager" {
+				return nil, "", fmt.Errorf("%s: cloudinit-rbac must reference ClusterRole/ark-cloudinit-secret-manager", p)
+			}
+			if len(doc.Subjects) != 1 || stringVal(doc.Subjects[0], "kind") != "ServiceAccount" || stringVal(doc.Subjects[0], "name") != "ark-control-plane" || stringVal(doc.Subjects[0], "namespace") != "ark-system" {
+				return nil, "", fmt.Errorf("%s: cloudinit-rbac must bind only ServiceAccount ark-system/ark-control-plane", p)
+			}
+		case "cdi-importer-deny-egress.yaml":
 			if doc.Kind != "NetworkPolicy" || doc.Metadata.Name != "ark-cdi-importer-deny-egress" || NormalizeTenant(doc.Metadata.Namespace) != specialTenant {
 				return nil, "", fmt.Errorf("%s: invalid cdi-importer-deny-egress NetworkPolicy metadata", p)
 			}
@@ -612,8 +627,45 @@ func NamespaceManifestPath(tenant string) string {
 	return path.Join("tenants", NormalizeTenant(tenant), "namespace.yaml")
 }
 
+func TenantCloudInitRBACPath(tenant string) string {
+	return path.Join("tenants", NormalizeTenant(tenant), "cloudinit-rbac.yaml")
+}
+
 func TenantCDIImporterDenyEgressPath(tenant string) string {
 	return path.Join("tenants", NormalizeTenant(tenant), "cdi-importer-deny-egress.yaml")
+}
+
+func BuildTenantCloudInitRoleBindingYAML(tenant string) ([]byte, error) {
+	ns := NormalizeTenant(tenant)
+	doc := ManifestDocument{
+		APIVersion: "rbac.authorization.k8s.io/v1",
+		Kind:       "RoleBinding",
+		Metadata: ManifestMetadata{
+			Name:      "ark-cloudinit-secret-manager",
+			Namespace: ns,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+				"ark.cloud/tenant":             ns,
+			},
+			Annotations: map[string]string{
+				"ark.cloud/tenant":                  ns,
+				"kustomize.toolkit.fluxcd.io/prune": "disabled",
+			},
+		},
+		RoleRef: map[string]any{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "ark-cloudinit-secret-manager",
+		},
+		Subjects: []map[string]any{
+			{
+				"kind":      "ServiceAccount",
+				"name":      "ark-control-plane",
+				"namespace": "ark-system",
+			},
+		},
+	}
+	return yaml.Marshal(doc)
 }
 
 func BuildTenantCDIImporterDenyEgressYAML(tenant string) ([]byte, error) {
@@ -692,9 +744,114 @@ func BuildManifest(kind arkv1.ResourceKind, tenant, name string, spec map[string
 	}
 }
 
+func HasPlaintextSecretInSpec(spec map[string]any) bool {
+	if len(spec) == 0 {
+		return false
+	}
+	if strings.TrimSpace(stringVal(spec, "password")) != "" {
+		return true
+	}
+	if rawInput, ok := spec["cloud_init_input"].(map[string]any); ok {
+		if len(rawInput) > 0 {
+			return true
+		}
+	}
+	if rawCI, ok := spec["cloud_init"].(map[string]any); ok {
+		if strings.TrimSpace(stringVal(rawCI, "password")) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func ExtractVMCloudInitSecretName(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	doc, err := ParseManifest(raw)
+	if err != nil || doc == nil || doc.Kind != "VirtualMachine" {
+		return ""
+	}
+	rawSpec := doc.RawSpec
+	if rawSpec == nil {
+		rawSpec = doc.Spec
+	}
+	for _, item := range nestedAnySlice(rawSpec, "template", "spec", "volumes") {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cin, ok := m["cloudInitNoCloud"].(map[string]any); ok {
+			if sr, ok := cin["secretRef"].(map[string]any); ok {
+				if name := strings.TrimSpace(stringVal(sr, "name")); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	if doc.Metadata.Annotations != nil {
+		if name := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/cloud-init-secret"]); name != "" {
+			return name
+		}
+	}
+	if ci, ok := rawSpec["cloud_init"].(map[string]any); ok {
+		return strings.TrimSpace(stringVal(ci, "secret_name"))
+	}
+	return ""
+}
+
+func ExtractGitCloudInitSecretsByTenant(files map[string][]byte) map[string]map[string]struct{} {
+	out := make(map[string]map[string]struct{})
+	for p, raw := range files {
+		if !strings.HasPrefix(p, "tenants/") || !strings.HasSuffix(p, "/manifest.yaml") {
+			continue
+		}
+		doc, err := ParseManifest(raw)
+		if err != nil || doc == nil || doc.Kind != "VirtualMachine" {
+			continue
+		}
+		tenant := doc.EffectiveTenant()
+		addRef := func(name string) {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
+				return
+			}
+			if out[tenant] == nil {
+				out[tenant] = make(map[string]struct{})
+			}
+			out[tenant][trimmed] = struct{}{}
+		}
+		if doc.Metadata.Annotations != nil {
+			addRef(doc.Metadata.Annotations["ark.cloud/cloud-init-secret"])
+		}
+		rawSpec := doc.RawSpec
+		if rawSpec == nil {
+			rawSpec = doc.Spec
+		}
+		if ci, ok := rawSpec["cloud_init"].(map[string]any); ok {
+			addRef(stringVal(ci, "secret_name"))
+		}
+		for _, item := range nestedAnySlice(rawSpec, "template", "spec", "volumes") {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cin, ok := m["cloudInitNoCloud"].(map[string]any); ok {
+				if sr, ok := cin["secretRef"].(map[string]any); ok {
+					addRef(stringVal(sr, "name"))
+				}
+			}
+		}
+	}
+	return out
+}
+
 func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("resource name is required")
+	}
+	if HasPlaintextSecretInSpec(spec) {
+		return nil, fmt.Errorf("PLAINTEXT_SECRET_FORBIDDEN: plaintext cloud-init password must never be committed to Git")
 	}
 	norm, err := NormalizeWorkloadSpec(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, spec)
 	if err != nil {
@@ -711,6 +868,15 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	bootDiskGiB := intValAny(spec["boot_disk_gib"])
 	imageMinDiskGiB := intValAny(spec["image_min_disk_gib"])
 	bootStoragePool := strings.TrimSpace(stringVal(spec, "boot_storage_pool"))
+	var cloudInitSecret, cloudInitUser string
+	var cloudInitPasswordConfigured bool
+	var cloudInitSSHKeys []string
+	if rawCI, ok := spec["cloud_init"].(map[string]any); ok {
+		cloudInitSecret = strings.TrimSpace(stringVal(rawCI, "secret_name"))
+		cloudInitUser = strings.TrimSpace(stringVal(rawCI, "username"))
+		cloudInitPasswordConfigured = boolValAny(rawCI["password_configured"])
+		cloudInitSSHKeys = stringSlice(rawCI["ssh_authorized_keys"])
+	}
 	runStrategy := norm.RunStrategy
 	gpuProfile := strings.TrimSpace(stringVal(spec, "gpu_profile"))
 	nodeName := strings.TrimSpace(stringVal(spec, "node_name"))
@@ -746,6 +912,20 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 	}
 	if bootStoragePool != "" {
 		annotations["ark.cloud/boot-storage-pool"] = bootStoragePool
+	}
+	if cloudInitSecret != "" {
+		annotations["ark.cloud/cloud-init-secret"] = cloudInitSecret
+		if cloudInitUser != "" {
+			annotations["ark.cloud/cloud-init-user"] = cloudInitUser
+		}
+		if cloudInitPasswordConfigured {
+			annotations["ark.cloud/cloud-init-password-configured"] = "true"
+		}
+		if len(cloudInitSSHKeys) > 0 {
+			if encoded, err := marshalCompactJSON(cloudInitSSHKeys); err == nil {
+				annotations["ark.cloud/cloud-init-ssh-keys"] = encoded
+			}
+		}
 	}
 	if gpuProfile != "" {
 		annotations["ark.cloud/gpu-profile"] = gpuProfile
@@ -1027,6 +1207,18 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			"name": diskName,
 			"persistentVolumeClaim": map[string]any{
 				"claimName": volID,
+			},
+		})
+	}
+	if cloudInitSecret != "" {
+		disks = append(disks, map[string]any{
+			"disk": map[string]any{"bus": "virtio"},
+			"name": "cloudinitdisk",
+		})
+		vmVolumes = append(vmVolumes, map[string]any{
+			"name": "cloudinitdisk",
+			"cloudInitNoCloud": map[string]any{
+				"secretRef": map[string]any{"name": cloudInitSecret},
 			},
 		})
 	}
@@ -1656,6 +1848,20 @@ func ExtractArkSpec(doc *ManifestDocument) map[string]any {
 		}
 		if bootPool := firstNonEmpty(stringVal(raw, "boot_storage_pool"), annVal(anns, "ark.cloud/boot-storage-pool")); bootPool != "" {
 			out["boot_storage_pool"] = bootPool
+		}
+		if ciSecret := annVal(anns, "ark.cloud/cloud-init-secret"); ciSecret != "" {
+			ciMap := map[string]any{
+				"secret_name":         ciSecret,
+				"username":            annVal(anns, "ark.cloud/cloud-init-user"),
+				"password_configured": annVal(anns, "ark.cloud/cloud-init-password-configured") == "true",
+			}
+			if rawKeys := annVal(anns, "ark.cloud/cloud-init-ssh-keys"); rawKeys != "" {
+				var keys []string
+				if json.Unmarshal([]byte(rawKeys), &keys) == nil && len(keys) > 0 {
+					ciMap["ssh_authorized_keys"] = stringSliceToAny(keys)
+				}
+			}
+			out["cloud_init"] = ciMap
 		}
 		out["run_strategy"] = extractRunStrategy(raw, anns)
 		if gpu := firstNonEmpty(stringVal(raw, "gpu_profile"), annVal(anns, "ark.cloud/gpu-profile")); gpu != "" {
