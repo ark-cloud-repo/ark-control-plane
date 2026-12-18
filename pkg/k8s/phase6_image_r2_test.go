@@ -8,14 +8,18 @@ import (
 	"time"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8scache "k8s.io/client-go/tools/cache"
 )
 
 type r2ImageObserver struct {
-	reg *images.Registry
+	reg   *images.Registry
+	ciMgr *images.CloudInitManager
 }
 
 func (o r2ImageObserver) UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta) {
@@ -28,6 +32,12 @@ func (o r2ImageObserver) RemoveObservedImage(id string) {
 
 func (o r2ImageObserver) SyncLiveReferences(refs map[string]map[string]struct{}) {
 	o.reg.SyncLiveReferences(refs)
+}
+
+func (o r2ImageObserver) SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{}) {
+	if o.ciMgr != nil {
+		o.ciMgr.SyncLiveSecretRefs(tenantRefs)
+	}
 }
 
 func TestR2NodeMultiInternalIPSyncAndSSRFStore(t *testing.T) {
@@ -1382,4 +1392,98 @@ func TestR6MixedOwnershipInformerMatrix(t *testing.T) {
 			t.Fatalf("expected spoof-cm upsert/delete to leave b untouched, got ok=%v cur=%+v", okBAfterSpoof, curBAfterSpoof)
 		}
 	})
+}
+
+func TestCloudInitLiveVMAndVMISecretRefSync(t *testing.T) {
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "")
+	ciStore := images.NewMemoryCloudInitSecretStore()
+	ciMgr := images.NewCloudInitManager(ciStore)
+	ciMgr.SetLiveSynced(true)
+
+	reg := images.NewRegistry(images.RegistryOptions{})
+	syncer.SetImageObserver(r2ImageObserver{reg: reg, ciMgr: ciMgr})
+
+	vmStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+	vmiStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+	syncer.mu.Lock()
+	syncer.vmStore = vmStore
+	syncer.vmiStore = vmiStore
+	syncer.mu.Unlock()
+
+	vm := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachine",
+		"metadata":   map[string]any{"name": "vm-ci", "namespace": "prod-core"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"volumes": []any{
+						map[string]any{
+							"name":             "cloudinitdisk",
+							"cloudInitNoCloud": map[string]any{"secretRef": map[string]any{"name": "vm-ci-cloudinit-v1-aabbccdd"}},
+						},
+					},
+				},
+			},
+		},
+	}}
+	vmi := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachineInstance",
+		"metadata": map[string]any{
+			"name":            "vm-ci",
+			"namespace":       "prod-core",
+			"ownerReferences": []any{map[string]any{"kind": "VirtualMachine", "name": "vm-ci"}},
+		},
+		"spec": map[string]any{
+			"volumes": []any{
+				map[string]any{
+					"name":             "cloudinitdisk",
+					"cloudInitNoCloud": map[string]any{"secretRef": map[string]any{"name": "vm-ci-cloudinit-v0-11223344"}},
+				},
+			},
+		},
+	}}
+	_ = vmStore.Add(vm)
+	_ = vmiStore.Add(vmi)
+	syncer.onVMUpsert(vm)
+	syncer.HandleVMIUpsert(vmi)
+
+	w, ok := store.GetWorkload("prod-core", "vm-ci")
+	if !ok || w.GetSpec().GetCloudInit().GetSecretName() != "vm-ci-cloudinit-v1-aabbccdd" {
+		t.Fatalf("expected WorkloadSpec.CloudInit.SecretName populated from VM informer, got ok=%v w=%+v", ok, w)
+	}
+	immutable := true
+	for _, sName := range []string{"vm-ci-cloudinit-v1-aabbccdd", "vm-ci-cloudinit-v0-11223344", "vm-ci-cloudinit-v2-deadbeef"} {
+		ciStore.PutRawSecretForTest("prod-core", &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      sName,
+				Namespace: "prod-core",
+				Labels: map[string]string{
+					images.LabelCloudInitSecret: "true",
+					images.LabelCloudInitWork:   "vm-ci",
+				},
+			},
+			Immutable: &immutable,
+			Data:      map[string][]byte{"userdata": []byte("#cloud-config\n")},
+		})
+	}
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	deleted, err := ciMgr.GcUnreferencedSecretsWithEngine(context.Background(), "prod-core", eng)
+	if err != nil {
+		t.Fatalf("GcUnreferencedSecretsWithEngine: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "vm-ci-cloudinit-v2-deadbeef" {
+		t.Fatalf("expected only orphan v2 deleted while live VM+VMI refs survive, deleted=%v", deleted)
+	}
+	if _, ok := ciStore.LookupSecret("prod-core", "vm-ci-cloudinit-v1-aabbccdd"); !ok {
+		t.Fatal("expected live VM secret preserved")
+	}
+	if _, ok := ciStore.LookupSecret("prod-core", "vm-ci-cloudinit-v0-11223344"); !ok {
+		t.Fatal("expected live VMI secret preserved")
+	}
 }

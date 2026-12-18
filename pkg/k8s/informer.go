@@ -50,6 +50,7 @@ type ImageRuntimeObserver interface {
 	UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta)
 	RemoveObservedImage(id string)
 	SyncLiveReferences(refs map[string]map[string]struct{})
+	SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{})
 }
 
 type ClusterSyncer struct {
@@ -534,7 +535,7 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					f.Start(ctx.Done())
 					go func() {
 						if k8scache.WaitForCacheSync(ctx.Done(), vmFn, vmiFn) {
-							s.recomputeLiveImageRefs()
+							s.recomputeLiveImageAndSecretRefs()
 							s.notifyRequiredInformersSynced()
 							if obs := s.getBatchObserver(); obs != nil {
 								obs.OnRuntimeSyncComplete(ctx)
@@ -765,6 +766,12 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	imageID := annString(u, "ark.cloud/image-id")
 	bootDiskGiB := annUint64(u, "ark.cloud/boot-disk-gib")
 	bootPool := annString(u, "ark.cloud/boot-storage-pool")
+	var ciRef *arkv1.CloudInitReference
+	if ciSecret := extractVMCloudInitSecretName(u); ciSecret != "" {
+		ciRef = &arkv1.CloudInitReference{
+			SecretName: ciSecret,
+		}
+	}
 
 	w := &arkv1.Workload{
 		Id:           id,
@@ -784,6 +791,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 			ImageId:         imageID,
 			BootDiskGib:     bootDiskGiB,
 			BootStoragePool: bootPool,
+			CloudInit:       ciRef,
 		},
 		CreatedAt: timestamppb.New(u.GetCreationTimestamp().Time),
 		Relations: s.extractWorkloadRelations(tenant, u, nodeName, nics, vols),
@@ -899,7 +907,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 			})
 		}
 	}
-	s.recomputeLiveImageRefs()
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
@@ -1142,10 +1150,10 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 
 	if !hasActiveVMI && !hasActivePods {
 		s.finishVMRuntimeDeletion(tenant, u.GetName(), id, s.getBatchObserver())
-		s.recomputeLiveImageRefs()
+		s.recomputeLiveImageAndSecretRefs()
 		return
 	}
-	s.recomputeLiveImageRefs()
+	s.recomputeLiveImageAndSecretRefs()
 	_ = everHad
 }
 
@@ -2189,7 +2197,7 @@ func (s *ClusterSyncer) onDataVolumeUpsert(u *unstructured.Unstructured) {
 		s.reconcileObservedCatalogImage(u.GetName())
 		return
 	}
-	s.recomputeLiveImageRefs()
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) onDataVolumeDelete(u *unstructured.Unstructured) {
@@ -2200,7 +2208,7 @@ func (s *ClusterSyncer) onDataVolumeDelete(u *unstructured.Unstructured) {
 		s.reconcileObservedCatalogImage(u.GetName())
 		return
 	}
-	s.recomputeLiveImageRefs()
+	s.recomputeLiveImageAndSecretRefs()
 }
 
 func (s *ClusterSyncer) onDataSourceUpsert(u *unstructured.Unstructured) {
@@ -2532,10 +2540,10 @@ func (s *ClusterSyncer) ReconcileObservedCatalogImages() {
 	for _, id := range ociIDs {
 		s.reconcileObservedOCIImage(id, nil, false)
 	}
-	s.recomputeLiveImageRefs()
+	s.recomputeLiveImageAndSecretRefs()
 }
 
-func (s *ClusterSyncer) recomputeLiveImageRefs() {
+func (s *ClusterSyncer) recomputeLiveImageAndSecretRefs() {
 	s.liveRefMu.Lock()
 	defer s.liveRefMu.Unlock()
 	obs := s.getImageObserver()
@@ -2548,6 +2556,7 @@ func (s *ClusterSyncer) recomputeLiveImageRefs() {
 	s.mu.Unlock()
 
 	liveImageRefs := make(map[string]map[string]struct{})
+	liveSecretRefs := make(map[string]map[string]struct{})
 
 	addImageRef := func(imageID, ownerKey string) {
 		if imageID == "" || ownerKey == "" {
@@ -2557,6 +2566,15 @@ func (s *ClusterSyncer) recomputeLiveImageRefs() {
 			liveImageRefs[imageID] = make(map[string]struct{})
 		}
 		liveImageRefs[imageID][ownerKey] = struct{}{}
+	}
+	addSecretRef := func(tenant, secretName string) {
+		if tenant == "" || secretName == "" {
+			return
+		}
+		if liveSecretRefs[tenant] == nil {
+			liveSecretRefs[tenant] = make(map[string]struct{})
+		}
+		liveSecretRefs[tenant][secretName] = struct{}{}
 	}
 
 	if vmStore != nil {
@@ -2569,6 +2587,9 @@ func (s *ClusterSyncer) recomputeLiveImageRefs() {
 			ownerKey := tenant + "/" + u.GetName()
 			for _, id := range extractVMDataSourceImageIDs(u) {
 				addImageRef(id, ownerKey)
+			}
+			if sec := extractVMCloudInitSecretName(u); sec != "" {
+				addSecretRef(tenant, sec)
 			}
 		}
 	}
@@ -2583,6 +2604,9 @@ func (s *ClusterSyncer) recomputeLiveImageRefs() {
 			ownerKey := tenant + "/" + vmName
 			if id := annString(u, "ark.cloud/image-id"); id != "" {
 				addImageRef(id, ownerKey)
+			}
+			if sec := extractVMIOrDiskSecretName(u, "spec", "volumes"); sec != "" {
+				addSecretRef(tenant, sec)
 			}
 		}
 	}
@@ -2607,6 +2631,32 @@ func (s *ClusterSyncer) recomputeLiveImageRefs() {
 		hook()
 	}
 	obs.SyncLiveReferences(liveImageRefs)
+	obs.SyncLiveSecretRefs(liveSecretRefs)
+}
+
+func extractVMCloudInitSecretName(u *unstructured.Unstructured) string {
+	return extractVMIOrDiskSecretName(u, "spec", "template", "spec", "volumes")
+}
+
+func extractVMIOrDiskSecretName(u *unstructured.Unstructured, volPath ...string) string {
+	if u == nil {
+		return ""
+	}
+	vols, ok, _ := unstructured.NestedSlice(u.Object, volPath...)
+	if !ok {
+		return ""
+	}
+	for _, item := range vols {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		secName, _, _ := unstructured.NestedString(m, "cloudInitNoCloud", "secretRef", "name")
+		if strings.TrimSpace(secName) != "" {
+			return strings.TrimSpace(secName)
+		}
+	}
+	return ""
 }
 
 func extractVMDataSourceImageIDs(u *unstructured.Unstructured) []string {
