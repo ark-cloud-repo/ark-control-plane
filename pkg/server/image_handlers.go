@@ -339,6 +339,15 @@ func defaultStoragePoolFromStore(store *cache.Store) string {
 	return ""
 }
 
+func (s *services) resolveDefaultBootPool() string {
+	if s.storageAdmin != nil {
+		if def := s.storageAdmin.GitDefaultPool(); def != "" {
+			return def
+		}
+	}
+	return defaultStoragePoolFromStore(s.store)
+}
+
 var ErrImageRefConflict = errors.New("IMAGE_REF_CONFLICT")
 
 func rawOpForEnrichment(
@@ -400,8 +409,37 @@ func (s *services) enrichAndPrepareTransactionOps(
 		if opClone.Spec != nil {
 			specMap = opClone.Spec.AsMap()
 		}
-		if opClone.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE || opClone.Kind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || len(specMap) == 0 {
+		if opClone.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE || len(specMap) == 0 {
 			continue
+		}
+		if opClone.Kind == arkv1.ResourceKind_RESOURCE_KIND_VOLUME {
+			if opClone.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE && reserveClones && s.storageAdmin != nil {
+				reqPool := strings.TrimSpace(strFromMap(specMap, "pool_name"))
+				if reqPool == "" {
+					reqPool = strings.TrimSpace(strFromMap(specMap, "storage_pool"))
+				}
+				resolvedPool, pErr := s.storageAdmin.ResolveExplicitStoragePool(reqPool)
+				if pErr != nil {
+					releaseAll(false)
+					return nil, nil, nil, nil, storageAdminConnectError(pErr)
+				}
+				specMap["pool_name"] = resolvedPool
+				if st, sErr := structpb.NewStruct(specMap); sErr == nil {
+					opClone.Spec = st
+				}
+			}
+			continue
+		}
+		if opClone.Kind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE {
+			continue
+		}
+		if reserveClones && s.storageAdmin != nil {
+			for _, ref := range extractSpecStoragePools(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, specMap) {
+				if _, pErr := s.storageAdmin.ResolveExplicitStoragePool(ref.pool); pErr != nil {
+					releaseAll(false)
+					return nil, nil, nil, nil, storageAdminConnectError(pErr)
+				}
+			}
 		}
 		imgID := strings.TrimSpace(strFromMap(specMap, "image_id"))
 		if imgID == "" || s.imageReg == nil {
@@ -441,7 +479,7 @@ func (s *services) enrichAndPrepareTransactionOps(
 				SourceRef:  strings.TrimSpace(img.SourceRef),
 			}
 		}
-		if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
+		if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.resolveDefaultBootPool); eErr != nil {
 			releaseAll(false)
 			return nil, nil, nil, nil, eErr
 		}
@@ -482,7 +520,7 @@ func verifyCatalogImageForCommit(
 	return nil
 }
 
-func enrichVMImageSpec(specMap, rawSpec map[string]any, img *arkv1.CatalogImage, store *cache.Store) error {
+func enrichVMImageSpec(specMap, rawSpec map[string]any, img *arkv1.CatalogImage, defaultPoolFn func() string) error {
 	if specMap == nil || img == nil {
 		return nil
 	}
@@ -516,8 +554,8 @@ func enrichVMImageSpec(specMap, rawSpec map[string]any, img *arkv1.CatalogImage,
 		reqMin = 1
 	}
 	specMap["image_min_disk_gib"] = reqMin
-	if strings.TrimSpace(strFromMap(specMap, "boot_storage_pool")) == "" {
-		if defPool := defaultStoragePoolFromStore(store); defPool != "" {
+	if strings.TrimSpace(strFromMap(specMap, "boot_storage_pool")) == "" && defaultPoolFn != nil {
+		if defPool := defaultPoolFn(); defPool != "" {
 			specMap["boot_storage_pool"] = defPool
 		}
 	}

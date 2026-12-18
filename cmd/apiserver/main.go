@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/server"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
@@ -95,6 +97,7 @@ func main() {
 	tlsNodeIP := flag.String("tls-node-ip", "", "node IP SAN for generated leaf certificate")
 	tlsRenewBeforeSecs := flag.Int64("tls-renew-before-secs", 2592000, "renew certificate window in seconds")
 	fluxGitSecretName := flag.String("flux-git-secret-name", "ark-git-internal-token", "Flux Git repository secret name for CA sync")
+	probeCAConfigMap := flag.String("probe-ca-configmap", "ark-probe-ca", "ConfigMap name for ark-disk-probe cluster CA sync")
 	imageImportAllowPrivateLAN := flag.Bool("image-import-allow-private-lan", false, "allow private LAN CIDRs for image URL imports")
 	imageImportAllowHTTP := flag.Bool("image-import-allow-http", false, "allow plaintext HTTP URLs for image imports")
 	imageImportAllowedCIDRs := flag.String("image-import-allowed-cidrs", "", "comma-separated CIDR allowlist for image URL imports")
@@ -137,6 +140,7 @@ func main() {
 	applyEnvFallbackIfUnset(explicit, "flux-kustomization-name", fluxKustomizationName, "ARK_FLUX_KUSTOMIZATION_NAME")
 	applyEnvFallbackIfUnset(explicit, "flux-source-name", fluxSourceName, "ARK_FLUX_SOURCE_NAME")
 	applyEnvFallbackIfUnset(explicit, "flux-git-secret-name", fluxGitSecretName, "ARK_FLUX_GIT_SECRET_NAME")
+	applyEnvFallbackIfUnset(explicit, "probe-ca-configmap", probeCAConfigMap, "ARK_PROBE_CA_CONFIGMAP")
 	applyEnvFallbackIfUnset(explicit, "tls-legacy-dir", tlsLegacyDir, "ARK_LEGACY_TLS_DIR")
 	applyEnvFallbackIfUnset(explicit, "tls-secret-dir", tlsSecretDir, "ARK_TLS_SECRET_DIR")
 	applyEnvFallbackIfUnset(explicit, "tls-pvc-dir", tlsPVCDir, "ARK_PVC_TLS_DIR")
@@ -177,14 +181,16 @@ func main() {
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer syncCancel()
 		if syncErr := tlsutil.SyncTLSAndFluxCA(syncCtx, tlsutil.SyncConfig{
-			SecretDir:      *tlsSecretDir,
-			PVCDir:         *tlsPVCDir,
-			OutDir:         *tlsOutDir,
-			NodeIP:         *tlsNodeIP,
-			RenewBefore:    time.Duration(*tlsRenewBeforeSecs) * time.Second,
-			FluxNamespace:  *fluxNamespace,
-			FluxSecretName: *fluxGitSecretName,
-			KubeClient:     syncKube,
+			SecretDir:            *tlsSecretDir,
+			PVCDir:               *tlsPVCDir,
+			OutDir:               *tlsOutDir,
+			NodeIP:               *tlsNodeIP,
+			RenewBefore:          time.Duration(*tlsRenewBeforeSecs) * time.Second,
+			FluxNamespace:        *fluxNamespace,
+			FluxSecretName:       *fluxGitSecretName,
+			ProbeCANamespace:     *namespace,
+			ProbeCAConfigMapName: *probeCAConfigMap,
+			KubeClient:           syncKube,
 		}); syncErr != nil {
 			log.Fatalf("tls-sync: %v", syncErr)
 		}
@@ -330,15 +336,25 @@ func main() {
 		imgBackend = images.NewMemoryBackend()
 		ciStore = images.NewMemoryCloudInitSecretStore()
 	}
+	var storageMgr *storageadmin.Manager
 	imgReg := images.NewRegistry(images.RegistryOptions{
 		Backend:         imgBackend,
 		StartRecovering: *mode == "kubernetes",
 		SSRFPolicy:      ssrfPolicy,
 		PoolExists: func(name string) bool {
+			if storageMgr != nil {
+				_, err := storageMgr.ResolveExplicitStoragePool(name)
+				return err == nil
+			}
 			_, ok := store.GetStoragePool(name)
 			return ok
 		},
 		DefaultPool: func() string {
+			if storageMgr != nil {
+				if def := storageMgr.GitDefaultPool(); def != "" {
+					return def
+				}
+			}
 			pools := store.ListStoragePools()
 			for _, p := range pools {
 				if p != nil && p.DefaultPool {
@@ -403,7 +419,6 @@ func main() {
 			log.Printf("sync git image references: %v", err)
 		}
 	}
-	go runImageHousekeeping(rootCtx, imgReg, ciMgr, engine, store, tryCompleteImageRecovery)
 
 	if *pluginsDir != "" {
 		count, err := plugins.ScanAndRegister(*pluginsDir, store)
@@ -417,6 +432,7 @@ func main() {
 
 	var tlsCfg *tls.Config
 	var caFingerprint string
+	var probeClient storageadmin.ProbeLiveClient
 	if *tlsEnabled {
 		sans := splitCSV(*tlsSANS)
 		if nodeIP != "" {
@@ -431,6 +447,14 @@ func main() {
 		}
 		tlsCfg = tlsutil.ServerTLSConfig(bundle.Certificate)
 		caFingerprint = bundle.CAFingerprint
+		if caPEM := extractProbeCAPEM(bundle, *tlsCert); len(caPEM) > 0 {
+			pc, pcErr := storageadmin.NewHTTPMTLSProbeClient(caPEM, bundle.Certificate)
+			if pcErr != nil {
+				log.Printf("init probe mTLS client warning: %v", pcErr)
+			} else {
+				probeClient = pc
+			}
+		}
 		log.Printf("tls enabled (ca_fingerprint=%s)", caFingerprint)
 	}
 
@@ -463,27 +487,14 @@ func main() {
 	}
 	jevClient := jevbridge.NewClientWithToken(*jevMCPURL, *jevMCPToken)
 
-	opts := server.ServerOptions{
-		AllowedOrigins:    origins,
-		GitAuthToken:      *gitAuthToken,
-		JoinManager:       joinMgr,
-		TokenManager:      tokenMgr,
-		AdminUser:         *adminUser,
-		AdminPasswordHash: *adminPasswordHash,
-		RequireAuth:       *requireAuth,
-		PacketTracer:      packetTracer,
-		JevBridge:         jevClient,
-		BatchWatchdog:     bw,
-		ImageRegistry:     imgReg,
-		CloudInitManager:  ciMgr,
-	}
+	var postCommitHook server.PostCommitHook
 	if *fluxWebhookURL != "" || (*mode == "kubernetes" && dynClient != nil) {
 		notifier := k8s.NewFluxNotifier(*fluxWebhookURL, *fluxWebhookSecret)
 		if *mode == "kubernetes" && dynClient != nil {
 			notifier.WithKubernetesClient(dynClient, *fluxNamespace, *fluxWebhookBaseURL, *fluxReceiverName).
 				WithFluxTargets(*fluxSourceName, *fluxKustomizationName)
 		}
-		opts.PostCommitHook = func(_ context.Context, revID, tenantID string, paths []string) {
+		postCommitHook = func(_ context.Context, revID, tenantID string, paths []string) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -494,14 +505,57 @@ func main() {
 		}
 	}
 
+	storageOpts := storageadmin.ManagerOptions{
+		Store:      store,
+		Engine:     engine,
+		SingleNode: store.SingleNodeCluster(),
+	}
+	if postCommitHook != nil {
+		storageOpts.PostCommit = func(ctx context.Context, revID string, paths []string) {
+			postCommitHook(ctx, revID, "system", paths)
+		}
+	}
+	if *mode == "kubernetes" && kubeClient != nil {
+		fenceClient := storageadmin.NewKubeFenceClusterClientWithDynamic(kubeClient, dynClient, k8sCfg)
+		storageOpts.FenceClient = fenceClient
+		storageOpts.ProbeClient = probeClient
+		storageOpts.LegacyStamper = fenceClient.StampLegacyStoragePruneDisabled
+	}
+	storageMgr = storageadmin.NewManager(storageOpts)
+
+	opts := server.ServerOptions{
+		AllowedOrigins:    origins,
+		GitAuthToken:      *gitAuthToken,
+		PostCommitHook:    postCommitHook,
+		JoinManager:       joinMgr,
+		TokenManager:      tokenMgr,
+		AdminUser:         *adminUser,
+		AdminPasswordHash: *adminPasswordHash,
+		RequireAuth:       *requireAuth,
+		PacketTracer:      packetTracer,
+		JevBridge:         jevClient,
+		BatchWatchdog:     bw,
+		ImageRegistry:     imgReg,
+		CloudInitManager:  ciMgr,
+		StorageAdmin:      storageMgr,
+	}
+
 	srv := server.NewServerWithOptions(store, engine, val, upg, proxy, opts)
+	if *mode == "kubernetes" && syncer != nil {
+		syncer.SetStorageRuntimeObserver(&clusterStorageObserver{ctx: rootCtx, mgr: storageMgr, srv: srv})
+		syncer.ReconcileStorageRuntime()
+	}
 	bootCtx, bootCancel := context.WithTimeout(rootCtx, 15*time.Second)
 	if bootCount, bootErr := srv.BootstrapManagedTenantPolicies(bootCtx); bootErr != nil {
 		log.Printf("bootstrap managed tenant policies: %v", bootErr)
 	} else if bootCount > 0 {
 		log.Printf("bootstrapped %d tenant policy manifest(s)", bootCount)
 	}
+	if seedErr := storageMgr.EnsureStorageInfraSeed(bootCtx); seedErr != nil {
+		log.Printf("ensure storage infra seed: %v", seedErr)
+	}
 	bootCancel()
+	go runImageHousekeeping(rootCtx, imgReg, ciMgr, storageMgr, engine, store, tryCompleteImageRecovery)
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -708,10 +762,42 @@ func parseImageSSRFPolicy(allowLAN, allowHTTP bool, rawCIDRs string) (images.SSR
 	return policy, nil
 }
 
+type clusterStorageObserver struct {
+	ctx context.Context
+	mgr *storageadmin.Manager
+	srv *server.Server
+}
+
+func (o *clusterStorageObserver) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	if o.mgr.UpdateBackendRuntimeState(backendID, status, detail, readyPods, desiredPods) && o.srv != nil {
+		ctx := o.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		o.srv.PublishBackendRuntimeUpdate(ctx, backendID)
+	}
+}
+
+func extractProbeCAPEM(bundle *tlsutil.Bundle, tlsCertPath string) []byte {
+	if trimmed := strings.TrimSpace(tlsCertPath); trimmed != "" {
+		if raw, err := os.ReadFile(filepath.Join(filepath.Dir(trimmed), "ca.crt")); err == nil && len(raw) > 0 {
+			return raw
+		}
+	}
+	if bundle != nil && bundle.CACert != nil && len(bundle.CACert.Raw) > 0 {
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: bundle.CACert.Raw})
+	}
+	return nil
+}
+
 func runImageHousekeeping(
 	ctx context.Context,
 	imgReg *images.Registry,
 	ciMgr *images.CloudInitManager,
+	storageMgr *storageadmin.Manager,
 	engine *gitengine.Engine,
 	store *cache.Store,
 	onTickRecovery func(),
@@ -728,6 +814,13 @@ func runImageHousekeeping(
 			}
 			if imgReg != nil {
 				imgReg.SweepExpiredUploads(ctx)
+			}
+			if storageMgr != nil {
+				sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				if err := storageMgr.EnsureStorageInfraSeed(sweepCtx); err != nil {
+					log.Printf("housekeeping ensure storage infra seed: %v", err)
+				}
+				cancel()
 			}
 			if ciMgr != nil && engine != nil && ciMgr.IsLiveSynced() {
 				files, err := engine.CurrentTreeFiles()

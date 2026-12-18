@@ -22,6 +22,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
@@ -53,6 +54,8 @@ type services struct {
 	batchWatchdog               *watchdog.BatchWatchdog
 	imageReg                    *images.Registry
 	cloudInitMgr                *images.CloudInitManager
+	storageAdmin                *storageadmin.Manager
+	storageHub                  *storageAdminBroadcaster
 	requireAuth                 bool
 	stagedObserver              StagedTraceObserver
 	cpObserver                  CherryPickTraceObserver
@@ -89,6 +92,20 @@ func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv
 	}
 	if resKind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && images.HasCloudInitCredentials(req.Msg.CloudInitInput) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cloud_init_input is only supported for virtual machine workloads"))
+	}
+	if resKind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && s.storageAdmin != nil && req.Msg.Spec != nil {
+		if bootPool := strings.TrimSpace(req.Msg.Spec.BootStoragePool); bootPool != "" {
+			if _, pErr := s.storageAdmin.ResolveExplicitStoragePool(bootPool); pErr != nil {
+				return nil, storageAdminConnectError(pErr)
+			}
+		}
+		for _, v := range req.Msg.Spec.Volumes {
+			if v != nil && strings.TrimSpace(v.StoragePool) != "" {
+				if _, pErr := s.storageAdmin.ResolveExplicitStoragePool(v.StoragePool); pErr != nil {
+					return nil, storageAdminConnectError(pErr)
+				}
+			}
+		}
 	}
 	specMap := workloadSpecToMap(req.Msg.Name, req.Msg.TargetNode, req.Msg.Spec)
 	specStruct, err := structpb.NewStruct(specMap)
@@ -625,8 +642,33 @@ func (s *services) WatchTopology(ctx context.Context, req *connect.Request[arkv1
 	}
 }
 
-func (s *services) ListStoragePools(_ context.Context, _ *connect.Request[arkv1.ListStoragePoolsRequest]) (*connect.Response[arkv1.ListStoragePoolsResponse], error) {
-	return connect.NewResponse(&arkv1.ListStoragePoolsResponse{Pools: s.store.ListStoragePools()}), nil
+func (s *services) ListStoragePools(ctx context.Context, _ *connect.Request[arkv1.ListStoragePoolsRequest]) (*connect.Response[arkv1.ListStoragePoolsResponse], error) {
+	byName := make(map[string]*arkv1.StoragePool)
+	for _, p := range s.store.ListStoragePools() {
+		if p != nil {
+			if s.storageAdmin != nil {
+				if _, err := s.storageAdmin.ResolveExplicitStoragePool(p.Name); errors.Is(err, storageadmin.ErrPoolTombstoned) {
+					continue
+				}
+			}
+			byName[p.Name] = proto.Clone(p).(*arkv1.StoragePool)
+		}
+	}
+	if s.storageAdmin != nil {
+		if resp, err := s.storageAdmin.ListStorageBackends(ctx); err == nil && resp != nil {
+			for _, p := range resp.Pools {
+				if p != nil {
+					byName[p.Name] = proto.Clone(p).(*arkv1.StoragePool)
+				}
+			}
+		}
+	}
+	out := make([]*arkv1.StoragePool, 0, len(byName))
+	for _, p := range byName {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return connect.NewResponse(&arkv1.ListStoragePoolsResponse{Pools: out}), nil
 }
 
 func (s *services) ListVolumes(_ context.Context, req *connect.Request[arkv1.ListVolumesRequest]) (*connect.Response[arkv1.ListVolumesResponse], error) {
@@ -635,8 +677,14 @@ func (s *services) ListVolumes(_ context.Context, req *connect.Request[arkv1.Lis
 
 func (s *services) CreateVolume(ctx context.Context, req *connect.Request[arkv1.CreateVolumeRequest]) (*connect.Response[arkv1.CreateVolumeResponse], error) {
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
-	poolName := req.Msg.PoolName
-	if poolName == "" {
+	poolName := strings.TrimSpace(req.Msg.PoolName)
+	if s.storageAdmin != nil {
+		resolved, err := s.storageAdmin.ResolveExplicitStoragePool(poolName)
+		if err != nil {
+			return nil, storageAdminConnectError(err)
+		}
+		poolName = resolved
+	} else if poolName == "" {
 		pools := s.store.ListStoragePools()
 		for _, p := range pools {
 			if p.DefaultPool {
@@ -1262,6 +1310,39 @@ func (s *services) ValidateTransaction(ctx context.Context, req *connect.Request
 						ErrorCode:    clusterNetworkErrorCode(netErr),
 						ErrorMessage: netErr.Error(),
 					})
+				}
+			}
+			if s.storageAdmin != nil && op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				for _, ref := range extractSpecStoragePools(op.Kind, specMap) {
+					if _, pErr := s.storageAdmin.ResolveExplicitStoragePool(ref.pool); pErr != nil {
+						valid = false
+						code := storagePoolErrorCode(pErr)
+						updated := false
+						for _, r := range results {
+							if r != nil && r.OperationId == op.OperationId {
+								if r.Passed || r.ErrorCode == "UNKNOWN_POOL" || r.ErrorCode == "STORAGE_POOL_NOT_FOUND" {
+									r.Passed = false
+									r.Stage = "preflight"
+									r.Field = "spec." + ref.field
+									r.ErrorCode = code
+									r.ErrorMessage = pErr.Error()
+									updated = true
+									break
+								}
+							}
+						}
+						if !updated && !hasFailedValidationResult(results, op.OperationId) {
+							results = append(results, &arkv1.OperationValidationResult{
+								OperationId:  op.OperationId,
+								Passed:       false,
+								Stage:        "preflight",
+								Field:        "spec." + ref.field,
+								ErrorCode:    code,
+								ErrorMessage: pErr.Error(),
+							})
+						}
+						break
+					}
 				}
 			}
 		}
@@ -2009,7 +2090,15 @@ func (s *services) applyTransactionCoreWithCloudInit(
 							if vErr := verifyCatalogImageForCommit(imgID, img, snap, hasSnap, priorSpec); vErr != nil {
 								return nil, vErr
 							}
-							if eErr := enrichVMImageSpec(specMap, rawSpec, img, s.store); eErr != nil {
+							leaseDefaultPoolFn := func() string {
+								if s.storageAdmin != nil {
+									if def := storageadmin.DefaultPoolFromFiles(currentFiles, s.store); def != "" {
+										return def
+									}
+								}
+								return defaultStoragePoolFromStore(s.store)
+							}
+							if eErr := enrichVMImageSpec(specMap, rawSpec, img, leaseDefaultPoolFn); eErr != nil {
 								return nil, eErr
 							}
 						} else if enriched, hasEnriched := enrichedByOpID[opCopy.OperationId]; hasEnriched {
@@ -2047,6 +2136,11 @@ func (s *services) applyTransactionCoreWithCloudInit(
 
 				if netErr := s.validateOpClusterNetworks(opCopy, specMap, currentFiles, queuedDeletes, batchNetOwners, batchSubnetVpcs, leasePathWasInGit); netErr != nil {
 					return nil, netErr
+				}
+				if s.storageAdmin != nil {
+					if poolErr := validateOpStoragePoolsAgainstGitFiles(opCopy, specMap, currentFiles); poolErr != nil {
+						return nil, poolErr
+					}
 				}
 
 				if s.batchWatchdog == nil && opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {

@@ -210,15 +210,32 @@ func (m *Manager) SetDiskObserver(fn func(arkv1.WatchEventType, string, string, 
 	m.invMu.Unlock()
 }
 
-func (m *Manager) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
-	m.invMu.Lock()
-	m.backendStates[backendID] = backendRuntimeState{
+func (m *Manager) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) bool {
+	next := backendRuntimeState{
 		Status:       status,
 		StatusDetail: detail,
 		ReadyPods:    readyPods,
 		DesiredPods:  desiredPods,
 	}
+	m.invMu.Lock()
+	prev, had := m.backendStates[backendID]
+	changed := !had || prev != next
+	m.backendStates[backendID] = next
 	m.invMu.Unlock()
+	return changed
+}
+
+func (m *Manager) GetBackendSnapshot(ctx context.Context, backendID string) (*arkv1.StorageBackend, bool) {
+	resp, err := m.ListStorageBackends(ctx)
+	if err != nil || resp == nil {
+		return nil, false
+	}
+	for _, b := range resp.Backends {
+		if b != nil && b.Id == backendID {
+			return b, true
+		}
+	}
+	return nil, false
 }
 
 func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
@@ -354,37 +371,69 @@ func buildInitialStorageSeedOps() ([]gitengine.BundleOp, error) {
 	return ops, nil
 }
 
-func (m *Manager) GitDefaultPool() string {
-	if m.engine != nil {
-		if files, err := m.engine.CurrentTreeFiles(); err == nil {
-			pools := parseAllPoolsFromFiles(files)
-			for _, p := range pools {
-				if p.DefaultPool && !p.Draining {
-					return p.Name
-				}
-			}
-			if p, ok := pools["local-path"]; ok && !p.Draining {
+func DefaultPoolFromFiles(files map[string][]byte, store *cache.Store) string {
+	if len(files) > 0 {
+		pools := parseAllPoolsFromFiles(files)
+		for _, p := range pools {
+			if p.DefaultPool && !p.Draining {
 				return p.Name
 			}
-			var fallback string
-			for _, p := range pools {
-				if fallback == "" || p.Name < fallback {
-					fallback = p.Name
-				}
-			}
-			if fallback != "" {
-				return fallback
+		}
+		if p, ok := pools["local-path"]; ok && !p.Draining {
+			return p.Name
+		}
+		var fallback string
+		for _, p := range pools {
+			if fallback == "" || p.Name < fallback {
+				fallback = p.Name
 			}
 		}
+		if fallback != "" {
+			return fallback
+		}
 	}
-	if m.store != nil {
-		for _, p := range m.store.ListStoragePools() {
+	if store != nil {
+		for _, p := range store.ListStoragePools() {
 			if p != nil && p.DefaultPool && !p.Draining {
 				return p.Name
 			}
 		}
 	}
 	return "local-path"
+}
+
+func (m *Manager) GitDefaultPool() string {
+	var files map[string][]byte
+	if m.engine != nil {
+		if f, err := m.engine.CurrentTreeFiles(); err == nil {
+			files = f
+		}
+	}
+	return DefaultPoolFromFiles(files, m.store)
+}
+
+func ValidatePoolInGitFiles(poolName string, files map[string][]byte) (bool, error) {
+	trimmed := strings.TrimSpace(poolName)
+	if trimmed == "" {
+		return false, nil
+	}
+	if err := ValidatePoolName(trimmed); err != nil {
+		return false, err
+	}
+	if files == nil {
+		return false, nil
+	}
+	if _, tomb := files[TombstoneGitPath(trimmed)]; tomb {
+		return true, ErrPoolTombstoned
+	}
+	if raw, ok := files[PoolGitPath(trimmed)]; ok {
+		parsed := parsePoolDoc(trimmed, raw)
+		if parsed.Draining {
+			return true, ErrPoolHasActivePVCs
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func (m *Manager) ResolveExplicitStoragePool(requested string) (string, error) {
@@ -396,14 +445,11 @@ func (m *Manager) ResolveExplicitStoragePool(requested string) (string, error) {
 		if m.engine != nil {
 			files, err := m.engine.CurrentTreeFiles()
 			if err == nil {
-				if _, tomb := files[TombstoneGitPath(trimmed)]; tomb {
-					return "", ErrPoolTombstoned
+				found, gErr := ValidatePoolInGitFiles(trimmed, files)
+				if gErr != nil {
+					return "", gErr
 				}
-				if raw, ok := files[PoolGitPath(trimmed)]; ok {
-					parsed := parsePoolDoc(trimmed, raw)
-					if parsed.Draining {
-						return "", ErrPoolHasActivePVCs
-					}
+				if found {
 					return trimmed, nil
 				}
 			}

@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -1477,6 +1478,54 @@ func (k *KubeFenceClusterClient) VerifyProbeTokenAndPod(ctx context.Context, bea
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 	}, nil
+}
+
+func (k *KubeFenceClusterClient) StampLegacyStoragePruneDisabled(ctx context.Context) error {
+	if k == nil || (k.kube == nil && k.dyn == nil) {
+		return errors.New("kubernetes client unavailable for legacy prune stamp")
+	}
+	patchPayload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{
+				AnnotationFluxPrune: "disabled",
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if k.kube != nil {
+		if _, pErr := k.kube.StorageV1().StorageClasses().Patch(
+			ctx, "local-path", types.MergePatchType, patchPayload, metav1.PatchOptions{},
+		); pErr != nil && !apierrors.IsNotFound(pErr) {
+			return fmt.Errorf("stamp prune=disabled on StorageClass/local-path: %w", pErr)
+		}
+		if _, pErr := k.kube.CoreV1().ConfigMaps("local-path-storage").Patch(
+			ctx, "local-path-config", types.MergePatchType, patchPayload, metav1.PatchOptions{},
+		); pErr != nil && !apierrors.IsNotFound(pErr) {
+			return fmt.Errorf("stamp prune=disabled on ConfigMap/local-path-storage/local-path-config: %w", pErr)
+		}
+	}
+	if k.dyn != nil {
+		hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+		targets := []struct {
+			ns   string
+			name string
+		}{
+			{ns: "csi-nfs", name: "csi-driver-nfs"},
+			{ns: "democratic-csi", name: "democratic-csi"},
+			{ns: "longhorn-system", name: "longhorn"},
+			{ns: "rook-ceph", name: "rook-ceph"},
+		}
+		for _, t := range targets {
+			if _, pErr := k.dyn.Resource(hrGVR).Namespace(t.ns).Patch(
+				ctx, t.name, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+			); pErr != nil && !apierrors.IsNotFound(pErr) && !meta.IsNoMatchError(pErr) {
+				return fmt.Errorf("stamp prune=disabled on HelmRelease/%s/%s: %w", t.ns, t.name, pErr)
+			}
+		}
+	}
+	return nil
 }
 
 func isNodeReady(n *corev1.Node) bool {

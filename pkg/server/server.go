@@ -23,6 +23,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
@@ -65,6 +66,7 @@ type ServerOptions struct {
 	SimulateCrashBeforeWatchdog bool
 	ImageRegistry               *images.Registry
 	CloudInitManager            *images.CloudInitManager
+	StorageAdmin                *storageadmin.Manager
 }
 
 type Server struct {
@@ -77,6 +79,8 @@ type Server struct {
 	ghostDrafts                 *GhostDraftStore
 	imageReg                    *images.Registry
 	cloudInitMgr                *images.CloudInitManager
+	storageAdmin                *storageadmin.Manager
+	storageHub                  *storageAdminBroadcaster
 	simulateCrashBeforeWatchdog *atomic.Bool
 	opts                        ServerOptions
 	handler                     http.Handler
@@ -104,17 +108,36 @@ func NewServerWithOptions(
 	if bw == nil && !opts.DisableBatchWatchdog {
 		bw = watchdog.NewBatchWatchdog(store, engine, val, nil)
 	}
+	storageMgr := opts.StorageAdmin
+	if storageMgr == nil {
+		var postCommit storageadmin.PostCommitNotifyFunc
+		if opts.PostCommitHook != nil {
+			postCommit = func(ctx context.Context, revID string, paths []string) {
+				opts.PostCommitHook(ctx, revID, "system", paths)
+			}
+		}
+		storageMgr = storageadmin.NewManager(storageadmin.ManagerOptions{
+			Store:      store,
+			Engine:     engine,
+			SingleNode: store != nil && store.SingleNodeCluster(),
+			PostCommit: postCommit,
+		})
+	}
+	storageHub := newStorageAdminBroadcaster()
+	storageMgr.SetBackendObserver(storageHub.PublishBackend)
+	storageMgr.SetDiskObserver(storageHub.PublishDisk)
+
 	imgReg := opts.ImageRegistry
 	if imgReg == nil {
 		imgReg = images.NewRegistry(images.RegistryOptions{
 			PoolExists: func(name string) bool {
-				if store == nil {
-					return false
-				}
-				_, ok := store.GetStoragePool(name)
-				return ok
+				_, err := storageMgr.ResolveExplicitStoragePool(name)
+				return err == nil
 			},
 			DefaultPool: func() string {
+				if def := storageMgr.GitDefaultPool(); def != "" {
+					return def
+				}
 				return defaultStoragePoolFromStore(store)
 			},
 			SSRFPolicy: images.SSRFPolicy{
@@ -155,6 +178,8 @@ func NewServerWithOptions(
 		ghostDrafts:                 newGhostDraftStore(),
 		imageReg:                    imgReg,
 		cloudInitMgr:                ciMgr,
+		storageAdmin:                storageMgr,
+		storageHub:                  storageHub,
 		simulateCrashBeforeWatchdog: crashFlag,
 		opts:                        opts,
 	}
@@ -232,6 +257,21 @@ func (s *Server) CloudInitManager() *images.CloudInitManager {
 	return s.cloudInitMgr
 }
 
+func (s *Server) StorageAdmin() *storageadmin.Manager {
+	return s.storageAdmin
+}
+
+func (s *Server) PublishBackendRuntimeUpdate(ctx context.Context, backendID string) {
+	if s == nil || s.storageAdmin == nil || s.storageHub == nil {
+		return
+	}
+	b, ok := s.storageAdmin.GetBackendSnapshot(ctx, backendID)
+	if !ok || b == nil {
+		return
+	}
+	s.storageHub.PublishBackend(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, b, nil, "")
+}
+
 func (s *Server) SetSimulateCrashBeforeWatchdog(enabled bool) {
 	s.simulateCrashBeforeWatchdog.Store(enabled)
 }
@@ -293,6 +333,8 @@ func (s *Server) buildHandler() http.Handler {
 		batchWatchdog:               s.batchWatchdog,
 		imageReg:                    s.imageReg,
 		cloudInitMgr:                s.cloudInitMgr,
+		storageAdmin:                s.storageAdmin,
+		storageHub:                  s.storageHub,
 		requireAuth:                 s.opts.RequireAuth,
 		stagedObserver:              s.opts.StagedObserver,
 		cpObserver:                  s.opts.CherryPickObserver,
@@ -323,6 +365,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p11, h11)
 	p12, h12 := arkv1connect.NewImageServiceHandler(svc, connect.WithReadMaxBytes(8*1024*1024))
 	mux.Handle(p12, h12)
+	p13, h13 := arkv1connect.NewStorageAdminServiceHandler(svc)
+	mux.Handle(p13, h13)
+	p14, h14 := arkv1connect.NewNodeDiskProbeServiceHandler(svc)
+	mux.Handle(p14, h14)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))

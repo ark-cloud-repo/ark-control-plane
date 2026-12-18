@@ -1972,3 +1972,95 @@ func makeCustomCA(t *testing.T, cn string, now time.Time, configure func(*x509.C
 	caKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return caKey, caCert, caPEM, caKeyPEM
 }
+
+func TestSyncTLSAndProbeCAConfigMap(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	secDir := filepath.Join(tmp, "sec")
+	pvcDir := filepath.Join(tmp, "pvc")
+	outDir := filepath.Join(tmp, "out")
+	_ = os.MkdirAll(secDir, 0o755)
+
+	caPEM, caKeyPEM, chainPEM, keyPEM := makeTestChain(t, 365*24*time.Hour, 90*24*time.Hour)
+	_ = os.WriteFile(filepath.Join(secDir, "ca.crt"), caPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(secDir, "ca.key"), caKeyPEM, 0o600)
+	_ = os.WriteFile(filepath.Join(secDir, "tls.crt"), chainPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(secDir, "tls.key"), keyPEM, 0o600)
+
+	client := fake.NewSimpleClientset(
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+			Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "ark-probe-ca", Namespace: "ark-system"},
+			Data:       map[string]string{},
+		},
+	)
+	cmPatches := 0
+	client.PrependReactor("patch", "configmaps", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		cmPatches++
+		return false, nil, nil
+	})
+	client.PrependReactor("create", "configmaps", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		t.Fatalf("SyncTLSAndFluxCA must never create ConfigMap ark-probe-ca")
+		return true, nil, nil
+	})
+
+	cfg := SyncConfig{
+		SecretDir:            secDir,
+		PVCDir:               pvcDir,
+		OutDir:               outDir,
+		NodeIP:               "192.168.200.72",
+		ProbeCANamespace:     "ark-system",
+		ProbeCAConfigMapName: "ark-probe-ca",
+		KubeClient:           client,
+	}
+	if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+		t.Fatalf("SyncTLSAndFluxCA initial: %v", err)
+	}
+	if cmPatches != 1 {
+		t.Fatalf("expected 1 ConfigMap patch, got %d", cmPatches)
+	}
+	cm, err := client.CoreV1().ConfigMaps("ark-system").Get(ctx, "ark-probe-ca", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get ark-probe-ca: %v", err)
+	}
+	if cm.Data["ca.crt"] != string(caPEM) {
+		t.Fatalf("ark-probe-ca ca.crt mismatch")
+	}
+
+	if err := SyncTLSAndFluxCA(ctx, cfg); err != nil {
+		t.Fatalf("SyncTLSAndFluxCA idempotent: %v", err)
+	}
+	if cmPatches != 1 {
+		t.Fatalf("expected idempotent no-op without extra patch, got %d", cmPatches)
+	}
+
+	missingClient := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+		Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+	})
+	missingClient.PrependReactor("create", "configmaps", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		t.Fatalf("must not create missing ConfigMap ark-probe-ca")
+		return true, nil, nil
+	})
+	cfgMissing := cfg
+	cfgMissing.KubeClient = missingClient
+	if err := SyncTLSAndFluxCA(ctx, cfgMissing); err != nil {
+		t.Fatalf("expected NotFound ConfigMap tolerated cleanly, got %v", err)
+	}
+
+	errClient := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "ark-git-internal-token", Namespace: "flux-system"},
+		Data:       map[string][]byte{"username": []byte("ark-git"), "password": []byte("tok")},
+	})
+	errClient.PrependReactor("get", "configmaps", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "ark-probe-ca", errors.New("forbidden"))
+	})
+	cfgErr := cfg
+	cfgErr.KubeClient = errClient
+	if err := SyncTLSAndFluxCA(ctx, cfgErr); err == nil {
+		t.Fatalf("expected non-NotFound ConfigMap get error to fail closed")
+	}
+}

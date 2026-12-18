@@ -166,3 +166,53 @@ func TestRequireAuthMiddlewareAndVerifier(t *testing.T) {
 		}
 	}
 }
+
+func TestReportNodeDisksBypassesAdminJWTMiddlewareOnly(t *testing.T) {
+	tm, err := NewTokenManager([]byte("unit-test-jwt-secret-key-32bytes!"))
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	validTok, _, err := tm.Sign("ops@ark", []string{"ark:operator"}, time.Hour)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	var gotHeader string
+	inner := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("Authorization")
+	})
+	handler := MiddlewareWithVerifier(tm, RequireAuthMiddleware(true)(inner))
+
+	reportReq := httptest.NewRequest(http.MethodPost, "/ark.v1.NodeDiskProbeService/ReportNodeDisks", nil)
+	reportReq.Header.Set("Authorization", "Bearer k8s-projected-probe-token")
+	reportRec := httptest.NewRecorder()
+	handler.ServeHTTP(reportRec, reportReq)
+	if reportRec.Code != http.StatusOK {
+		t.Fatalf("expected ReportNodeDisks to bypass admin JWT gate, got %d", reportRec.Code)
+	}
+	if gotHeader != "Bearer k8s-projected-probe-token" {
+		t.Fatalf("expected Authorization header preserved for TokenReview, got %q", gotHeader)
+	}
+
+	for _, protected := range []string{
+		"/ark.v1.NodeDiskProbeService/ProbeNodeDisks",
+		"/ark.v1.StorageAdminService/ListStorageBackends",
+		"/ark.v1.StorageAdminService/ProvisionNodeDisk",
+	} {
+		unauthReq := httptest.NewRequest(http.MethodPost, protected, nil)
+		unauthReq.Header.Set("Authorization", "Bearer k8s-projected-probe-token")
+		unauthRec := httptest.NewRecorder()
+		handler.ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for non-JWT token on %s, got %d", protected, unauthRec.Code)
+		}
+
+		jwtReq := httptest.NewRequest(http.MethodPost, protected, nil)
+		jwtReq.Header.Set("Authorization", "Bearer "+validTok)
+		jwtRec := httptest.NewRecorder()
+		handler.ServeHTTP(jwtRec, jwtReq)
+		if jwtRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 with valid JWT on %s, got %d", protected, jwtRec.Code)
+		}
+	}
+}

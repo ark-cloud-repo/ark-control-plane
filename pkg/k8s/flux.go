@@ -32,11 +32,13 @@ import (
 )
 
 const (
-	DefaultFluxWebhookBaseURL      = "http://webhook-receiver.flux-system.svc.cluster.local"
-	DefaultFluxReceiverName        = "ark-tenant-webhook"
-	DefaultFluxSourceName          = "ark-state-git"
-	DefaultFluxKustomizationName   = "ark-tenants"
-	DefaultFluxPrimaryPatchTimeout = 4 * time.Second
+	DefaultFluxWebhookBaseURL                   = "http://webhook-receiver.flux-system.svc.cluster.local"
+	DefaultFluxReceiverName                     = "ark-tenant-webhook"
+	DefaultFluxSourceName                       = "ark-state-git"
+	DefaultFluxKustomizationName                = "ark-tenants"
+	DefaultFluxStorageInfraKustomizationName    = "ark-storage-infra"
+	DefaultFluxStorageClustersKustomizationName = "ark-storage-clusters"
+	DefaultFluxPrimaryPatchTimeout              = 4 * time.Second
 )
 
 var (
@@ -215,6 +217,55 @@ func isCoreOnlyCommit(paths []string) bool {
 	return sawAny
 }
 
+func kustomizationTargetsForPaths(defaultTarget string, paths []string) []string {
+	def := strings.TrimSpace(defaultTarget)
+	if def == "" {
+		def = DefaultFluxKustomizationName
+	}
+	if len(paths) == 0 {
+		return []string{def}
+	}
+	wantDefault := false
+	wantInfra := false
+	wantClusters := false
+	for _, raw := range paths {
+		cleaned := strings.TrimPrefix(path.Clean(strings.TrimSpace(raw)), "/")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if cleaned == "core" || strings.HasPrefix(cleaned, "core/") {
+			continue
+		}
+		switch {
+		case cleaned == "storage/infra" || strings.HasPrefix(cleaned, "storage/infra/"):
+			wantInfra = true
+		case cleaned == "storage/clusters" || strings.HasPrefix(cleaned, "storage/clusters/"):
+			wantClusters = true
+		case cleaned == "storage" || strings.HasPrefix(cleaned, "storage/"):
+			wantInfra = true
+			wantClusters = true
+		default:
+			wantDefault = true
+		}
+	}
+	var out []string
+	if wantDefault {
+		out = append(out, def)
+	}
+	if wantInfra && DefaultFluxStorageInfraKustomizationName != def {
+		out = append(out, DefaultFluxStorageInfraKustomizationName)
+	} else if wantInfra && !wantDefault {
+		out = append(out, DefaultFluxStorageInfraKustomizationName)
+	}
+	if wantClusters && DefaultFluxStorageClustersKustomizationName != def && DefaultFluxStorageClustersKustomizationName != DefaultFluxStorageInfraKustomizationName {
+		out = append(out, DefaultFluxStorageClustersKustomizationName)
+	}
+	if len(out) == 0 {
+		return []string{def}
+	}
+	return out
+}
+
 func (n *FluxNotifier) derivePrimaryContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	budget := n.primaryTimeout
 	if budget <= 0 {
@@ -326,7 +377,7 @@ func (n *FluxNotifier) Notify(ctx context.Context, revision, tenantID string, pa
 	if hasPrimary {
 		parentExpiredBefore := ctx.Err() != nil
 		primaryCtx, cancelPrimary := n.derivePrimaryContext(ctx)
-		patches, pErr := n.patchFluxReconcileAnnotations(primaryCtx)
+		patches, pErr := n.patchFluxReconcileAnnotations(primaryCtx, paths)
 		cancelPrimary()
 		parentExpiredAfter := ctx.Err() != nil
 		if pErr == nil {
@@ -385,7 +436,7 @@ func (n *FluxNotifier) Notify(ctx context.Context, revision, tenantID string, pa
 	return primaryErr
 }
 
-func (n *FluxNotifier) patchFluxReconcileAnnotations(ctx context.Context) (int, error) {
+func (n *FluxNotifier) patchFluxReconcileAnnotations(ctx context.Context, paths []string) (int, error) {
 	fluxNS := strings.TrimSpace(n.fluxNamespace)
 	if fluxNS == "" {
 		fluxNS = DefaultFluxNamespace
@@ -398,6 +449,7 @@ func (n *FluxNotifier) patchFluxReconcileAnnotations(ctx context.Context) (int, 
 	if ksName == "" {
 		ksName = DefaultFluxKustomizationName
 	}
+	targets := kustomizationTargetsForPaths(ksName, paths)
 
 	patchPayload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
@@ -415,12 +467,14 @@ func (n *FluxNotifier) patchFluxReconcileAnnotations(ctx context.Context) (int, 
 	); err != nil {
 		return 1, fmt.Errorf("patch GitRepository/%s: %w", sourceName, sanitizeK8sClientError(err))
 	}
-	if _, err := n.dynClient.Resource(gvrFluxKustomization).Namespace(fluxNS).Patch(
-		ctx, ksName, types.MergePatchType, patchPayload, metav1.PatchOptions{},
-	); err != nil {
-		return 2, fmt.Errorf("patch Kustomization/%s: %w", ksName, sanitizeK8sClientError(err))
+	for i, targetKS := range targets {
+		if _, err := n.dynClient.Resource(gvrFluxKustomization).Namespace(fluxNS).Patch(
+			ctx, targetKS, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+		); err != nil {
+			return 2 + i, fmt.Errorf("patch Kustomization/%s: %w", targetKS, sanitizeK8sClientError(err))
+		}
 	}
-	return 2, nil
+	return 1 + len(targets), nil
 }
 
 func (n *FluxNotifier) postDynamicReceiverWebhook(ctx context.Context, callerID, revision, tenantID string, paths []string) error {
