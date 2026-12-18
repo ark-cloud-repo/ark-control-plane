@@ -70,7 +70,7 @@ func (s *services) ExecuteCherryPickRestore(
 			code = connect.CodeAlreadyExists
 		case "OWNER_CONFLICT":
 			code = connect.CodePermissionDenied
-		case "RESERVED_NAME":
+		case "RESERVED_NAME", "VPC_NOT_FOUND", "SUBNET_NOT_FOUND", "SUBNET_PARENT_VPC_NOT_FOUND":
 			code = connect.CodeInvalidArgument
 		}
 		return nil, connect.NewError(code, fmt.Errorf("%s: %s", impact.ConflictCode, impact.BlockerReason))
@@ -174,7 +174,7 @@ func (s *services) ExecuteCherryPickRestore(
 			if op.Spec != nil {
 				specMap = op.Spec.AsMap()
 			}
-			if netErr := s.validateOpClusterNetworks(op, specMap, currentFiles, nil, nil); netErr != nil {
+			if netErr := s.validateOpClusterNetworks(op, specMap, currentFiles, nil, nil, nil); netErr != nil {
 				return nil, netErr
 			}
 			pendingRec = watchdog.PendingBatchRecord{
@@ -232,7 +232,7 @@ func (s *services) ExecuteCherryPickRestore(
 		if errors.Is(err, ErrClusterNetworkOwnerConflict) {
 			return nil, connect.NewError(connect.CodePermissionDenied, err)
 		}
-		if errors.Is(err, ErrClusterNetworkReserved) {
+		if isClusterNetworkInvalidArgErr(err) {
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 		if errors.Is(err, ErrClusterNetworkConflict) {
@@ -353,19 +353,22 @@ func (s *services) evaluateCherryPick(
 		Spec:        specStruct,
 	}
 
-	valid, timing, results, _ := s.validator.ValidateOperationsOrdered(ctx, []*arkv1.TransactionOperation{op})
+	var gitFiles map[string][]byte
+	if s.engine != nil {
+		var fErr error
+		gitFiles, fErr = s.engine.CurrentTreeFiles()
+		if fErr != nil {
+			return nil, resKind, nil, nil, connect.NewError(connect.CodeInternal, fErr)
+		}
+	}
+	valid, timing, results, _ := s.validator.ValidateOperationsOrderedWithFiles(ctx, []*arkv1.TransactionOperation{op}, gitFiles)
 	var netConflictCode string
 	var netConflictMsg string
-	if s.engine != nil {
-		if gitFiles, fErr := s.engine.CurrentTreeFiles(); fErr == nil {
-			if netErr := s.validateOpClusterNetworks(op, snapDoc.Spec, gitFiles, nil, nil); netErr != nil {
-				valid = false
-				netConflictCode = "OWNER_CONFLICT"
-				if errors.Is(netErr, ErrClusterNetworkReserved) {
-					netConflictCode = "RESERVED_NAME"
-				}
-				netConflictMsg = netErr.Error()
-			}
+	if gitFiles != nil {
+		if netErr := s.validateOpClusterNetworks(op, snapDoc.Spec, gitFiles, nil, nil, nil); netErr != nil {
+			valid = false
+			netConflictCode = clusterNetworkErrorCode(netErr)
+			netConflictMsg = netErr.Error()
 		}
 	}
 	headAfter, hErr := s.engine.HeadRevision()

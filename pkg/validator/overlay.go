@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -30,6 +31,20 @@ type stagedWorkloadUsage struct {
 	memMib   uint64
 }
 
+type gitVpcEntry struct {
+	dirTenant string
+	docTenant string
+	prefix    netip.Prefix
+}
+
+type gitSubnetEntry struct {
+	dirTenant string
+	docTenant string
+	vpcID     string
+	prefix    netip.Prefix
+	gatewayIP string
+}
+
 type stagedOverlay struct {
 	vpcs                  map[string]netip.Prefix
 	subnets               map[string]stagedSubnetInfo
@@ -37,6 +52,8 @@ type stagedOverlay struct {
 	clusterSubnets        map[string]stagedClusterSubnetInfo
 	deletedClusterVpcs    map[string]bool
 	deletedClusterSubnets map[string]bool
+	gitVpcs               map[string][]gitVpcEntry
+	gitSubnets            map[string][]gitSubnetEntry
 	volumes               map[string]bool
 	workloads             map[string]bool
 	workloadUsage         map[string]stagedWorkloadUsage
@@ -55,6 +72,8 @@ func newStagedOverlay() *stagedOverlay {
 		clusterSubnets:        make(map[string]stagedClusterSubnetInfo),
 		deletedClusterVpcs:    make(map[string]bool),
 		deletedClusterSubnets: make(map[string]bool),
+		gitVpcs:               make(map[string][]gitVpcEntry),
+		gitSubnets:            make(map[string][]gitSubnetEntry),
 		volumes:               make(map[string]bool),
 		workloads:             make(map[string]bool),
 		workloadUsage:         make(map[string]stagedWorkloadUsage),
@@ -63,6 +82,80 @@ func newStagedOverlay() *stagedOverlay {
 		releasedVLANs:         make(map[uint32]bool),
 		stagedIPs:             make(map[string]string),
 		stagedVLANs:           make(map[uint32]string),
+	}
+}
+
+func (o *stagedOverlay) indexGitNetworks(gitFiles map[string][]byte) {
+	if len(gitFiles) == 0 {
+		return
+	}
+	vpcDir, _ := adapters.KindDir(arkv1.ResourceKind_RESOURCE_KIND_VPC)
+	subnetDir, _ := adapters.KindDir(arkv1.ResourceKind_RESOURCE_KIND_SUBNET)
+	paths := make([]string, 0, len(gitFiles))
+	for p := range gitFiles {
+		if strings.HasPrefix(p, "tenants/") && strings.HasSuffix(p, "/manifest.yaml") {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		trimmed := strings.TrimPrefix(p, "tenants/")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 4 || parts[3] != "manifest.yaml" {
+			continue
+		}
+		dirTenant := adapters.NormalizeTenant(parts[0])
+		kdir := parts[1]
+		dirName := strings.TrimSpace(parts[2])
+		if dirName == "" || (kdir != vpcDir && kdir != subnetDir) {
+			continue
+		}
+		doc, parseErr := adapters.ParseManifest(gitFiles[p])
+		docTenant := ""
+		names := []string{dirName}
+		if parseErr == nil && doc != nil {
+			docTenant = doc.EffectiveTenant()
+			if docName := strings.TrimSpace(doc.Metadata.Name); docName != "" && docName != dirName {
+				names = append(names, docName)
+			}
+		}
+		if kdir == vpcDir {
+			var prefix netip.Prefix
+			if parseErr == nil && doc != nil && doc.Spec != nil {
+				if cidr := strings.TrimSpace(strVal(doc.Spec["cidr_block"])); cidr != "" {
+					if parsed, err := netip.ParsePrefix(cidr); err == nil {
+						prefix = parsed
+					}
+				}
+			}
+			entry := gitVpcEntry{dirTenant: dirTenant, docTenant: docTenant, prefix: prefix}
+			for _, name := range names {
+				o.gitVpcs[name] = append(o.gitVpcs[name], entry)
+			}
+			continue
+		}
+		var vpcID string
+		var gatewayIP string
+		var prefix netip.Prefix
+		if parseErr == nil && doc != nil && doc.Spec != nil {
+			vpcID = strings.TrimSpace(strVal(doc.Spec["vpc_id"]))
+			gatewayIP = strings.TrimSpace(strVal(doc.Spec["gateway_ip"]))
+			if cidr := strings.TrimSpace(strVal(doc.Spec["cidr_block"])); cidr != "" {
+				if parsed, err := netip.ParsePrefix(cidr); err == nil {
+					prefix = parsed
+				}
+			}
+		}
+		entry := gitSubnetEntry{
+			dirTenant: dirTenant,
+			docTenant: docTenant,
+			vpcID:     vpcID,
+			prefix:    prefix,
+			gatewayIP: gatewayIP,
+		}
+		for _, name := range names {
+			o.gitSubnets[name] = append(o.gitSubnets[name], entry)
+		}
 	}
 }
 

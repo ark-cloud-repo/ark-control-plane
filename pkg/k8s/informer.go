@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -65,6 +66,7 @@ type ClusterSyncer struct {
 	batchObserver    watchdog.RuntimeEventObserver
 	vmRuntime        map[string]*vmRuntimeState
 	podRuntime       map[string]bool
+	subnetReady      map[string]bool
 	traceAdapter     *informerTraceAdapter
 }
 
@@ -93,6 +95,7 @@ func NewClusterSyncer(client dynamic.Interface, store *cache.Store, namespace st
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
 		podRuntime:    make(map[string]bool),
+		subnetReady:   make(map[string]bool),
 	}
 	if client == nil {
 		return s
@@ -139,6 +142,7 @@ func NewClusterSyncerWithFluxNamespace(
 		store:         store,
 		vmRuntime:     make(map[string]*vmRuntimeState),
 		podRuntime:    make(map[string]bool),
+		subnetReady:   make(map[string]bool),
 	}
 
 	s.registerCore(factory)
@@ -1119,10 +1123,70 @@ func (s *ClusterSyncer) onVpcUpsert(u *unstructured.Unstructured) {
 		Mtu:        mtu,
 		Synced:     synced,
 	})
+	s.recomputeSubnetsForVpc(u.GetName(), id)
 }
 
 func (s *ClusterSyncer) onVpcDelete(u *unstructured.Unstructured) {
-	s.store.DeleteVpc(resourceID(u))
+	id := resourceID(u)
+	s.store.DeleteVpc(id)
+	s.recomputeSubnetsForVpc(u.GetName(), id)
+}
+
+func subnetConditionReady(u *unstructured.Unstructured) bool {
+	conditions, found, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	if !found {
+		return false
+	}
+	for _, item := range conditions {
+		cond, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		condType, _ := cond["type"].(string)
+		condStatus, _ := cond["status"].(string)
+		if condType == "Ready" {
+			return strings.EqualFold(condStatus, "True")
+		}
+	}
+	return false
+}
+
+func (s *ClusterSyncer) parentVpcExists(vpcID string) bool {
+	trimmed := strings.TrimSpace(vpcID)
+	if trimmed == "" || adapters.IsSharedVpcName(trimmed) {
+		return true
+	}
+	_, ok := s.store.GetVpc("", trimmed)
+	return ok
+}
+
+func (s *ClusterSyncer) recomputeSubnetsForVpc(vpcIDs ...string) {
+	targets := make(map[string]bool, len(vpcIDs))
+	for _, id := range vpcIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			targets[trimmed] = true
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	s.mu.Lock()
+	readyCopy := make(map[string]bool, len(s.subnetReady))
+	for k, v := range s.subnetReady {
+		readyCopy[k] = v
+	}
+	s.mu.Unlock()
+
+	for _, sub := range s.store.ListSubnets("", "") {
+		if !targets[strings.TrimSpace(sub.VpcId)] {
+			continue
+		}
+		synced := readyCopy[sub.Id] && s.parentVpcExists(sub.VpcId)
+		if sub.Synced != synced {
+			sub.Synced = synced
+			s.store.UpsertSubnet(sub)
+		}
+	}
 }
 
 func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
@@ -1182,6 +1246,14 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		totalIPs = 253
 	}
 
+	ready := subnetConditionReady(u)
+	s.mu.Lock()
+	if s.subnetReady == nil {
+		s.subnetReady = make(map[string]bool)
+	}
+	s.subnetReady[id] = ready
+	s.mu.Unlock()
+
 	s.store.UpsertSubnet(&arkv1.Subnet{
 		Id:           id,
 		TenantId:     tenant,
@@ -1194,13 +1266,17 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		NatOutgoing:  nat,
 		AllocatedIps: usingIPs,
 		TotalIps:     totalIPs,
-		Synced:       true,
+		Synced:       ready && s.parentVpcExists(vpcID),
 		Relations:    &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: id},
 	})
 }
 
 func (s *ClusterSyncer) onSubnetDelete(u *unstructured.Unstructured) {
-	s.store.DeleteSubnet(resourceID(u))
+	id := resourceID(u)
+	s.mu.Lock()
+	delete(s.subnetReady, id)
+	s.mu.Unlock()
+	s.store.DeleteSubnet(id)
 }
 
 func (s *ClusterSyncer) onPVCUpsert(u *unstructured.Unstructured) {
