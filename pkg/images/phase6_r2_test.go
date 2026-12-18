@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -815,13 +816,13 @@ func TestR3AbortCleanupFailurePropagatedAndRetriedBySweep(t *testing.T) {
 		"app.kubernetes.io/managed-by": "ark-control-plane",
 	}
 	_, _ = dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
-		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataSource", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace, "labels": managedLabels}},
+		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataSource", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace, "uid": "uid-ds-partial-id", "labels": managedLabels}},
 	}, metav1.CreateOptions{})
 	_, _ = dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
-		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataVolume", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace, "labels": managedLabels}},
+		Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataVolume", "metadata": map[string]any{"name": "partial-id", "namespace": ImagesNamespace, "uid": "uid-dv-partial-id", "labels": managedLabels}},
 	}, metav1.CreateOptions{})
 	_, _ = kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Create(ctx, &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "partial-id", Namespace: ImagesNamespace, Labels: managedStrLabels},
+		ObjectMeta: metav1.ObjectMeta{Name: "partial-id", Namespace: ImagesNamespace, UID: types.UID("uid-pvc-partial-id"), Labels: managedStrLabels},
 	}, metav1.CreateOptions{})
 
 	dyn.PrependReactor("delete", "datasources", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -1575,6 +1576,69 @@ func TestR5CleanupRetryDefersWhenLateLiveOrGitReferenceOrRecoveryAppears(t *test
 	})
 }
 
+type recordedDynamicDelete struct {
+	resource  string
+	namespace string
+	name      string
+	options   metav1.DeleteOptions
+}
+
+type recordingDynamicClient struct {
+	*dynamicfake.FakeDynamicClient
+	mu      sync.Mutex
+	deletes []recordedDynamicDelete
+}
+
+func (c *recordingDynamicClient) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &recordingNamespaceableDynamicResource{
+		NamespaceableResourceInterface: c.FakeDynamicClient.Resource(resource),
+		parent:                         c,
+		resource:                       resource.Resource,
+	}
+}
+
+func (c *recordingDynamicClient) DeleteCalls() []recordedDynamicDelete {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]recordedDynamicDelete, len(c.deletes))
+	copy(out, c.deletes)
+	return out
+}
+
+type recordingNamespaceableDynamicResource struct {
+	dynamic.NamespaceableResourceInterface
+	parent   *recordingDynamicClient
+	resource string
+}
+
+func (r *recordingNamespaceableDynamicResource) Namespace(ns string) dynamic.ResourceInterface {
+	return &recordingDynamicResource{
+		ResourceInterface: r.NamespaceableResourceInterface.Namespace(ns),
+		parent:            r.parent,
+		resource:          r.resource,
+		namespace:         ns,
+	}
+}
+
+type recordingDynamicResource struct {
+	dynamic.ResourceInterface
+	parent    *recordingDynamicClient
+	resource  string
+	namespace string
+}
+
+func (r *recordingDynamicResource) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
+	r.parent.mu.Lock()
+	r.parent.deletes = append(r.parent.deletes, recordedDynamicDelete{
+		resource:  r.resource,
+		namespace: r.namespace,
+		name:      name,
+		options:   options,
+	})
+	r.parent.mu.Unlock()
+	return r.ResourceInterface.Delete(ctx, name, options, subresources...)
+}
+
 func TestR6MixedOwnershipRegistryAndK8sBackendDeleteProtection(t *testing.T) {
 	ctx := context.Background()
 
@@ -1848,17 +1912,64 @@ func TestR6MixedOwnershipRegistryAndK8sBackendDeleteProtection(t *testing.T) {
 			})
 		}
 
+		assertDeleteActionUID := func(t *testing.T, actions []k8stesting.Action, resource, name string, wantUID types.UID) {
+			t.Helper()
+			for _, act := range actions {
+				if act.GetVerb() == "delete" && act.GetResource().Resource == resource {
+					delAct, ok := act.(k8stesting.DeleteAction)
+					if !ok {
+						continue
+					}
+					if delAct.GetName() != name {
+						continue
+					}
+					opts := delAct.GetDeleteOptions()
+					if opts.Preconditions == nil || opts.Preconditions.UID == nil || *opts.Preconditions.UID != wantUID {
+						t.Fatalf("expected delete %s/%s Preconditions.UID=%q, got %+v", resource, name, wantUID, opts.Preconditions)
+					}
+					return
+				}
+			}
+			t.Fatalf("expected delete action for %s/%s with UID %q", resource, name, wantUID)
+		}
+
+		assertNoDeleteActions := func(t *testing.T, actions []k8stesting.Action, label string) {
+			t.Helper()
+			for _, act := range actions {
+				if act.GetVerb() == "delete" {
+					t.Fatalf("expected 0 delete actions on %s, got %+v", label, act)
+				}
+			}
+		}
+
+		assertDynamicDeleteUID := func(t *testing.T, deletes []recordedDynamicDelete, resource, name string, wantUID types.UID) {
+			t.Helper()
+			for _, del := range deletes {
+				if del.resource == resource && del.name == name {
+					if del.options.Preconditions == nil || del.options.Preconditions.UID == nil || *del.options.Preconditions.UID != wantUID {
+						t.Fatalf("expected dynamic delete %s/%s Preconditions.UID=%q, got %+v", resource, name, wantUID, del.options.Preconditions)
+					}
+					return
+				}
+			}
+			t.Fatalf("expected dynamic delete action for %s/%s with UID %q", resource, name, wantUID)
+		}
+
 		t.Run("cdi_ownerref_pvc_with_managed_dv_and_ds_deletes_all", func(t *testing.T) {
 			id := "id-ownerref-ok"
-			dyn, kube := setupFixture(id, true, true, false, true)
-			kb := NewK8sBackend(kube, dyn, "https://upload.cdi.local")
+			baseDyn, kube := setupFixture(id, true, true, false, true)
+			recDyn := &recordingDynamicClient{FakeDynamicClient: baseDyn}
+			kb := NewK8sBackend(kube, recDyn, "https://upload.cdi.local")
 			if err := kb.DeleteImageObjects(ctx, id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD); err != nil {
 				t.Fatalf("expected ownerRef PVC deletion to succeed, got %v", err)
 			}
-			if _, err := dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			assertDynamicDeleteUID(t, recDyn.DeleteCalls(), "datasources", id, types.UID("uid-ds-"+id))
+			assertDynamicDeleteUID(t, recDyn.DeleteCalls(), "datavolumes", id, types.UID("uid-dv-"+id))
+			assertDeleteActionUID(t, kube.Actions(), "persistentvolumeclaims", id, types.UID("uid-pvc-"+id))
+			if _, err := baseDyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected DataSource deleted, got %v", err)
 			}
-			if _, err := dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			if _, err := baseDyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected DataVolume deleted, got %v", err)
 			}
 			if _, err := kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -1879,14 +1990,78 @@ func TestR6MixedOwnershipRegistryAndK8sBackendDeleteProtection(t *testing.T) {
 			if err := kb.DeleteImageObjects(ctx, "unmanaged", arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI); !errors.Is(err, ErrImageOwnershipUncertain) {
 				t.Fatalf("expected ErrImageOwnershipUncertain for unmanaged OCI ConfigMap, got %v", err)
 			}
+			assertNoDeleteActions(t, kube.Actions(), "kube-unmanaged-oci")
 			if _, err := kube.CoreV1().ConfigMaps(ImagesNamespace).Get(ctx, "img-oci-unmanaged", metav1.GetOptions{}); err != nil {
 				t.Fatalf("expected unmanaged OCI ConfigMap preserved: %v", err)
 			}
 			if err := kb.DeleteImageObjects(ctx, "managed", arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI); err != nil {
 				t.Fatalf("expected managed OCI ConfigMap deleted cleanly, got %v", err)
 			}
+			assertDeleteActionUID(t, kube.Actions(), "configmaps", "img-oci-managed", types.UID("uid-cm-managed"))
 			if _, err := kube.CoreV1().ConfigMaps(ImagesNamespace).Get(ctx, "img-oci-managed", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected managed OCI ConfigMap deleted, got %v", err)
+			}
+		})
+
+		t.Run("missing_uid_on_ds_dv_or_pvc_blocks_all_deletes", func(t *testing.T) {
+			for _, missing := range []string{"ds", "dv", "pvc"} {
+				t.Run("missing_"+missing, func(t *testing.T) {
+					id := "id-missing-uid-" + missing
+					dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), r2DynamicListKinds())
+					kube := kubefake.NewSimpleClientset()
+
+					dsMeta := map[string]any{"name": id, "namespace": ImagesNamespace, "labels": managedLabels}
+					if missing != "ds" {
+						dsMeta["uid"] = "uid-ds-" + id
+					}
+					_, _ = dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
+						Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataSource", "metadata": dsMeta},
+					}, metav1.CreateOptions{})
+
+					dvMeta := map[string]any{"name": id, "namespace": ImagesNamespace, "labels": managedLabels}
+					if missing != "dv" {
+						dvMeta["uid"] = "uid-dv-" + id
+					}
+					_, _ = dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Create(ctx, &unstructured.Unstructured{
+						Object: map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataVolume", "metadata": dvMeta},
+					}, metav1.CreateOptions{})
+
+					pvcMeta := metav1.ObjectMeta{Name: id, Namespace: ImagesNamespace, Labels: managedStrLabels}
+					if missing != "pvc" {
+						pvcMeta.UID = types.UID("uid-pvc-" + id)
+					}
+					_, _ = kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Create(ctx, &corev1.PersistentVolumeClaim{
+						ObjectMeta: pvcMeta,
+					}, metav1.CreateOptions{})
+
+					dyn.ClearActions()
+					kube.ClearActions()
+					kb := NewK8sBackend(kube, dyn, "https://upload.cdi.local")
+					err := kb.DeleteImageObjects(ctx, id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+					if !errors.Is(err, ErrImageOwnershipUncertain) {
+						t.Fatalf("expected ErrImageOwnershipUncertain when %s UID missing, got %v", missing, err)
+					}
+					assertNoDeleteActions(t, dyn.Actions(), "dyn-"+missing)
+					assertNoDeleteActions(t, kube.Actions(), "kube-"+missing)
+					assertAllPreserved(t, dyn, kube, id)
+				})
+			}
+		})
+
+		t.Run("missing_uid_on_oci_configmap_blocks_delete", func(t *testing.T) {
+			kube := kubefake.NewSimpleClientset()
+			_, _ = kube.CoreV1().ConfigMaps(ImagesNamespace).Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "img-oci-no-uid", Namespace: ImagesNamespace, Labels: managedStrLabels},
+			}, metav1.CreateOptions{})
+			kube.ClearActions()
+			kb := NewK8sBackend(kube, nil, "https://upload.cdi.local")
+			err := kb.DeleteImageObjects(ctx, "no-uid", arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI)
+			if !errors.Is(err, ErrImageOwnershipUncertain) {
+				t.Fatalf("expected ErrImageOwnershipUncertain when OCI ConfigMap UID missing, got %v", err)
+			}
+			assertNoDeleteActions(t, kube.Actions(), "kube-oci-no-uid")
+			if _, getErr := kube.CoreV1().ConfigMaps(ImagesNamespace).Get(ctx, "img-oci-no-uid", metav1.GetOptions{}); getErr != nil {
+				t.Fatalf("expected OCI ConfigMap without UID preserved: %v", getErr)
 			}
 		})
 	})

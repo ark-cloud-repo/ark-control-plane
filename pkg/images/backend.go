@@ -542,14 +542,14 @@ func pvcOwnedByManagedDV(pvc *corev1.PersistentVolumeClaim, dv *unstructured.Uns
 	return false
 }
 
-func deleteOptionsWithUID(uid types.UID) metav1.DeleteOptions {
+func deleteOptionsWithUID(uid types.UID) (metav1.DeleteOptions, error) {
 	if uid == "" {
-		return metav1.DeleteOptions{}
+		return metav1.DeleteOptions{}, fmt.Errorf("%w: object missing UID precondition", ErrImageOwnershipUncertain)
 	}
 	u := uid
 	return metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &u},
-	}
+	}, nil
 }
 
 func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceType arkv1.ImageSourceType) error {
@@ -567,7 +567,14 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 		if !hasManagedCatalogLabels(cm.Labels) {
 			return fmt.Errorf("%w: ConfigMap %s/%s is not managed by ark-control-plane", ErrImageOwnershipUncertain, ImagesNamespace, cm.Name)
 		}
-		err = k.kube.CoreV1().ConfigMaps(ImagesNamespace).Delete(ctx, cm.Name, deleteOptionsWithUID(cm.UID))
+		if cm.UID == "" {
+			return fmt.Errorf("%w: ConfigMap %s/%s missing UID", ErrImageOwnershipUncertain, ImagesNamespace, cm.Name)
+		}
+		delOpts, err := deleteOptionsWithUID(cm.UID)
+		if err != nil {
+			return err
+		}
+		err = k.kube.CoreV1().ConfigMaps(ImagesNamespace).Delete(ctx, cm.Name, delOpts)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -588,6 +595,8 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 			dsObj = gotDS
 			if !hasManagedCatalogLabels(dsObj.GetLabels()) {
 				inspectErrs = append(inspectErrs, fmt.Errorf("%w: DataSource %s/%s is not managed by ark-control-plane", ErrImageOwnershipUncertain, ImagesNamespace, id))
+			} else if dsObj.GetUID() == "" {
+				inspectErrs = append(inspectErrs, fmt.Errorf("%w: DataSource %s/%s missing UID", ErrImageOwnershipUncertain, ImagesNamespace, id))
 			}
 		}
 
@@ -600,6 +609,8 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 			dvObj = gotDV
 			if !hasManagedCatalogLabels(dvObj.GetLabels()) {
 				inspectErrs = append(inspectErrs, fmt.Errorf("%w: DataVolume %s/%s is not managed by ark-control-plane", ErrImageOwnershipUncertain, ImagesNamespace, id))
+			} else if dvObj.GetUID() == "" {
+				inspectErrs = append(inspectErrs, fmt.Errorf("%w: DataVolume %s/%s missing UID", ErrImageOwnershipUncertain, ImagesNamespace, id))
 			}
 		}
 	}
@@ -614,6 +625,8 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 			pvcObj = gotPVC
 			if !hasManagedCatalogLabels(pvcObj.Labels) && !pvcOwnedByManagedDV(pvcObj, dvObj) {
 				inspectErrs = append(inspectErrs, fmt.Errorf("%w: PersistentVolumeClaim %s/%s is not managed by ark-control-plane", ErrImageOwnershipUncertain, ImagesNamespace, id))
+			} else if pvcObj.UID == "" {
+				inspectErrs = append(inspectErrs, fmt.Errorf("%w: PersistentVolumeClaim %s/%s missing UID", ErrImageOwnershipUncertain, ImagesNamespace, id))
 			}
 		}
 	}
@@ -625,18 +638,27 @@ func (k *K8sBackend) DeleteImageObjects(ctx context.Context, id string, sourceTy
 	var delErrs []error
 	if k.dyn != nil {
 		if dsObj != nil {
-			if err := k.dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Delete(ctx, id, deleteOptionsWithUID(dsObj.GetUID())); err != nil && !apierrors.IsNotFound(err) {
+			delOpts, optErr := deleteOptionsWithUID(dsObj.GetUID())
+			if optErr != nil {
+				delErrs = append(delErrs, optErr)
+			} else if err := k.dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Delete(ctx, id, delOpts); err != nil && !apierrors.IsNotFound(err) {
 				delErrs = append(delErrs, err)
 			}
 		}
 		if dvObj != nil {
-			if err := k.dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Delete(ctx, id, deleteOptionsWithUID(dvObj.GetUID())); err != nil && !apierrors.IsNotFound(err) {
+			delOpts, optErr := deleteOptionsWithUID(dvObj.GetUID())
+			if optErr != nil {
+				delErrs = append(delErrs, optErr)
+			} else if err := k.dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Delete(ctx, id, delOpts); err != nil && !apierrors.IsNotFound(err) {
 				delErrs = append(delErrs, err)
 			}
 		}
 	}
 	if k.kube != nil && pvcObj != nil {
-		if err := k.kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Delete(ctx, id, deleteOptionsWithUID(pvcObj.UID)); err != nil && !apierrors.IsNotFound(err) {
+		delOpts, optErr := deleteOptionsWithUID(pvcObj.UID)
+		if optErr != nil {
+			delErrs = append(delErrs, optErr)
+		} else if err := k.kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Delete(ctx, id, delOpts); err != nil && !apierrors.IsNotFound(err) {
 			delErrs = append(delErrs, err)
 		}
 	}

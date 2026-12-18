@@ -2,6 +2,8 @@ package adapters
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -889,8 +891,8 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			if isoGiB <= 0 {
 				isoGiB = 1
 			}
-			isoDVName := clampDNS1123Label(name+"-iso", 63)
-			rootDVName := clampDNS1123Label(name+"-root", 63)
+			isoDVName := suffixedDNS1123Label(name, "-iso", 63)
+			rootDVName := suffixedDNS1123Label(name, "-root", 63)
 			dvTemplates = append(dvTemplates,
 				map[string]any{
 					"metadata": map[string]any{"name": isoDVName},
@@ -947,7 +949,7 @@ func BuildVirtualMachineYAML(tenant, name string, spec map[string]any) ([]byte, 
 			)
 			nextBootOrder = 3
 		} else {
-			bootDVName := clampDNS1123Label(name+"-boot", 63)
+			bootDVName := suffixedDNS1123Label(name, "-boot", 63)
 			dvTemplates = append(dvTemplates, map[string]any{
 				"metadata": map[string]any{"name": bootDVName},
 				"spec": map[string]any{
@@ -2312,6 +2314,38 @@ func clampDNS1123Label(raw string, maxLen int) string {
 		return "disk"
 	}
 	return trimmed
+}
+
+func suffixedDNS1123Label(rawBase, roleSuffix string, maxLen int) string {
+	cleanBase := sanitizeDNS1123Label(rawBase)
+	cleanSuffix := strings.TrimLeft(sanitizeDNS1123Label(roleSuffix), "-")
+	if cleanSuffix == "" {
+		return clampDNS1123Label(cleanBase, maxLen)
+	}
+	tail := "-" + cleanSuffix
+	if len(cleanBase)+len(tail) <= maxLen {
+		return cleanBase + tail
+	}
+	sum := sha256.Sum256([]byte(rawBase))
+	hash := hex.EncodeToString(sum[:])[:8]
+	hashTail := "-" + hash + tail
+	if len(hashTail) >= maxLen {
+		trimmed := strings.TrimLeft(hashTail[len(hashTail)-maxLen:], "-")
+		if trimmed == "" {
+			return clampDNS1123Label(hash+tail, maxLen)
+		}
+		return trimmed
+	}
+	prefixMax := maxLen - len(hashTail)
+	prefix := cleanBase
+	if len(prefix) > prefixMax {
+		prefix = prefix[:prefixMax]
+	}
+	prefix = strings.TrimRight(prefix, "-")
+	if prefix == "" {
+		return strings.TrimLeft(hashTail, "-")
+	}
+	return prefix + hashTail
 }
 
 func nestedAny(m map[string]any, keys ...string) (any, bool) {
