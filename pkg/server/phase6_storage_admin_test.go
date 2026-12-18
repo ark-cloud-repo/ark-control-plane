@@ -681,4 +681,203 @@ func TestStorageAdminErrorCodesAndExplicitPoolResolution(t *testing.T) {
 	})); err == nil || connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("expected NotFound creating volume on unknown pool, got %v", err)
 	}
+
+	if _, err := adminCli.CreateStoragePool(ctx, connect.NewRequest(&arkv1.CreateStoragePoolRequest{
+		Name:        "nfs-fast",
+		BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs: &arkv1.NfsPoolConfig{
+			Server: "192.168.100.20",
+			Share:  "/exports/reused",
+		},
+	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected AlreadyExists recreating tombstoned pool via CreateStoragePool, got %v", err)
+	}
+
+	if _, err := adminCli.SetDefaultStoragePool(ctx, connect.NewRequest(&arkv1.SetDefaultStoragePoolRequest{
+		Name: "nfs-fast",
+	})); err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("expected FailedPrecondition setting tombstoned pool as default, got %v", err)
+	}
+
+	if _, err := adminCli.ProvisionNodeDisk(ctx, connect.NewRequest(&arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "ark-lab-01",
+		StableId:          "/dev/disk/by-id/wwn-0x5000c50000001111",
+		ExpectedSizeBytes: 100 * 1024 * 1024 * 1024,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN,
+		PoolName:          "nfs-fast",
+	})); err == nil || connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("expected AlreadyExists provisioning disk into tombstoned pool, got %v", err)
+	}
+}
+
+type swappingStubProbeClient struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *swappingStubProbeClient) ProbeNodeDisks(_ context.Context, nodeName string, _ storageadmin.VerifiedProbeEndpoint) ([]*arkv1.NodeDisk, error) {
+	p.mu.Lock()
+	p.calls++
+	call := p.calls
+	p.mu.Unlock()
+	serial := "SER-ORIG"
+	if call >= 2 {
+		serial = "SER-SWAPPED"
+	}
+	return []*arkv1.NodeDisk{
+		{
+			NodeName:       nodeName,
+			DevPath:        "/dev/sda",
+			StableId:       "/dev/disk/by-id/wwn-0x5000c50000000001",
+			Wwn:            "naa.5000c50000000001",
+			Serial:         "OS-SER",
+			SizeBytes:      32 * 1024 * 1024 * 1024,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
+		},
+		{
+			NodeName:       nodeName,
+			DevPath:        "/dev/sdb",
+			StableId:       "/dev/disk/by-id/wwn-0x5000c50000001111",
+			Wwn:            "naa.5000c50000001111",
+			Serial:         serial,
+			SizeBytes:      100 * 1024 * 1024 * 1024,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW,
+		},
+	}, nil
+}
+
+func TestProvisionNodeDiskIdentityChangedReturnsAborted(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	fence := newServerStubFenceClient()
+	fence.tokens["tok-node1"] = storageadmin.VerifiedProbePod{PodName: "p1", PodUID: "u1", PodIP: "10.244.0.10", NodeName: "ark-lab-01"}
+	mgr := storageadmin.NewManager(storageadmin.ManagerOptions{
+		Store:           store,
+		Engine:          eng,
+		FenceClient:     fence,
+		ProbeClient:     &swappingStubProbeClient{},
+		PollTimeout:     50 * time.Millisecond,
+		LiveSCWaitLimit: 50 * time.Millisecond,
+		SingleNode:      true,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("EnsureStorageInfraSeed: %v", err)
+	}
+	if _, err := mgr.ReportNodeDisks(ctx, "tok-node1", "sha256:abc", 8444, &arkv1.ReportNodeDisksRequest{
+		NodeName:         "ark-lab-01",
+		ReportGeneration: 1,
+		ObservedAt:       timestamppb.Now(),
+		Disks: []*arkv1.NodeDisk{
+			{NodeName: "ark-lab-01", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/wwn-0x5000c50000000001", Wwn: "naa.5000c50000000001", Serial: "OS-SER", SizeBytes: 32 * 1024 * 1024 * 1024, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED},
+			{NodeName: "ark-lab-01", DevPath: "/dev/sdb", StableId: "/dev/disk/by-id/wwn-0x5000c50000001111", Wwn: "naa.5000c50000001111", Serial: "SER-ORIG", SizeBytes: 100 * 1024 * 1024 * 1024, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW},
+		},
+	}); err != nil {
+		t.Fatalf("ReportNodeDisks: %v", err)
+	}
+
+	srv := NewServerWithOptions(store, eng, validator.NewValidator(store, validator.StandaloneDryRunner{}), upgrade.NewManager(store, eng, nil), consoleproxy.NewProxy([]byte("test-secret"), store, nil), ServerOptions{
+		StorageAdmin: mgr,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	adminCli := arkv1connect.NewStorageAdminServiceClient(ts.Client(), ts.URL)
+
+	_, err = adminCli.ProvisionNodeDisk(ctx, connect.NewRequest(&arkv1.ProvisionNodeDiskRequest{
+		NodeName:          "ark-lab-01",
+		StableId:          "/dev/disk/by-id/wwn-0x5000c50000001111",
+		ExpectedSizeBytes: 100 * 1024 * 1024 * 1024,
+		Target:            arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH,
+		PoolName:          "local-path",
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected CodeAborted on disk identity change, got %v", err)
+	}
+}
+
+func TestWatchStorageBackendsDemotesPreviousDefaultPool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv, ts, _, _, fence, jwtTok := newPhase6StorageAdminTestHarness(t, true)
+	adminCli := arkv1connect.NewStorageAdminServiceClient(clientWithBearer(ts.Client(), jwtTok), ts.URL)
+
+	if _, err := adminCli.SetStorageBackendEnabled(ctx, connect.NewRequest(&arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   true,
+	})); err != nil {
+		t.Fatalf("SetStorageBackendEnabled: %v", err)
+	}
+	srv.StorageAdmin().UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 2, 2)
+	fence.mu.Lock()
+	fence.liveSCs["nfs-fast"] = &storageadmin.StorageClassSummary{
+		Name:            "nfs-fast",
+		UID:             "sc-uid-nfs-fast",
+		ResourceVersion: "1",
+		Provisioner:     "nfs.csi.k8s.io",
+		Labels:          map[string]string{storageadmin.LabelManagedByArk: "true"},
+		Annotations:     map[string]string{storageadmin.AnnotationStorageBackend: "csi-driver-nfs"},
+	}
+	fence.mu.Unlock()
+	if _, err := adminCli.CreateStoragePool(ctx, connect.NewRequest(&arkv1.CreateStoragePoolRequest{
+		Name:        "nfs-fast",
+		BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+		Nfs: &arkv1.NfsPoolConfig{
+			Server: "192.168.100.20",
+			Share:  "/exports/fast",
+		},
+	})); err != nil {
+		t.Fatalf("CreateStoragePool: %v", err)
+	}
+
+	stream, err := adminCli.WatchStorageBackends(ctx, connect.NewRequest(&arkv1.WatchStorageBackendsRequest{}))
+	if err != nil {
+		t.Fatalf("WatchStorageBackends: %v", err)
+	}
+	byName := make(map[string]*arkv1.StoragePool)
+	for stream.Receive() {
+		m := stream.Msg()
+		if m.Pool != nil {
+			byName[m.Pool.Name] = m.Pool
+		}
+		if m.EventType == arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT && m.Backend == nil && m.Pool == nil && m.DeletedPoolName == "" {
+			break
+		}
+	}
+	if byName["local-path"] == nil || !byName["local-path"].DefaultPool || byName["nfs-fast"] == nil || byName["nfs-fast"].DefaultPool {
+		t.Fatalf("unexpected initial snapshot defaults: local-path=%+v nfs-fast=%+v", byName["local-path"], byName["nfs-fast"])
+	}
+
+	if _, err := adminCli.SetDefaultStoragePool(ctx, connect.NewRequest(&arkv1.SetDefaultStoragePoolRequest{Name: "nfs-fast"})); err != nil {
+		t.Fatalf("SetDefaultStoragePool: %v", err)
+	}
+
+	sawDemoted := false
+	sawPromoted := false
+	for !(sawDemoted && sawPromoted) {
+		if !stream.Receive() {
+			t.Fatalf("stream ended before both demoted and promoted UPSERTs arrived (demoted=%v promoted=%v err=%v)", sawDemoted, sawPromoted, stream.Err())
+		}
+		m := stream.Msg()
+		if m.EventType == arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT && m.Pool != nil {
+			byName[m.Pool.Name] = m.Pool
+			if m.Pool.Name == "local-path" && !m.Pool.DefaultPool {
+				sawDemoted = true
+			}
+			if m.Pool.Name == "nfs-fast" && m.Pool.DefaultPool {
+				sawPromoted = true
+			}
+		}
+	}
+	defaultCount := 0
+	for _, p := range byName {
+		if p.DefaultPool {
+			defaultCount++
+		}
+	}
+	if defaultCount != 1 || byName["local-path"].DefaultPool || !byName["nfs-fast"].DefaultPool {
+		t.Fatalf("expected single default pool nfs-fast after switch, count=%d local-path=%+v nfs-fast=%+v", defaultCount, byName["local-path"], byName["nfs-fast"])
+	}
 }

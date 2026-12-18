@@ -147,7 +147,7 @@ func (s *services) CreateStoragePool(ctx context.Context, req *connect.Request[a
 	id := auth.FromContext(ctx)
 	resp, err := s.storageAdmin.CreateStoragePool(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg)
 	if err != nil {
-		return nil, storageAdminConnectError(err)
+		return nil, storageAdminCreateConnectError(err)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -314,7 +314,7 @@ func (s *services) ProvisionNodeDisk(ctx context.Context, req *connect.Request[a
 	id := auth.FromContext(ctx)
 	resp, err := s.storageAdmin.ProvisionNodeDisk(ctx, id.Actor, sourceIPFromContext(ctx), req.Msg)
 	if err != nil {
-		return nil, storageAdminConnectError(err)
+		return nil, storageAdminCreateConnectError(err)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -353,6 +353,13 @@ func (s *services) ProbeNodeDisks(_ context.Context, _ *connect.Request[arkv1.Pr
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("ProbeNodeDisks is only served by ark-disk-probe"))
 }
 
+func storageAdminCreateConnectError(err error) error {
+	if errors.Is(err, storageadmin.ErrPoolTombstoned) {
+		return connect.NewError(connect.CodeAlreadyExists, err)
+	}
+	return storageAdminConnectError(err)
+}
+
 func storageAdminConnectError(err error) error {
 	switch {
 	case err == nil:
@@ -369,6 +376,8 @@ func storageAdminConnectError(err error) error {
 	case errors.Is(err, storageadmin.ErrPoolAlreadyExists),
 		errors.Is(err, storageadmin.ErrDiskAlreadyClaimed):
 		return connect.NewError(connect.CodeAlreadyExists, err)
+	case errors.Is(err, storageadmin.ErrDiskIdentityChanged):
+		return connect.NewError(connect.CodeAborted, err)
 	case errors.Is(err, storageadmin.ErrPoolTombstoned),
 		errors.Is(err, storageadmin.ErrPoolHasOrphanPVCs),
 		errors.Is(err, storageadmin.ErrProtectedSystemPool),
@@ -379,7 +388,6 @@ func storageAdminConnectError(err error) error {
 		errors.Is(err, storageadmin.ErrBackendHasActivePVCs),
 		errors.Is(err, storageadmin.ErrBackendHasClaimedDisks),
 		errors.Is(err, storageadmin.ErrDiskOSProtected),
-		errors.Is(err, storageadmin.ErrDiskIdentityChanged),
 		errors.Is(err, storageadmin.ErrPoolQuiescenceUnsupported),
 		errors.Is(err, storageadmin.ErrAPIServerPVCWriteIndeterminate),
 		errors.Is(err, storageadmin.ErrAPIServerFencePropagation),

@@ -119,6 +119,7 @@ type Manager struct {
 }
 
 type backendRuntimeState struct {
+	Seq          uint64
 	Status       arkv1.StorageBackendStatus
 	StatusDetail string
 	ReadyPods    uint32
@@ -211,16 +212,28 @@ func (m *Manager) SetDiskObserver(fn func(arkv1.WatchEventType, string, string, 
 }
 
 func (m *Manager) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) bool {
-	next := backendRuntimeState{
+	return m.UpdateBackendRuntimeStateVersioned(backendID, 0, status, detail, readyPods, desiredPods)
+}
+
+func (m *Manager) UpdateBackendRuntimeStateVersioned(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) bool {
+	m.invMu.Lock()
+	prev, had := m.backendStates[backendID]
+	if seq > 0 && had && prev.Seq > 0 && seq <= prev.Seq {
+		m.invMu.Unlock()
+		return false
+	}
+	effSeq := seq
+	if effSeq == 0 {
+		effSeq = prev.Seq
+	}
+	changed := !had || prev.Status != status || prev.StatusDetail != detail || prev.ReadyPods != readyPods || prev.DesiredPods != desiredPods
+	m.backendStates[backendID] = backendRuntimeState{
+		Seq:          effSeq,
 		Status:       status,
 		StatusDetail: detail,
 		ReadyPods:    readyPods,
 		DesiredPods:  desiredPods,
 	}
-	m.invMu.Lock()
-	prev, had := m.backendStates[backendID]
-	changed := !had || prev != next
-	m.backendStates[backendID] = next
 	m.invMu.Unlock()
 	return changed
 }
@@ -1391,10 +1404,12 @@ func (m *Manager) SetDefaultStoragePool(
 	poolName := strings.TrimSpace(req.Name)
 
 	summary := fmt.Sprintf("Set default storage pool to %s", poolName)
+	var demotedNames []string
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			demotedNames = nil
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, fmt.Errorf("%w: pool %q is tombstoned", ErrPoolTombstoned, poolName)
 			}
@@ -1406,10 +1421,11 @@ func (m *Manager) SetDefaultStoragePool(
 			if err := m.verifyPoolReadyForDefault(ctx, cur, target); err != nil {
 				return nil, err
 			}
-			ops, err := buildDemoteDefaultPoolOps(cur, poolName)
+			ops, demoted, err := buildDemoteDefaultPoolOps(cur, poolName)
 			if err != nil {
 				return nil, err
 			}
+			demotedNames = demoted
 			promoteBytes, err := RenderStorageClassYAML(
 				target.Name, target.Provisioner, target.BackendID, target.ReclaimPolicy, target.BindingMode,
 				true, false, target.Parameters, target.MountOptions,
@@ -1449,7 +1465,7 @@ func (m *Manager) SetDefaultStoragePool(
 			break
 		}
 	}
-	m.emitBackendEvent(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, nil, outPool, "")
+	m.emitPoolDefaultSwitchEvents(resp.Pools, demotedNames, outPool)
 	return &arkv1.SetDefaultStoragePoolResponse{
 		DefaultPool: outPool,
 		Receipt:     receiptFromCommit(ev, rev),
@@ -1745,6 +1761,7 @@ func (m *Manager) ProvisionNodeDisk(
 	summary := fmt.Sprintf("Provision HCI disk %s on %s for %s (%s)", liveDisk.DevPath, nodeName, poolName, req.Target.String())
 	var ev *arkv1.ActivityEvent
 	var rev *arkv1.RevisionRef
+	var demotedNames []string
 
 	if autoTalos {
 		ev, rev, _, err = m.engine.CommitWithLeaseCheck(
@@ -1843,6 +1860,7 @@ func (m *Manager) ProvisionNodeDisk(
 				ctx, actor, sourceIP, "system", "", summary,
 				arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 				func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+					demotedNames = nil
 					if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 						return nil, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
 					}
@@ -1877,10 +1895,11 @@ func (m *Manager) ProvisionNodeDisk(
 							if vErr := m.verifyPoolReadyForDefault(ctx, cur, parsed); vErr != nil {
 								return nil, vErr
 							}
-							demoteOps, dErr := buildDemoteDefaultPoolOps(cur, poolName)
+							demoteOps, demoted, dErr := buildDemoteDefaultPoolOps(cur, poolName)
 							if dErr != nil {
 								return nil, dErr
 							}
+							demotedNames = demoted
 							ops = append(ops, demoteOps...)
 							promoteBytes, pErr := RenderStorageClassYAML(
 								parsed.Name, parsed.Provisioner, parsed.BackendID, parsed.ReclaimPolicy, parsed.BindingMode,
@@ -1913,6 +1932,7 @@ func (m *Manager) ProvisionNodeDisk(
 			ctx, actor, sourceIP, "system", "", summary,
 			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				demotedNames = nil
 				curPoolExists, curPool, vErr := m.validateProvisionPoolInTreeLocked(ctx, cur, poolName, targetBackend, claimKey, req.SetDefault, createdFence, fenceRef)
 				if vErr != nil {
 					return nil, vErr
@@ -1981,10 +2001,11 @@ func (m *Manager) ProvisionNodeDisk(
 					}
 					ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(poolName), Content: scBytes})
 				} else if req.SetDefault {
-					demoteOps, dErr := buildDemoteDefaultPoolOps(cur, poolName)
+					demoteOps, demoted, dErr := buildDemoteDefaultPoolOps(cur, poolName)
 					if dErr != nil {
 						return nil, dErr
 					}
+					demotedNames = demoted
 					ops = append(ops, demoteOps...)
 					promoteBytes, pErr := RenderStorageClassYAML(
 						curPool.Name, curPool.Provisioner, curPool.BackendID, curPool.ReclaimPolicy, curPool.BindingMode,
@@ -2057,6 +2078,9 @@ func (m *Manager) ProvisionNodeDisk(
 				break
 			}
 		}
+	}
+	if respList != nil && req.SetDefault && outPool != nil {
+		m.emitPoolDefaultSwitchEvents(respList.Pools, demotedNames, outPool)
 	}
 	return &arkv1.ProvisionNodeDiskResponse{
 		Disk:                  liveDisk,
@@ -2735,8 +2759,28 @@ func parseRookCephDevicesFromFiles(files map[string][]byte) map[string][]string 
 	return out
 }
 
-func buildDemoteDefaultPoolOps(files map[string][]byte, keepPool string) ([]gitengine.BundleOp, error) {
+func (m *Manager) emitPoolDefaultSwitchEvents(pools []*arkv1.StoragePool, demotedNames []string, promoted *arkv1.StoragePool) {
+	if len(demotedNames) > 0 {
+		byName := make(map[string]*arkv1.StoragePool, len(pools))
+		for _, p := range pools {
+			if p != nil {
+				byName[p.Name] = p
+			}
+		}
+		for _, name := range demotedNames {
+			if p, ok := byName[name]; ok {
+				m.emitBackendEvent(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, nil, p, "")
+			}
+		}
+	}
+	if promoted != nil {
+		m.emitBackendEvent(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, nil, promoted, "")
+	}
+}
+
+func buildDemoteDefaultPoolOps(files map[string][]byte, keepPool string) ([]gitengine.BundleOp, []string, error) {
 	var ops []gitengine.BundleOp
+	var demotedNames []string
 	for _, p := range parseAllPoolsFromFiles(files) {
 		if p.Name == keepPool || !p.DefaultPool {
 			continue
@@ -2746,11 +2790,13 @@ func buildDemoteDefaultPoolOps(files map[string][]byte, keepPool string) ([]gite
 			false, p.Draining, p.Parameters, p.MountOptions,
 		)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		ops = append(ops, gitengine.BundleOp{Path: PoolGitPath(p.Name), Content: scBytes})
+		demotedNames = append(demotedNames, p.Name)
 	}
-	return ops, nil
+	sort.Strings(demotedNames)
+	return ops, demotedNames, nil
 }
 
 func appendNodePathToLocalPath(entries []*arkv1.LocalPathNodeEntry, nodeName, mountPath string) []*arkv1.LocalPathNodeEntry {

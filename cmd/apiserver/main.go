@@ -98,6 +98,7 @@ func main() {
 	tlsRenewBeforeSecs := flag.Int64("tls-renew-before-secs", 2592000, "renew certificate window in seconds")
 	fluxGitSecretName := flag.String("flux-git-secret-name", "ark-git-internal-token", "Flux Git repository secret name for CA sync")
 	probeCAConfigMap := flag.String("probe-ca-configmap", "ark-probe-ca", "ConfigMap name for ark-disk-probe cluster CA sync")
+	talosConfig := flag.String("talos-config", "", "path to in-cluster Talos client config (talosconfig)")
 	imageImportAllowPrivateLAN := flag.Bool("image-import-allow-private-lan", false, "allow private LAN CIDRs for image URL imports")
 	imageImportAllowHTTP := flag.Bool("image-import-allow-http", false, "allow plaintext HTTP URLs for image imports")
 	imageImportAllowedCIDRs := flag.String("image-import-allowed-cidrs", "", "comma-separated CIDR allowlist for image URL imports")
@@ -141,6 +142,8 @@ func main() {
 	applyEnvFallbackIfUnset(explicit, "flux-source-name", fluxSourceName, "ARK_FLUX_SOURCE_NAME")
 	applyEnvFallbackIfUnset(explicit, "flux-git-secret-name", fluxGitSecretName, "ARK_FLUX_GIT_SECRET_NAME")
 	applyEnvFallbackIfUnset(explicit, "probe-ca-configmap", probeCAConfigMap, "ARK_PROBE_CA_CONFIGMAP")
+	applyEnvFallback(talosConfig, "ARK_TALOS_CONFIG")
+	applyEnvFallback(talosConfig, "TALOSCONFIG")
 	applyEnvFallbackIfUnset(explicit, "tls-legacy-dir", tlsLegacyDir, "ARK_LEGACY_TLS_DIR")
 	applyEnvFallbackIfUnset(explicit, "tls-secret-dir", tlsSecretDir, "ARK_TLS_SECRET_DIR")
 	applyEnvFallbackIfUnset(explicit, "tls-pvc-dir", tlsPVCDir, "ARK_PVC_TLS_DIR")
@@ -505,22 +508,17 @@ func main() {
 		}
 	}
 
-	storageOpts := storageadmin.ManagerOptions{
-		Store:      store,
-		Engine:     engine,
-		SingleNode: store.SingleNodeCluster(),
-	}
-	if postCommitHook != nil {
-		storageOpts.PostCommit = func(ctx context.Context, revID string, paths []string) {
-			postCommitHook(ctx, revID, "system", paths)
-		}
-	}
-	if *mode == "kubernetes" && kubeClient != nil {
-		fenceClient := storageadmin.NewKubeFenceClusterClientWithDynamic(kubeClient, dynClient, k8sCfg)
-		storageOpts.FenceClient = fenceClient
-		storageOpts.ProbeClient = probeClient
-		storageOpts.LegacyStamper = fenceClient.StampLegacyStoragePruneDisabled
-	}
+	storageOpts := configureStorageAdminOptions(
+		*mode,
+		store,
+		engine,
+		kubeClient,
+		dynClient,
+		k8sCfg,
+		probeClient,
+		*talosConfig,
+		postCommitHook,
+	)
 	storageMgr = storageadmin.NewManager(storageOpts)
 
 	opts := server.ServerOptions{
@@ -768,11 +766,59 @@ type clusterStorageObserver struct {
 	srv *server.Server
 }
 
-func (o *clusterStorageObserver) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
+func buildKubernetesTalosClient(configPath string, store *cache.Store) storageadmin.TalosApplyClient {
+	return storageadmin.NewInClusterTalosClient(storageadmin.InClusterTalosClientOptions{
+		ConfigPath: configPath,
+		NodeAddress: func(nodeName string) string {
+			if store == nil {
+				return nodeName
+			}
+			for _, n := range store.ListNodes() {
+				if n != nil && n.Name == nodeName && strings.TrimSpace(n.InternalIp) != "" {
+					return strings.TrimSpace(n.InternalIp)
+				}
+			}
+			return nodeName
+		},
+	})
+}
+
+func configureStorageAdminOptions(
+	mode string,
+	store *cache.Store,
+	engine *gitengine.Engine,
+	kubeClient kubernetes.Interface,
+	dynClient dynamic.Interface,
+	k8sCfg *rest.Config,
+	probeClient storageadmin.ProbeLiveClient,
+	talosConfigPath string,
+	postCommitHook server.PostCommitHook,
+) storageadmin.ManagerOptions {
+	storageOpts := storageadmin.ManagerOptions{
+		Store:      store,
+		Engine:     engine,
+		SingleNode: store.SingleNodeCluster(),
+	}
+	if postCommitHook != nil {
+		storageOpts.PostCommit = func(ctx context.Context, revID string, paths []string) {
+			postCommitHook(ctx, revID, "system", paths)
+		}
+	}
+	if mode == "kubernetes" && kubeClient != nil {
+		fenceClient := storageadmin.NewKubeFenceClusterClientWithDynamic(kubeClient, dynClient, k8sCfg)
+		storageOpts.FenceClient = fenceClient
+		storageOpts.ProbeClient = probeClient
+		storageOpts.TalosClient = buildKubernetesTalosClient(talosConfigPath, store)
+		storageOpts.LegacyStamper = fenceClient.StampLegacyStoragePruneDisabled
+	}
+	return storageOpts
+}
+
+func (o *clusterStorageObserver) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
 	if o == nil || o.mgr == nil {
 		return
 	}
-	if o.mgr.UpdateBackendRuntimeState(backendID, status, detail, readyPods, desiredPods) && o.srv != nil {
+	if o.mgr.UpdateBackendRuntimeStateVersioned(backendID, seq, status, detail, readyPods, desiredPods) && o.srv != nil {
 		ctx := o.ctx
 		if ctx == nil {
 			ctx = context.Background()
