@@ -2589,7 +2589,7 @@ func (s *ClusterSyncer) recomputeLiveImageAndSecretRefs() {
 				addImageRef(id, ownerKey)
 			}
 			if sec := extractVMCloudInitSecretName(u); sec != "" {
-				addSecretRef(tenant, sec)
+				addSecretRef(strings.TrimSpace(u.GetNamespace()), sec)
 			}
 		}
 	}
@@ -2606,7 +2606,7 @@ func (s *ClusterSyncer) recomputeLiveImageAndSecretRefs() {
 				addImageRef(id, ownerKey)
 			}
 			if sec := extractVMIOrDiskSecretName(u, "spec", "volumes"); sec != "" {
-				addSecretRef(tenant, sec)
+				addSecretRef(strings.TrimSpace(u.GetNamespace()), sec)
 			}
 		}
 	}

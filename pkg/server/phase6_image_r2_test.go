@@ -1440,3 +1440,93 @@ func TestCloudInitPrereqCommitPreservesValidatedExpectedHead(t *testing.T) {
 		}
 	})
 }
+
+func TestCloudInitRejectedForPodWorkloadsWithoutSideEffects(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	if err := store.Seed(ctx, eng); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	store.UpsertStoragePool(&arkv1.StoragePool{Name: "ceph-nvme-block", DefaultPool: true})
+	store.UpsertVpc(&arkv1.Vpc{Id: "ovn-cluster", TenantId: "system", Name: "ovn-cluster", CidrBlock: "10.30.0.0/16", Synced: true})
+	store.UpsertSubnet(&arkv1.Subnet{Id: "sub-pod", TenantId: "pod-ci-reject", VpcId: "ovn-cluster", Name: "sub-pod", CidrBlock: "10.30.1.0/24", GatewayIp: "10.30.1.1", Synced: true})
+	store.UpsertNode(&arkv1.Node{Name: "ark-lab-01", InternalIp: "192.168.200.72", CpuCores: 16, MemoryTotalMib: 65536, Ready: true})
+	baseRev, _ := eng.HeadRevision()
+
+	ciStore := images.NewMemoryCloudInitSecretStore()
+	ciMgr := images.NewCloudInitManager(ciStore)
+	ciMgr.SetLiveSynced(true)
+	val := validator.NewValidator(store, &hookedDryRunner{})
+	srv := NewServerWithOptions(store, eng, val, upgrade.NewManager(store, eng, nil), nil, ServerOptions{
+		DisableBatchWatchdog: true,
+		CloudInitManager:     ciMgr,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wkCli := arkv1connect.NewWorkloadServiceClient(ts.Client(), ts.URL)
+
+	_, createErr := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		TenantId: "pod-ci-reject",
+		Name:     "pod-one",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_POD,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      1,
+			MemoryMib: 512,
+			ImageRef:  "nginx:1.27",
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-pod", IpAddress: "10.30.1.10"}},
+		},
+		CloudInitInput: &arkv1.CloudInitInput{Username: "ark", Password: "secret-password"},
+	}))
+	if createErr == nil || connect.CodeOf(createErr) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for Pod CreateWorkload with CloudInitInput, got %v", createErr)
+	}
+	if head, _ := eng.HeadRevision(); head != baseRev {
+		t.Fatalf("expected 0 Git commits on rejected Pod CreateWorkload, head %q != %q", head, baseRev)
+	}
+	files, _ := eng.CurrentTreeFiles()
+	if _, ok := files[adapters.TenantCloudInitRBACPath("pod-ci-reject")]; ok {
+		t.Fatal("expected 0 tenant cloudinit-rbac.yaml committed on rejected Pod CreateWorkload")
+	}
+	if secs, _ := ciStore.ListCloudInitSecrets(ctx, "pod-ci-reject"); len(secs) != 0 {
+		t.Fatalf("expected 0 cloud-init secrets created, got %d", len(secs))
+	}
+
+	if _, err := wkCli.CreateWorkload(ctx, connect.NewRequest(&arkv1.CreateWorkloadRequest{
+		TenantId: "pod-ci-reject",
+		Name:     "pod-one",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_POD,
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      1,
+			MemoryMib: 512,
+			ImageRef:  "nginx:1.27",
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-pod", IpAddress: "10.30.1.10"}},
+		},
+	})); err != nil {
+		t.Fatalf("CreateWorkload Pod without CloudInitInput: %v", err)
+	}
+	headBeforeUpdate, _ := eng.HeadRevision()
+	_, updateErr := wkCli.UpdateWorkload(ctx, connect.NewRequest(&arkv1.UpdateWorkloadRequest{
+		TenantId: "pod-ci-reject",
+		Id:       "pod-one",
+		Spec: &arkv1.WorkloadSpec{
+			Vcpu:      2,
+			MemoryMib: 512,
+			ImageRef:  "nginx:1.27",
+			Nics:      []*arkv1.NetworkAttachment{{NicName: "eth0", SubnetId: "sub-pod", IpAddress: "10.30.1.10"}},
+		},
+		CloudInitInput: &arkv1.CloudInitInput{Username: "ark", Password: "secret-password"},
+	}))
+	if updateErr == nil || connect.CodeOf(updateErr) != connect.CodeInvalidArgument {
+		t.Fatalf("expected CodeInvalidArgument for Pod UpdateWorkload with CloudInitInput, got %v", updateErr)
+	}
+	if headAfter, _ := eng.HeadRevision(); headAfter != headBeforeUpdate {
+		t.Fatalf("expected 0 Git commits on rejected Pod UpdateWorkload, head %q != %q", headAfter, headBeforeUpdate)
+	}
+	if secs, _ := ciStore.ListCloudInitSecrets(ctx, "pod-ci-reject"); len(secs) != 0 {
+		t.Fatalf("expected 0 cloud-init secrets created after rejected Pod UpdateWorkload, got %d", len(secs))
+	}
+}

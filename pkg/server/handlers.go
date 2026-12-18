@@ -87,6 +87,9 @@ func (s *services) CreateWorkload(ctx context.Context, req *connect.Request[arkv
 	if req.Msg.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
 		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
 	}
+	if resKind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && images.HasCloudInitCredentials(req.Msg.CloudInitInput) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cloud_init_input is only supported for virtual machine workloads"))
+	}
 	specMap := workloadSpecToMap(req.Msg.Name, req.Msg.TargetNode, req.Msg.Spec)
 	specStruct, err := structpb.NewStruct(specMap)
 	if err != nil {
@@ -126,6 +129,9 @@ func (s *services) UpdateWorkload(ctx context.Context, req *connect.Request[arkv
 	resKind := arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE
 	if existing.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
 		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
+	}
+	if resKind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && images.HasCloudInitCredentials(req.Msg.CloudInitInput) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cloud_init_input is only supported for virtual machine workloads"))
 	}
 	specMap := workloadSpecToMap(existing.Name, existing.NodeName, req.Msg.Spec)
 	specStruct, err := structpb.NewStruct(specMap)
@@ -1730,6 +1736,17 @@ func (s *services) applyTransactionCoreWithCloudInit(
 
 	id := auth.FromContext(ctx)
 	sourceIP := sourceIPFromContext(ctx)
+
+	if len(cloudInitByOpID) > 0 {
+		for _, op := range orderedOps {
+			if op == nil || op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				continue
+			}
+			if cloudInitByOpID[op.OperationId] != nil && op.Kind != arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE {
+				return nil, false, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("cloud_init_input is only supported for virtual machine workloads, got %s", adapters.KindDisplayName(op.Kind)))
+			}
+		}
+	}
 
 	if len(cloudInitByOpID) > 0 && s.cloudInitMgr != nil {
 		ciTenantSet := make(map[string]struct{})

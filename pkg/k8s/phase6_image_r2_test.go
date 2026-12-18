@@ -1486,4 +1486,87 @@ func TestCloudInitLiveVMAndVMISecretRefSync(t *testing.T) {
 	if _, ok := ciStore.LookupSecret("prod-core", "vm-ci-cloudinit-v0-11223344"); !ok {
 		t.Fatal("expected live VMI secret preserved")
 	}
+
+	mismatchCases := []struct {
+		name  string
+		vmAnn map[string]any
+		vmiAn map[string]any
+	}{
+		{
+			name:  "mismatched tenant annotation on VMI only preserves live VMI secret",
+			vmiAn: map[string]any{"ark.cloud/tenant": "old-vmi-tenant"},
+		},
+		{
+			name:  "mismatched tenant annotation on VM only preserves live VM secret",
+			vmAnn: map[string]any{"ark.cloud/tenant": "old-vm-tenant"},
+		},
+		{
+			name:  "mismatched tenant annotations on both VM and VMI preserve both live secrets",
+			vmAnn: map[string]any{"ark.cloud/tenant": "old-vm-tenant"},
+			vmiAn: map[string]any{"ark.cloud/tenant": "old-vmi-tenant"},
+		},
+	}
+	for _, tc := range mismatchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			caseStore := cache.NewStore(true)
+			caseSyncer := NewClusterSyncer(nil, caseStore, "")
+			caseCIStore := images.NewMemoryCloudInitSecretStore()
+			caseCIMgr := images.NewCloudInitManager(caseCIStore)
+			caseCIMgr.SetLiveSynced(true)
+			caseReg := images.NewRegistry(images.RegistryOptions{})
+			caseSyncer.SetImageObserver(r2ImageObserver{reg: caseReg, ciMgr: caseCIMgr})
+
+			caseVMStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+			caseVMIStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+			caseSyncer.mu.Lock()
+			caseSyncer.vmStore = caseVMStore
+			caseSyncer.vmiStore = caseVMIStore
+			caseSyncer.mu.Unlock()
+
+			vmCopy := vm.DeepCopy()
+			if tc.vmAnn != nil {
+				vmCopy.SetAnnotations(map[string]string{"ark.cloud/tenant": tc.vmAnn["ark.cloud/tenant"].(string)})
+			}
+			vmiCopy := vmi.DeepCopy()
+			if tc.vmiAn != nil {
+				vmiCopy.SetAnnotations(map[string]string{"ark.cloud/tenant": tc.vmiAn["ark.cloud/tenant"].(string)})
+			}
+			_ = caseVMStore.Add(vmCopy)
+			_ = caseVMIStore.Add(vmiCopy)
+			caseSyncer.onVMUpsert(vmCopy)
+			caseSyncer.HandleVMIUpsert(vmiCopy)
+
+			for _, sName := range []string{"vm-ci-cloudinit-v1-aabbccdd", "vm-ci-cloudinit-v0-11223344", "vm-ci-cloudinit-v2-deadbeef"} {
+				caseCIStore.PutRawSecretForTest("prod-core", &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      sName,
+						Namespace: "prod-core",
+						Labels: map[string]string{
+							images.LabelCloudInitSecret: "true",
+							images.LabelCloudInitWork:   "vm-ci",
+						},
+					},
+					Immutable: &immutable,
+					Data:      map[string][]byte{"userdata": []byte("#cloud-config\n")},
+				})
+			}
+			caseEng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatalf("NewMemory: %v", err)
+			}
+			caseDeleted, err := caseCIMgr.GcUnreferencedSecretsWithEngine(context.Background(), "prod-core", caseEng)
+			if err != nil {
+				t.Fatalf("GcUnreferencedSecretsWithEngine: %v", err)
+			}
+			if len(caseDeleted) != 1 || caseDeleted[0] != "vm-ci-cloudinit-v2-deadbeef" {
+				t.Fatalf("expected only orphan v2 deleted, got deleted=%v", caseDeleted)
+			}
+			if _, ok := caseCIStore.LookupSecret("prod-core", "vm-ci-cloudinit-v1-aabbccdd"); !ok {
+				t.Fatal("expected live VM secret in actual namespace prod-core preserved")
+			}
+			if _, ok := caseCIStore.LookupSecret("prod-core", "vm-ci-cloudinit-v0-11223344"); !ok {
+				t.Fatal("expected live VMI secret in actual namespace prod-core preserved")
+			}
+		})
+	}
 }
