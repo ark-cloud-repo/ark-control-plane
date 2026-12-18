@@ -65,10 +65,24 @@ func (StandaloneDryRunner) DryRun(_ context.Context, kind arkv1.ResourceKind, ma
 	return nil
 }
 
+type restoreSecretValidationKey struct{}
+
+func WithRestoreSecretValidation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restoreSecretValidationKey{}, true)
+}
+
+func isRestoreSecretValidation(ctx context.Context) bool {
+	v, _ := ctx.Value(restoreSecretValidationKey{}).(bool)
+	return v
+}
+
+type CloudInitSecretValidatorFunc func(ctx context.Context, tenant, vmName, secretName string) error
+
 type Validator struct {
-	store       *cache.Store
-	dryRunner   DryRunner
-	imageLookup func(string) (*arkv1.CatalogImage, bool)
+	store              *cache.Store
+	dryRunner          DryRunner
+	imageLookup        func(string) (*arkv1.CatalogImage, bool)
+	cloudInitValidator CloudInitSecretValidatorFunc
 }
 
 func NewValidator(store *cache.Store, dryRunner DryRunner) *Validator {
@@ -80,6 +94,10 @@ func NewValidator(store *cache.Store, dryRunner DryRunner) *Validator {
 
 func (v *Validator) SetImageLookup(fn func(string) (*arkv1.CatalogImage, bool)) {
 	v.imageLookup = fn
+}
+
+func (v *Validator) SetCloudInitSecretValidator(fn CloudInitSecretValidatorFunc) {
+	v.cloudInitValidator = fn
 }
 
 func (v *Validator) defaultStoragePoolName() string {
@@ -182,11 +200,15 @@ func (v *Validator) ValidateOperationsOrderedWithGit(
 	usedMilliCPU, usedMemMib, capMilliCPU, capMemMib := v.clusterCapacity()
 
 	allPrePassed := true
+	restoreMode := isRestoreSecretValidation(ctx)
 	for i, op := range ordered {
 		if op != nil {
 			orderIDs[i] = op.OperationId
 		}
 		res := v.preflightOp(op, ov, &usedMilliCPU, &usedMemMib, capMilliCPU, capMemMib)
+		if res.Passed && op != nil && op.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE && op.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+			res = v.validateWorkloadCloudInitSecret(ctx, op, gitFiles, restoreMode)
+		}
 		results[i] = res
 		if !res.Passed {
 			allPrePassed = false
@@ -258,6 +280,56 @@ func (v *Validator) ValidateOperationsOrderedWithGit(
 	}
 
 	return allDryPassed, &arkv1.ValidationTiming{PreflightUs: preflightUs, DryRunMs: dryRunMs}, results, orderIDs
+}
+
+func (v *Validator) validateWorkloadCloudInitSecret(
+	ctx context.Context,
+	op *arkv1.TransactionOperation,
+	gitFiles map[string][]byte,
+	restoreMode bool,
+) *arkv1.OperationValidationResult {
+	if op == nil || op.Spec == nil {
+		return passResult(op.OperationId)
+	}
+	spec := op.Spec.AsMap()
+	rawCI, ok := spec["cloud_init"].(map[string]any)
+	if !ok || len(rawCI) == 0 {
+		return passResult(op.OperationId)
+	}
+	secretName := strings.TrimSpace(strVal(rawCI["secret_name"]))
+	if secretName == "" {
+		return passResult(op.OperationId)
+	}
+	tenant := adapters.NormalizeTenant(op.TenantId)
+	if op.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE && !restoreMode {
+		return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", "caller-supplied cloud_init.secret_name is forbidden on VM creation")
+	}
+	if op.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE && !restoreMode {
+		mPath, err := adapters.ManifestPath(tenant, op.Kind, op.TargetName)
+		if err != nil {
+			return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", err.Error())
+		}
+		priorSecret := ""
+		if gitFiles != nil {
+			priorSecret = adapters.ExtractVMCloudInitSecretName(gitFiles[mPath])
+		}
+		if priorSecret == "" || priorSecret != secretName {
+			return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", fmt.Sprintf("cloud_init.secret_name %q does not match VM %s/%s current secret", secretName, tenant, op.TargetName))
+		}
+	}
+	if restoreMode && v.cloudInitValidator == nil {
+		return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", "cloud-init secret validator is required for restore")
+	}
+	if v.cloudInitValidator != nil {
+		if err := v.cloudInitValidator(ctx, tenant, op.TargetName, secretName); err != nil {
+			code := "CLOUD_INIT_SECRET_UNAPPROVED"
+			if strings.Contains(err.Error(), "CLOUD_INIT_SECRET_NOT_FOUND") {
+				code = "CLOUD_INIT_SECRET_NOT_FOUND"
+			}
+			return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", code, err.Error())
+		}
+	}
+	return passResult(op.OperationId)
 }
 
 func (v *Validator) preflightOp(
@@ -361,6 +433,9 @@ func (v *Validator) preflightWorkload(
 	reqMilliCPU, reqMem, usageErr := desiredWorkloadUsage(op.Kind, tenant, spec)
 	if usageErr != nil {
 		return failResult(op.OperationId, "preflight", "spec.run_strategy", "INVALID_SPEC", usageErr.Error())
+	}
+	if adapters.HasPlaintextSecretInSpec(spec) {
+		return failResult(op.OperationId, "preflight", "spec.cloud_init", "PLAINTEXT_SECRET_FORBIDDEN", "plaintext cloud-init password is forbidden in TransactionOperation.spec")
 	}
 	rawImgRef := strings.TrimSpace(strVal(spec["image_ref"]))
 	if strings.HasPrefix(strings.ToLower(rawImgRef), "http://") || strings.HasPrefix(strings.ToLower(rawImgRef), "https://") {
