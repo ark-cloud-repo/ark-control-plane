@@ -127,15 +127,19 @@ type Registry struct {
 	images             map[string]*arkv1.CatalogImage
 	uploads            map[string]*uploadSession
 	activeImports      map[string]bool
+	creatingImages     map[string]bool
 	pendingCleanups    map[string]arkv1.ImageSourceType
 	cleaningUp         map[string]bool
 	abortedImages      map[string]bool
+	terminatingImages  map[string]bool
+	observedRemoved    map[string]bool
 	uploadSem          chan struct{}
 	watchers           map[uint64]chan *arkv1.WatchImagesResponse
 	nextWatchID        uint64
 	recovering         bool
 	gitSynced          bool
 	liveSynced         bool
+	orphansReconciled  bool
 	nextReservationID  uint64
 	cloneReservations  map[string]map[uint64]string
 	gitRefs            map[string]map[string]struct{}
@@ -189,14 +193,18 @@ func NewRegistry(opts RegistryOptions) *Registry {
 		images:             make(map[string]*arkv1.CatalogImage),
 		uploads:            make(map[string]*uploadSession),
 		activeImports:      make(map[string]bool),
+		creatingImages:     make(map[string]bool),
 		pendingCleanups:    make(map[string]arkv1.ImageSourceType),
 		cleaningUp:         make(map[string]bool),
 		abortedImages:      make(map[string]bool),
+		terminatingImages:  make(map[string]bool),
+		observedRemoved:    make(map[string]bool),
 		uploadSem:          make(chan struct{}, slots),
 		watchers:           make(map[uint64]chan *arkv1.WatchImagesResponse),
 		recovering:         opts.StartRecovering,
 		gitSynced:          !opts.StartRecovering,
 		liveSynced:         !opts.StartRecovering,
+		orphansReconciled:  !opts.StartRecovering,
 		cloneReservations:  make(map[string]map[uint64]string),
 		gitRefs:            make(map[string]map[string]struct{}),
 		liveRefs:           make(map[string]map[string]struct{}),
@@ -226,6 +234,7 @@ func (r *Registry) SetObserver(obs TraceObserver) {
 func (r *Registry) BeginRestartRecovery() {
 	r.mu.Lock()
 	r.recovering = true
+	r.orphansReconciled = false
 	r.cloneReservations = make(map[string]map[uint64]string)
 	changed := r.recomputeActiveClonesLocked()
 	r.publishWatchListLocked(changed)
@@ -239,6 +248,7 @@ func (r *Registry) BeginRestartRecovery() {
 func (r *Registry) SetLiveSynced(synced bool) {
 	r.mu.Lock()
 	r.liveSynced = synced
+	r.maybeReconcileOrphansLocked()
 	r.mu.Unlock()
 }
 
@@ -251,10 +261,82 @@ func (r *Registry) MarkGitUnsynced() {
 func (r *Registry) CompleteRestartRecovery() {
 	r.mu.Lock()
 	r.recovering = false
+	r.maybeReconcileOrphansLocked()
 	obs := r.observer
 	r.mu.Unlock()
 	if obs != nil {
 		obs.OnCompleteRestartRecovery()
+	}
+}
+
+func (r *Registry) HasPendingCleanups() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.pendingCleanups) > 0
+}
+
+func (r *Registry) maybeReconcileOrphansLocked() {
+	if r.recovering || !r.gitSynced || !r.liveSynced || r.orphansReconciled {
+		return
+	}
+	r.orphansReconciled = true
+	r.reconcileOrphanedImagesLocked()
+}
+
+func (r *Registry) reconcileOrphanedImagesLocked() {
+	for id, img := range r.images {
+		if img == nil || r.uploads[id] != nil || r.activeImports[id] || r.creatingImages[id] || r.cleaningUp[id] {
+			continue
+		}
+		hasRefs := len(r.cloneReservations[id]) > 0 || len(r.gitRefs[id]) > 0 || len(r.liveRefs[id]) > 0 || img.ActiveClones > 0
+		srcType := img.SourceType
+		if srcType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UNSPECIFIED {
+			srcType = arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD
+		}
+		switch {
+		case img.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING || r.terminatingImages[id]:
+			r.terminatingImages[id] = true
+			img.Status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
+			img.ProgressPct = 0
+			img.StatusMessage = "Deleting catalog image"
+			if !hasRefs {
+				r.pendingCleanups[id] = srcType
+			}
+			snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+			r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+		case img.SourceType != arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI &&
+			(img.Status == arkv1.ImageStatus_IMAGE_STATUS_PENDING_UPLOAD ||
+				img.Status == arkv1.ImageStatus_IMAGE_STATUS_UPLOADING ||
+				img.Status == arkv1.ImageStatus_IMAGE_STATUS_IMPORTING):
+			img.Status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
+			img.ProgressPct = 0
+			if hasRefs {
+				img.StatusMessage = "Orphaned unverified image referenced by workload"
+			} else {
+				img.StatusMessage = "Upload interrupted before verification (cleanup pending retry)"
+				r.pendingCleanups[id] = srcType
+				r.abortedImages[id] = true
+			}
+			snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+			r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+		case img.SourceType != arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI &&
+			img.Status == arkv1.ImageStatus_IMAGE_STATUS_FAILED:
+			if !hasRefs {
+				if _, already := r.pendingCleanups[id]; !already && !r.abortedImages[id] {
+					r.pendingCleanups[id] = srcType
+					r.abortedImages[id] = true
+					if !strings.HasSuffix(img.StatusMessage, " (cleanup pending retry)") {
+						if strings.TrimSpace(img.StatusMessage) == "" {
+							img.StatusMessage = "DataVolume import failed (cleanup pending retry)"
+						} else {
+							img.StatusMessage += " (cleanup pending retry)"
+						}
+					}
+					snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+					r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+				}
+			}
+		}
 	}
 }
 
@@ -284,6 +366,7 @@ func (r *Registry) SyncGitReferences(files map[string][]byte) {
 	r.mu.Lock()
 	r.gitRefs = refs
 	r.gitSynced = true
+	r.maybeReconcileOrphansLocked()
 	changed := r.recomputeActiveClonesLocked()
 	r.publishWatchListLocked(changed)
 	r.mu.Unlock()
@@ -294,6 +377,7 @@ func (r *Registry) SyncGitReferencesAndRelease(files map[string][]byte, reservat
 	r.mu.Lock()
 	r.gitRefs = refs
 	r.gitSynced = true
+	r.maybeReconcileOrphansLocked()
 	for _, res := range reservations {
 		imgID := strings.TrimSpace(res.ImageID)
 		if imgID == "" {
@@ -441,7 +525,7 @@ func (r *Registry) GetImage(id string) (*arkv1.CatalogImage, bool) {
 }
 
 func (r *Registry) isCleanupGuardedLocked(id string) bool {
-	if r.cleaningUp[id] || r.abortedImages[id] {
+	if r.cleaningUp[id] || r.abortedImages[id] || r.terminatingImages[id] {
 		return true
 	}
 	_, pending := r.pendingCleanups[id]
@@ -454,51 +538,37 @@ func (r *Registry) UpsertObservedImage(img *arkv1.CatalogImage) {
 	}
 	r.mu.Lock()
 	cloned := proto.Clone(img).(*arkv1.CatalogImage)
-	if r.uploads[cloned.Id] != nil || r.activeImports[cloned.Id] || r.isCleanupGuardedLocked(cloned.Id) {
+	if r.uploads[cloned.Id] != nil || r.activeImports[cloned.Id] || r.creatingImages[cloned.Id] || r.cleaningUp[cloned.Id] || r.abortedImages[cloned.Id] {
 		r.mu.Unlock()
 		return
 	}
-	if existing, ok := r.images[cloned.Id]; ok {
-		if existing.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
-			r.mu.Unlock()
-			return
+	if _, pending := r.pendingCleanups[cloned.Id]; pending {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.observedRemoved, cloned.Id)
+	existing, exists := r.images[cloned.Id]
+	if cloned.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+		r.terminatingImages[cloned.Id] = true
+		if exists && existing != nil {
+			mergeObservedImageMetadata(cloned, existing)
 		}
-		if cloned.Name == "" {
-			cloned.Name = existing.Name
-		}
-		if cloned.OsFamily == "" {
-			cloned.OsFamily = existing.OsFamily
-		}
-		if cloned.Arch == "" {
-			cloned.Arch = existing.Arch
-		}
-		if cloned.Format == arkv1.ImageFormat_IMAGE_FORMAT_UNSPECIFIED {
-			cloned.Format = existing.Format
-		}
-		if cloned.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UNSPECIFIED {
-			cloned.SourceType = existing.SourceType
-		}
-		if cloned.SourceRef == "" {
-			cloned.SourceRef = existing.SourceRef
-		}
-		if cloned.StoragePool == "" {
-			cloned.StoragePool = existing.StoragePool
-		}
-		if cloned.SizeBytes == 0 {
-			cloned.SizeBytes = existing.SizeBytes
-		}
-		if cloned.VirtualDiskGib == 0 {
-			cloned.VirtualDiskGib = existing.VirtualDiskGib
-		}
-		if cloned.MinDiskGib == 0 {
-			cloned.MinDiskGib = existing.MinDiskGib
-		}
-		if cloned.Sha256Checksum == "" {
-			cloned.Sha256Checksum = existing.Sha256Checksum
-		}
-		if cloned.CreatedAt == nil {
-			cloned.CreatedAt = existing.CreatedAt
-		}
+		cloned.Status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
+		cloned.ProgressPct = 0
+		cloned.StatusMessage = "Deleting catalog image"
+		r.images[cloned.Id] = cloned
+		r.recomputeActiveClonesLocked()
+		snapshot := proto.Clone(r.images[cloned.Id]).(*arkv1.CatalogImage)
+		r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+		r.mu.Unlock()
+		return
+	}
+	if r.terminatingImages[cloned.Id] || (exists && existing != nil && existing.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING) {
+		r.mu.Unlock()
+		return
+	}
+	if exists && existing != nil {
+		mergeObservedImageMetadata(cloned, existing)
 	}
 	r.images[cloned.Id] = cloned
 	r.recomputeActiveClonesLocked()
@@ -507,20 +577,62 @@ func (r *Registry) UpsertObservedImage(img *arkv1.CatalogImage) {
 	r.mu.Unlock()
 }
 
+func mergeObservedImageMetadata(dst, src *arkv1.CatalogImage) {
+	if dst.Name == "" {
+		dst.Name = src.Name
+	}
+	if dst.OsFamily == "" {
+		dst.OsFamily = src.OsFamily
+	}
+	if dst.Arch == "" {
+		dst.Arch = src.Arch
+	}
+	if dst.Format == arkv1.ImageFormat_IMAGE_FORMAT_UNSPECIFIED {
+		dst.Format = src.Format
+	}
+	if dst.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UNSPECIFIED {
+		dst.SourceType = src.SourceType
+	}
+	if dst.SourceRef == "" {
+		dst.SourceRef = src.SourceRef
+	}
+	if dst.StoragePool == "" {
+		dst.StoragePool = src.StoragePool
+	}
+	if dst.SizeBytes == 0 {
+		dst.SizeBytes = src.SizeBytes
+	}
+	if dst.VirtualDiskGib == 0 {
+		dst.VirtualDiskGib = src.VirtualDiskGib
+	}
+	if dst.MinDiskGib == 0 {
+		dst.MinDiskGib = src.MinDiskGib
+	}
+	if dst.Sha256Checksum == "" {
+		dst.Sha256Checksum = src.Sha256Checksum
+	}
+	if dst.CreatedAt == nil {
+		dst.CreatedAt = src.CreatedAt
+	}
+}
+
 func (r *Registry) RemoveObservedImage(id string) {
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
 		return
 	}
 	r.mu.Lock()
-	if _, ok := r.uploads[trimmed]; ok || r.activeImports[trimmed] || r.cleaningUp[trimmed] {
+	if _, ok := r.uploads[trimmed]; ok || r.activeImports[trimmed] || r.creatingImages[trimmed] {
 		r.mu.Unlock()
 		return
 	}
-	if _, pending := r.pendingCleanups[trimmed]; pending {
+	if _, pending := r.pendingCleanups[trimmed]; pending || r.cleaningUp[trimmed] {
+		r.observedRemoved[trimmed] = true
 		r.mu.Unlock()
 		return
 	}
+	delete(r.terminatingImages, trimmed)
+	delete(r.observedRemoved, trimmed)
 	if _, ok := r.images[trimmed]; !ok {
 		r.mu.Unlock()
 		return
@@ -719,8 +831,10 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 	prevStatus := img.Status
 	sourceType := img.SourceType
 	img.Status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
+	img.ProgressPct = 0
 	img.StatusMessage = "Deleting catalog image"
 	r.cleaningUp[trimmedID] = true
+	r.terminatingImages[trimmedID] = true
 	snap := proto.Clone(img).(*arkv1.CatalogImage)
 	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snap, "")
 	obs := r.observer
@@ -733,6 +847,7 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 	if err := r.backend.DeleteImageObjects(ctx, trimmedID, sourceType); err != nil {
 		r.mu.Lock()
 		delete(r.cleaningUp, trimmedID)
+		r.pendingCleanups[trimmedID] = sourceType
 		r.mu.Unlock()
 		return err
 	}
@@ -741,6 +856,8 @@ func (r *Registry) DeleteImage(ctx context.Context, imageID string) error {
 	delete(r.cleaningUp, trimmedID)
 	delete(r.images, trimmedID)
 	delete(r.pendingCleanups, trimmedID)
+	delete(r.terminatingImages, trimmedID)
+	delete(r.observedRemoved, trimmedID)
 	r.abortedImages[trimmedID] = true
 	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, trimmedID)
 	obs = r.observer

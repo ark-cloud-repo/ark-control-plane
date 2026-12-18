@@ -373,3 +373,239 @@ func TestR3ConcurrentLiveRefsAndCatalogReconcilePreserveLatestState(t *testing.T
 		}
 	})
 }
+
+func TestR4RestartWithTerminatingDVOrDSBlocksReadyAndCloneInBothOrders(t *testing.T) {
+	ctx := context.Background()
+	makeObjects := func(imgID string, dvTerminating, dsTerminating bool) (*unstructured.Unstructured, *unstructured.Unstructured) {
+		anns := map[string]any{
+			"ark.cloud/image-name":        "ubuntu-terminating",
+			"ark.cloud/image-os":          "Ubuntu 24.04",
+			"ark.cloud/image-arch":        "amd64",
+			"ark.cloud/image-format":      arkv1.ImageFormat_IMAGE_FORMAT_QCOW2.String(),
+			"ark.cloud/image-source":      arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD.String(),
+			"ark.cloud/storage-pool":      "ceph-nvme-block",
+			"ark.cloud/image-verified":    "true",
+			"ark.cloud/image-sha256":      "cafebabe",
+			"ark.cloud/image-size-bytes":  "1048576",
+			"ark.cloud/image-virtual-gib": "10",
+		}
+		dvMeta := map[string]any{
+			"name":        imgID,
+			"namespace":   images.ImagesNamespace,
+			"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+			"annotations": anns,
+		}
+		if dvTerminating {
+			dvMeta["deletionTimestamp"] = "2026-12-18T12:00:00Z"
+		}
+		dv := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata":   dvMeta,
+			"spec": map[string]any{
+				"storage": map[string]any{
+					"storageClassName": "ceph-nvme-block",
+					"resources":        map[string]any{"requests": map[string]any{"storage": "10Gi"}},
+				},
+			},
+			"status": map[string]any{"phase": "Succeeded"},
+		}}
+		dsMeta := map[string]any{
+			"name":        imgID,
+			"namespace":   images.ImagesNamespace,
+			"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+			"annotations": anns,
+		}
+		if dsTerminating {
+			dsMeta["deletionTimestamp"] = "2026-12-18T12:00:00Z"
+		}
+		ds := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataSource",
+			"metadata":   dsMeta,
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}}
+		return dv, ds
+	}
+
+	t.Run("dv_terminating_both_orders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			dvFirst bool
+		}{
+			{name: "dv_then_ds", dvFirst: true},
+			{name: "ds_then_dv", dvFirst: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := cache.NewStore(true)
+				syncer := NewClusterSyncer(nil, store, "")
+				dvStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+				dsStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+				syncer.mu.Lock()
+				syncer.dvStore = dvStore
+				syncer.dsStore = dsStore
+				syncer.mu.Unlock()
+
+				mem := images.NewMemoryBackend()
+				imgID := "img-dv-term-" + tc.name
+				mem.Volumes[imgID] = &images.MemoryVolumeRecord{ID: imgID, StoragePool: "ceph-nvme-block"}
+				reg := images.NewRegistry(images.RegistryOptions{
+					Backend:         mem,
+					StartRecovering: true,
+					PoolExists:      func(string) bool { return true },
+				})
+				syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+				dv, ds := makeObjects(imgID, true, false)
+				_ = dvStore.Add(dv)
+				_ = dsStore.Add(ds)
+				if tc.dvFirst {
+					syncer.onDataVolumeUpsert(dv)
+					syncer.onDataSourceUpsert(ds)
+				} else {
+					syncer.onDataSourceUpsert(ds)
+					syncer.onDataVolumeUpsert(dv)
+				}
+
+				reg.SyncGitReferences(nil)
+				reg.SetLiveSynced(true)
+				reg.CompleteRestartRecovery()
+
+				cur, ok := reg.GetImage(imgID)
+				if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+					t.Fatalf("expected DELETING on restart with terminating DV (%s), got ok=%v cur=%+v", tc.name, ok, cur)
+				}
+				if _, _, cloneErr := reg.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+					t.Fatalf("expected ErrImageNotReady for terminating DV image (%s), got %v", tc.name, cloneErr)
+				}
+
+				_ = dvStore.Delete(dv)
+				syncer.onDataVolumeDelete(dv)
+				curAfterDVDel, ok := reg.GetImage(imgID)
+				if !ok || curAfterDVDel.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+					t.Fatalf("expected image to remain DELETING while sibling DS exists (%s), got ok=%v cur=%+v", tc.name, ok, curAfterDVDel)
+				}
+				if _, _, cloneErr := reg.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+					t.Fatalf("expected ErrImageNotReady after DV deleted while sibling DS remains (%s), got %v", tc.name, cloneErr)
+				}
+
+				if swept := reg.SweepExpiredUploads(ctx); swept < 1 {
+					t.Fatalf("expected SweepExpiredUploads >= 1 to clean surviving sibling (%s), got %d", tc.name, swept)
+				}
+				_ = dsStore.Delete(ds)
+				syncer.onDataSourceDelete(ds)
+				if _, stillExists := reg.GetImage(imgID); stillExists {
+					t.Fatalf("expected image cleanly removed once both DV and DS are gone (%s)", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("ds_terminating_both_orders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			dvFirst bool
+		}{
+			{name: "dv_then_ds", dvFirst: true},
+			{name: "ds_then_dv", dvFirst: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := cache.NewStore(true)
+				syncer := NewClusterSyncer(nil, store, "")
+				dvStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+				dsStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+				syncer.mu.Lock()
+				syncer.dvStore = dvStore
+				syncer.dsStore = dsStore
+				syncer.mu.Unlock()
+
+				mem := images.NewMemoryBackend()
+				imgID := "img-ds-term-" + tc.name
+				mem.Volumes[imgID] = &images.MemoryVolumeRecord{ID: imgID, StoragePool: "ceph-nvme-block"}
+				var deleteCalls int
+				mem.OnDeleteHook = func(_ context.Context, id string, _ arkv1.ImageSourceType) error {
+					if id == imgID {
+						deleteCalls++
+					}
+					return nil
+				}
+				reg := images.NewRegistry(images.RegistryOptions{
+					Backend:         mem,
+					StartRecovering: true,
+					PoolExists:      func(string) bool { return true },
+				})
+				syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+				dv, ds := makeObjects(imgID, false, true)
+				_ = dvStore.Add(dv)
+				_ = dsStore.Add(ds)
+				if tc.dvFirst {
+					syncer.onDataVolumeUpsert(dv)
+					syncer.onDataSourceUpsert(ds)
+				} else {
+					syncer.onDataSourceUpsert(ds)
+					syncer.onDataVolumeUpsert(dv)
+				}
+
+				reg.SyncGitReferences(nil)
+				reg.SetLiveSynced(true)
+				reg.CompleteRestartRecovery()
+
+				cur, ok := reg.GetImage(imgID)
+				if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+					t.Fatalf("expected DELETING on restart with terminating DS (%s), got ok=%v cur=%+v", tc.name, ok, cur)
+				}
+				if _, _, cloneErr := reg.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+					t.Fatalf("expected ErrImageNotReady for terminating DS image (%s), got %v", tc.name, cloneErr)
+				}
+				if swept := reg.SweepExpiredUploads(ctx); swept < 1 || deleteCalls < 1 {
+					t.Fatalf("expected SweepExpiredUploads to delete surviving non-terminating sibling (%s), got swept=%d deleteCalls=%d", tc.name, swept, deleteCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("oci_configmap_terminating_blocks_clone", func(t *testing.T) {
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "")
+		reg := images.NewRegistry(images.RegistryOptions{
+			Backend:         images.NewMemoryBackend(),
+			StartRecovering: true,
+		})
+		syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+		imgID := "img-oci-term"
+		cm := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":              "img-oci-" + imgID,
+				"namespace":         images.ImagesNamespace,
+				"labels":            map[string]any{"ark.cloud/catalog-image": "true"},
+				"deletionTimestamp": "2026-12-18T12:00:00Z",
+			},
+			"data": map[string]any{
+				"id":           imgID,
+				"name":         "oci-deleting",
+				"os_family":    "Ubuntu 24.04",
+				"arch":         "amd64",
+				"oci_ref":      "ghcr.io/ark/ubuntu:24.04",
+				"min_disk_gib": "10",
+			},
+		}}
+		syncer.onImageConfigMapUpsert(cm)
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		cur, ok := reg.GetImage(imgID)
+		if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_DELETING {
+			t.Fatalf("expected DELETING for terminating OCI ConfigMap, got ok=%v cur=%+v", ok, cur)
+		}
+		if _, _, cloneErr := reg.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+			t.Fatalf("expected ErrImageNotReady for terminating OCI image, got %v", cloneErr)
+		}
+	})
+}

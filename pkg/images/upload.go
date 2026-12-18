@@ -116,6 +116,9 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 		return nil, err
 	}
 	expiresAt := r.now().Add(r.uploadIdleTimeout)
+	r.mu.Lock()
+	r.creatingImages[id] = true
+	r.mu.Unlock()
 
 	labels := map[string]string{
 		"ark.cloud/image-id": id,
@@ -129,10 +132,14 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 		"ark.cloud/storage-pool": pool,
 	}
 	if err := r.backend.CreateUploadDataVolume(ctx, id, pool, pvcGiB, labels, annotations); err != nil {
+		r.mu.Lock()
+		delete(r.creatingImages, id)
+		r.mu.Unlock()
 		return nil, err
 	}
 	if err := r.backend.CreateDataSource(ctx, id, labels, annotations); err != nil {
 		r.mu.Lock()
+		delete(r.creatingImages, id)
 		r.cleaningUp[id] = true
 		r.abortedImages[id] = true
 		r.mu.Unlock()
@@ -177,6 +184,7 @@ func (r *Registry) InitImageUpload(ctx context.Context, actor string, req *arkv1
 	}
 
 	r.mu.Lock()
+	delete(r.creatingImages, id)
 	delete(r.abortedImages, id)
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
 	r.uploads[id] = sess
@@ -687,10 +695,17 @@ func (r *Registry) SweepExpiredUploads(ctx context.Context) int {
 		if err == nil {
 			delete(r.pendingCleanups, item.id)
 			r.abortedImages[item.id] = true
-			if img, ok := r.images[item.id]; ok && img != nil && strings.HasSuffix(img.StatusMessage, " (cleanup pending retry)") {
-				img.StatusMessage = strings.TrimSuffix(img.StatusMessage, " (cleanup pending retry)")
-				snapshot := proto.Clone(img).(*arkv1.CatalogImage)
-				r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+			if img, ok := r.images[item.id]; ok && img != nil {
+				if img.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING && r.observedRemoved[item.id] {
+					delete(r.images, item.id)
+					delete(r.terminatingImages, item.id)
+					delete(r.observedRemoved, item.id)
+					r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, item.id)
+				} else if strings.HasSuffix(img.StatusMessage, " (cleanup pending retry)") {
+					img.StatusMessage = strings.TrimSuffix(img.StatusMessage, " (cleanup pending retry)")
+					snapshot := proto.Clone(img).(*arkv1.CatalogImage)
+					r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, snapshot, "")
+				}
 			}
 			count++
 		}
@@ -860,6 +875,9 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 
 	id := allocateImageID(req.Name)
 	sanitizedURL := SanitizeURL(req.SourceUrl)
+	r.mu.Lock()
+	r.creatingImages[id] = true
+	r.mu.Unlock()
 	labels := map[string]string{
 		"ark.cloud/image-id": id,
 	}
@@ -872,10 +890,14 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 		"ark.cloud/storage-pool": pool,
 	}
 	if err := r.backend.CreateUploadDataVolume(ctx, id, pool, pvcGiB, labels, annotations); err != nil {
+		r.mu.Lock()
+		delete(r.creatingImages, id)
+		r.mu.Unlock()
 		return nil, err
 	}
 	if err := r.backend.CreateDataSource(ctx, id, labels, annotations); err != nil {
 		r.mu.Lock()
+		delete(r.creatingImages, id)
 		r.cleaningUp[id] = true
 		r.abortedImages[id] = true
 		r.mu.Unlock()
@@ -907,6 +929,7 @@ func (r *Registry) CreateImageFromUrl(ctx context.Context, req *arkv1.CreateImag
 	}
 
 	r.mu.Lock()
+	delete(r.creatingImages, id)
 	delete(r.abortedImages, id)
 	r.activeImports[id] = true
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)

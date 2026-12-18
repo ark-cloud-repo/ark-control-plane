@@ -83,6 +83,7 @@ type ClusterSyncer struct {
 	nodeSynced                k8scache.InformerSynced
 	dvStore                   k8scache.Store
 	dsStore                   k8scache.Store
+	imageCMStore              k8scache.Store
 	onRequiredSynced          func()
 	liveRefMu                 sync.Mutex
 	catalogImageMu            sync.Mutex
@@ -313,6 +314,8 @@ func (s *ClusterSyncer) register(
 	case gvrDataSource:
 		s.dsSynced = syncedFn
 		s.dsStore = store
+	case gvrConfigMap:
+		s.imageCMStore = store
 	case gvrNode:
 		s.nodeSynced = syncedFn
 	}
@@ -382,7 +385,7 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		}
 		return fmt.Errorf("failed to sync cluster informers")
 	}
-	s.recomputeLiveImageRefs()
+	s.ReconcileObservedCatalogImages()
 	s.notifyRequiredInformersSynced()
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnRuntimeSyncComplete(runCtx)
@@ -559,7 +562,7 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					cf.Start(ctx.Done())
 					go func() {
 						if k8scache.WaitForCacheSync(ctx.Done(), dvFn, dsFn) {
-							s.recomputeLiveImageRefs()
+							s.ReconcileObservedCatalogImages()
 							s.notifyRequiredInformersSynced()
 						}
 					}()
@@ -1996,6 +1999,10 @@ func parseStorageGiB(raw string) uint64 {
 	return uint64(v)
 }
 
+func isTerminatingObj(u *unstructured.Unstructured) bool {
+	return u != nil && u.GetDeletionTimestamp() != nil && !u.GetDeletionTimestamp().IsZero()
+}
+
 func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 	if u == nil || u.GetNamespace() != "ark-images" {
 		return
@@ -2023,6 +2030,14 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 			minDiskGiB = parsed
 		}
 	}
+	status := arkv1.ImageStatus_IMAGE_STATUS_READY
+	progress := uint32(100)
+	detail := "OCI registry reference ready"
+	if isTerminatingObj(u) {
+		status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
+		progress = 0
+		detail = "Deleting catalog image"
+	}
 	img := &arkv1.CatalogImage{
 		Id:            id,
 		Name:          strings.TrimSpace(data["name"]),
@@ -2031,8 +2046,9 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 		Format:        arkv1.ImageFormat_IMAGE_FORMAT_OCI,
 		SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_OCI,
 		SourceRef:     strings.TrimSpace(data["oci_ref"]),
-		Status:        arkv1.ImageStatus_IMAGE_STATUS_READY,
-		StatusMessage: "OCI registry reference ready",
+		Status:        status,
+		ProgressPct:   progress,
+		StatusMessage: detail,
 		MinDiskGib:    minDiskGiB,
 	}
 	if !u.GetCreationTimestamp().Time.IsZero() {
@@ -2082,10 +2098,8 @@ func (s *ClusterSyncer) onDataVolumeDelete(u *unstructured.Unstructured) {
 		return
 	}
 	if u.GetNamespace() == "ark-images" {
-		s.catalogImageMu.Lock()
-		defer s.catalogImageMu.Unlock()
-		if obs := s.getImageObserver(); obs != nil {
-			obs.RemoveObservedImage(u.GetName())
+		if u.GetLabels()["ark.cloud/catalog-image"] == "true" {
+			s.reconcileObservedCatalogImage(u.GetName())
 		}
 		return
 	}
@@ -2109,11 +2123,7 @@ func (s *ClusterSyncer) onDataSourceDelete(u *unstructured.Unstructured) {
 	if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
 		return
 	}
-	s.catalogImageMu.Lock()
-	defer s.catalogImageMu.Unlock()
-	if obs := s.getImageObserver(); obs != nil {
-		obs.RemoveObservedImage(u.GetName())
-	}
+	s.reconcileObservedCatalogImage(u.GetName())
 }
 
 func isDataSourceReadyObj(ds *unstructured.Unstructured) bool {
@@ -2174,9 +2184,12 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 		if hook != nil {
 			hook()
 		}
+		obs.RemoveObservedImage(id)
 		return
 	}
 
+	dvTerminating := isTerminatingObj(dv)
+	dsTerminating := isTerminatingObj(ds)
 	dvPhase := ""
 	if dv != nil {
 		dvPhase, _, _ = unstructured.NestedString(dv.Object, "status", "phase")
@@ -2187,6 +2200,9 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 	status := arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
 	detail := dvPhase
 	switch {
+	case dvTerminating || dsTerminating:
+		status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
+		detail = "Deleting catalog image"
 	case dv != nil && strings.EqualFold(dvPhase, "Failed"):
 		status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
 		detail = "DataVolume import failed"
@@ -2276,6 +2292,10 @@ func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.Imag
 			virtGiB = parsed
 		}
 	}
+	var progressPct uint32
+	if status == arkv1.ImageStatus_IMAGE_STATUS_READY {
+		progressPct = 100
+	}
 	img := &arkv1.CatalogImage{
 		Id:             u.GetName(),
 		Name:           strings.TrimSpace(anns["ark.cloud/image-name"]),
@@ -2288,6 +2308,7 @@ func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.Imag
 		VirtualDiskGib: virtGiB,
 		Sha256Checksum: strings.TrimSpace(anns["ark.cloud/image-sha256"]),
 		Status:         status,
+		ProgressPct:    progressPct,
 		StatusMessage:  detail,
 	}
 	if img.Name == "" {
@@ -2297,6 +2318,50 @@ func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.Imag
 		img.CreatedAt = timestamppb.New(u.GetCreationTimestamp().Time)
 	}
 	return img
+}
+
+func (s *ClusterSyncer) ReconcileObservedCatalogImages() {
+	s.mu.Lock()
+	dvStore, dsStore, cmStore := s.dvStore, s.dsStore, s.imageCMStore
+	s.mu.Unlock()
+
+	seen := make(map[string]struct{})
+	collect := func(st k8scache.Store) {
+		if st == nil {
+			return
+		}
+		for _, obj := range st.List() {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok || u == nil || u.GetNamespace() != "ark-images" {
+				continue
+			}
+			if u.GetLabels()["ark.cloud/catalog-image"] != "true" {
+				continue
+			}
+			if id := strings.TrimSpace(u.GetName()); id != "" {
+				seen[id] = struct{}{}
+			}
+		}
+	}
+	collect(dvStore)
+	collect(dsStore)
+
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		s.reconcileObservedCatalogImage(id)
+	}
+	if cmStore != nil {
+		for _, obj := range cmStore.List() {
+			if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
+				s.onImageConfigMapUpsert(u)
+			}
+		}
+	}
+	s.recomputeLiveImageRefs()
 }
 
 func (s *ClusterSyncer) recomputeLiveImageRefs() {

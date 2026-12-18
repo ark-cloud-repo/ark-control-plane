@@ -359,6 +359,7 @@ func main() {
 		if !syncer.HasImageAndWorkloadInformersSynced() {
 			return
 		}
+		syncer.ReconcileObservedCatalogImages()
 		if err := imgReg.SyncGitReferencesFromEngine(engine); err != nil {
 			log.Printf("sync git image references: %v", err)
 			return
@@ -366,6 +367,13 @@ func main() {
 		imgReg.SetLiveSynced(true)
 		if imgReg.IsRecovering() {
 			imgReg.CompleteRestartRecovery()
+			if imgReg.HasPendingCleanups() {
+				go func() {
+					sweepCtx, cancel := context.WithTimeout(rootCtx, 30*time.Second)
+					defer cancel()
+					imgReg.SweepExpiredUploads(sweepCtx)
+				}()
+			}
 		}
 	}
 

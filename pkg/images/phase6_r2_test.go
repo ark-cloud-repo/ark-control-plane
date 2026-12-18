@@ -1200,3 +1200,193 @@ func TestR4AbortAndCompleteRaceNeverReturnsFalseSuccessWithoutCleanup(t *testing
 		t.Fatalf("expected FAILED image after Abort won, got ok=%v cur=%+v", ok, afterC)
 	}
 }
+
+func TestR4RestartRecoversOrphanedUnverifiedAndCleanupRetryObjects(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dv_verified_ds_patch_fail_delete_fail_restart_new_registry", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		var failDSPatch atomic.Bool
+		var failDelete atomic.Bool
+		failDSPatch.Store(true)
+		failDelete.Store(true)
+
+		mem.OnMarkVerifiedHook = func(_ context.Context, _ string) error {
+			if failDSPatch.Load() {
+				return errors.New("simulated DataSource patch failure after DataVolume verified patch")
+			}
+			return nil
+		}
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			if failDelete.Load() {
+				return errors.New("simulated transient delete failure")
+			}
+			return nil
+		}
+
+		reg1 := NewRegistry(RegistryOptions{
+			Backend:     mem,
+			PoolExists:  r2PoolExists,
+			DefaultPool: r2DefaultPool,
+		})
+		reg1.SetLiveSynced(true)
+		reg1.SyncGitReferences(nil)
+
+		payload := makeQCOW2Bytes(2<<30, 2048)
+		sum := sha256.Sum256(payload)
+		wantSHA := hex.EncodeToString(sum[:])
+
+		initRes, err := reg1.InitImageUpload(ctx, "ops@ark", &arkv1.InitImageUploadRequest{
+			Name:              "restart-orphan-verify-fail",
+			Format:            arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+			StoragePool:       "ceph-nvme-block",
+			ExpectedSizeBytes: uint64(len(payload)),
+			VirtualDiskGib:    10,
+			Sha256Checksum:    wantSHA,
+		})
+		if err != nil {
+			t.Fatalf("InitImageUpload: %v", err)
+		}
+		imgID := initRes.Image.Id
+		if _, err := reg1.UploadImageChunk(ctx, "ops@ark", &arkv1.UploadImageChunkRequest{
+			ImageId:            imgID,
+			UploadSessionToken: initRes.UploadSessionToken,
+			SequenceNumber:     0,
+			ByteOffset:         0,
+			Data:               payload,
+		}); err != nil {
+			t.Fatalf("UploadImageChunk: %v", err)
+		}
+		_, compErr := reg1.CompleteImageUpload(ctx, "ops@ark", &arkv1.CompleteImageUploadRequest{
+			ImageId:            imgID,
+			UploadSessionToken: initRes.UploadSessionToken,
+			TotalChunks:        1,
+			TotalBytes:         uint64(len(payload)),
+			Sha256Checksum:     wantSHA,
+		})
+		if !errors.Is(compErr, ErrUploadCleanupFailed) {
+			t.Fatalf("expected ErrUploadCleanupFailed before simulated restart, got %v", compErr)
+		}
+		if _, exists := mem.Volumes[imgID]; !exists {
+			t.Fatalf("expected backing object retained when DeleteImageObjects failed")
+		}
+
+		reg2 := NewRegistry(RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      r2PoolExists,
+			DefaultPool:     r2DefaultPool,
+		})
+		reg2.UpsertObservedImage(&arkv1.CatalogImage{
+			Id:             imgID,
+			Name:           "restart-orphan-verify-fail",
+			Format:         arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
+			SourceType:     arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
+			StoragePool:    "ceph-nvme-block",
+			Status:         arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+			StatusMessage:  "Awaiting verification and DataSource readiness",
+			VirtualDiskGib: 10,
+		})
+		reg2.SyncGitReferences(nil)
+		reg2.SetLiveSynced(true)
+		reg2.CompleteRestartRecovery()
+
+		cur, ok := reg2.GetImage(imgID)
+		if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED || !strings.Contains(cur.StatusMessage, "(cleanup pending retry)") {
+			t.Fatalf("expected FAILED with cleanup pending retry after restart recovery, got ok=%v cur=%+v", ok, cur)
+		}
+		if _, _, cloneErr := reg2.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, ErrImageNotReady) {
+			t.Fatalf("expected ReserveClone rejected for recovered orphan, got %v", cloneErr)
+		}
+		reg2.UpsertObservedImage(&arkv1.CatalogImage{
+			Id:            imgID,
+			Status:        arkv1.ImageStatus_IMAGE_STATUS_READY,
+			StatusMessage: "Ready",
+		})
+		if afterReady, _ := reg2.GetImage(imgID); afterReady.Status == arkv1.ImageStatus_IMAGE_STATUS_READY {
+			t.Fatalf("delayed READY must be blocked while cleanup retry pending, got %+v", afterReady)
+		}
+
+		if swept := reg2.SweepExpiredUploads(ctx); swept != 0 {
+			t.Fatalf("expected 0 swept while delete still failing, got %d", swept)
+		}
+		if _, exists := mem.Volumes[imgID]; !exists {
+			t.Fatalf("expected backing object still present after failed sweep")
+		}
+		if stillPending, _ := reg2.GetImage(imgID); !strings.Contains(stillPending.StatusMessage, "(cleanup pending retry)") {
+			t.Fatalf("expected cleanup pending retry retained after failed sweep, got %+v", stillPending)
+		}
+
+		failDelete.Store(false)
+		if swept := reg2.SweepExpiredUploads(ctx); swept < 1 {
+			t.Fatalf("expected SweepExpiredUploads >= 1 once delete succeeds, got %d", swept)
+		}
+		if _, exists := mem.Volumes[imgID]; exists {
+			t.Fatalf("expected backing object deleted after recovery sweep")
+		}
+		if afterClean, ok := reg2.GetImage(imgID); !ok || afterClean.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED || strings.Contains(afterClean.StatusMessage, "(cleanup pending retry)") {
+			t.Fatalf("expected clean FAILED status after sweep cleanup, got ok=%v cur=%+v", ok, afterClean)
+		}
+		if err := reg2.DeleteImage(ctx, imgID); err != nil {
+			t.Fatalf("DeleteImage after recovered cleanup failed: %v", err)
+		}
+	})
+
+	t.Run("upload_ready_orphan_and_referenced_orphan_on_restart", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		unreferencedID := "img-uploadready-orphan"
+		referencedID := "img-git-referenced-orphan"
+		mem.Volumes[unreferencedID] = &MemoryVolumeRecord{ID: unreferencedID, StoragePool: "ceph-nvme-block"}
+		mem.Volumes[referencedID] = &MemoryVolumeRecord{ID: referencedID, StoragePool: "ceph-nvme-block"}
+
+		reg := NewRegistry(RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      r2PoolExists,
+			DefaultPool:     r2DefaultPool,
+		})
+		reg.UpsertObservedImage(&arkv1.CatalogImage{
+			Id:            unreferencedID,
+			Name:          "upload-ready-leftover",
+			SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
+			StoragePool:   "ceph-nvme-block",
+			Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+			StatusMessage: "Awaiting upload stream",
+		})
+		reg.UpsertObservedImage(&arkv1.CatalogImage{
+			Id:            referencedID,
+			Name:          "referenced-unverified",
+			SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
+			StoragePool:   "ceph-nvme-block",
+			Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+			StatusMessage: "Awaiting upload stream",
+		})
+		reg.SyncGitReferences(map[string][]byte{
+			"tenants/prod-core/virtualmachines/vm-ref/manifest.yaml": []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm-ref\n  namespace: prod-core\n  annotations:\n    ark.cloud/image-id: " + referencedID + "\n"),
+		})
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		unrefCur, okUnref := reg.GetImage(unreferencedID)
+		if !okUnref || unrefCur.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED {
+			t.Fatalf("expected unreferenced UploadReady orphan transitioned to FAILED, got ok=%v cur=%+v", okUnref, unrefCur)
+		}
+		refCur, okRef := reg.GetImage(referencedID)
+		if !okRef || refCur.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED {
+			t.Fatalf("expected Git-referenced unverified orphan transitioned to FAILED, got ok=%v cur=%+v", okRef, refCur)
+		}
+		if _, _, cloneErr := reg.ReserveClone(referencedID, "prod-core", "vm-2"); !errors.Is(cloneErr, ErrImageNotReady) {
+			t.Fatalf("expected ReserveClone rejected for referenced unverified orphan, got %v", cloneErr)
+		}
+
+		if swept := reg.SweepExpiredUploads(ctx); swept < 1 {
+			t.Fatalf("expected SweepExpiredUploads >= 1 to delete unreferenced UploadReady orphan, got %d", swept)
+		}
+		if _, exists := mem.Volumes[unreferencedID]; exists {
+			t.Fatalf("expected unreferenced UploadReady orphan volume deleted by sweep")
+		}
+		if _, exists := mem.Volumes[referencedID]; !exists {
+			t.Fatalf("expected Git-referenced orphan volume preserved by sweep")
+		}
+	})
+}
