@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -560,8 +561,14 @@ func (r *Registry) CompleteImageUpload(ctx context.Context, actor string, req *a
 		r.mu.Lock()
 		r.cleaningUp[req.ImageId] = true
 		r.abortedImages[req.ImageId] = true
+		hasRefs := r.hasAnyReferenceLocked(req.ImageId)
 		r.mu.Unlock()
-		delErr := r.backend.DeleteImageObjects(context.Background(), req.ImageId, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+		var delErr error
+		if hasRefs {
+			delErr = fmt.Errorf("%w: image %s is referenced", ErrImageInUse, req.ImageId)
+		} else {
+			delErr = r.backend.DeleteImageObjects(context.Background(), req.ImageId, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+		}
 		r.mu.Lock()
 		delete(r.cleaningUp, req.ImageId)
 		if r.uploads[req.ImageId] == sess {
@@ -673,34 +680,37 @@ func (r *Registry) SweepExpiredUploads(ctx context.Context) int {
 		}
 	}
 
-	type pendingItem struct {
-		id         string
-		sourceType arkv1.ImageSourceType
-	}
 	r.mu.Lock()
-	var retries []pendingItem
-	for id, srcType := range r.pendingCleanups {
-		if r.uploads[id] != nil || r.activeImports[id] || r.cleaningUp[id] {
+	candidateIDs := make([]string, 0, len(r.pendingCleanups))
+	for id := range r.pendingCleanups {
+		candidateIDs = append(candidateIDs, id)
+	}
+	r.mu.Unlock()
+	sort.Strings(candidateIDs)
+
+	for _, id := range candidateIDs {
+		r.mu.Lock()
+		srcType, ok := r.canRunPendingCleanupLocked(id)
+		if !ok {
+			r.mu.Unlock()
 			continue
 		}
 		r.cleaningUp[id] = true
-		retries = append(retries, pendingItem{id: id, sourceType: srcType})
-	}
-	r.mu.Unlock()
+		r.mu.Unlock()
 
-	for _, item := range retries {
-		err := r.backend.DeleteImageObjects(ctx, item.id, item.sourceType)
+		err := r.backend.DeleteImageObjects(ctx, id, srcType)
 		r.mu.Lock()
-		delete(r.cleaningUp, item.id)
+		delete(r.cleaningUp, id)
 		if err == nil {
-			delete(r.pendingCleanups, item.id)
-			r.abortedImages[item.id] = true
-			if img, ok := r.images[item.id]; ok && img != nil {
-				if img.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING && r.observedRemoved[item.id] {
-					delete(r.images, item.id)
-					delete(r.terminatingImages, item.id)
-					delete(r.observedRemoved, item.id)
-					r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, item.id)
+			delete(r.pendingCleanups, id)
+			r.abortedImages[id] = true
+			if img, exists := r.images[id]; exists && img != nil {
+				if img.Status == arkv1.ImageStatus_IMAGE_STATUS_DELETING && r.observedRemoved[id] {
+					delete(r.images, id)
+					delete(r.observedMeta, id)
+					delete(r.terminatingImages, id)
+					delete(r.observedRemoved, id)
+					r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, id)
 				} else if strings.HasSuffix(img.StatusMessage, " (cleanup pending retry)") {
 					img.StatusMessage = strings.TrimSuffix(img.StatusMessage, " (cleanup pending retry)")
 					snapshot := proto.Clone(img).(*arkv1.CatalogImage)
@@ -738,8 +748,8 @@ func (r *Registry) abortSessionLocked(ctx context.Context, sess *uploadSession, 
 			sess.mu.Unlock()
 			if prevErr != nil {
 				r.mu.Lock()
-				srcType, needsRetry := r.pendingCleanups[sess.imageID]
-				if needsRetry && !r.cleaningUp[sess.imageID] {
+				srcType, canRetry := r.canRunPendingCleanupLocked(sess.imageID)
+				if canRetry {
 					r.cleaningUp[sess.imageID] = true
 					r.mu.Unlock()
 					if delErr := r.backend.DeleteImageObjects(ctx, sess.imageID, srcType); delErr == nil {
@@ -760,6 +770,9 @@ func (r *Registry) abortSessionLocked(ctx context.Context, sess *uploadSession, 
 						prevErr = fmt.Errorf("%w: %v", ErrUploadCleanupFailed, SanitizePublicError(delErr))
 					}
 				} else {
+					if _, stillPending := r.pendingCleanups[sess.imageID]; !stillPending && !r.cleaningUp[sess.imageID] {
+						prevErr = nil
+					}
 					r.mu.Unlock()
 				}
 			}
@@ -799,8 +812,14 @@ func (r *Registry) abortSessionLocked(ctx context.Context, sess *uploadSession, 
 	r.mu.Lock()
 	r.cleaningUp[sess.imageID] = true
 	r.abortedImages[sess.imageID] = true
+	hasRefs := r.hasAnyReferenceLocked(sess.imageID)
 	r.mu.Unlock()
-	delErr := r.backend.DeleteImageObjects(ctx, sess.imageID, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+	var delErr error
+	if hasRefs {
+		delErr = fmt.Errorf("%w: image %s is referenced", ErrImageInUse, sess.imageID)
+	} else {
+		delErr = r.backend.DeleteImageObjects(ctx, sess.imageID, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+	}
 
 	var finalErr error
 	if delErr != nil {
@@ -1126,8 +1145,14 @@ func (r *Registry) failUrlImport(id, reason string) {
 	r.mu.Lock()
 	r.cleaningUp[id] = true
 	r.abortedImages[id] = true
+	hasRefs := r.hasAnyReferenceLocked(id)
 	r.mu.Unlock()
-	delErr := r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
+	var delErr error
+	if hasRefs {
+		delErr = fmt.Errorf("%w: image %s is referenced", ErrImageInUse, id)
+	} else {
+		delErr = r.backend.DeleteImageObjects(context.Background(), id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL)
+	}
 	cleanReason := SanitizePublicMessage(reason)
 	r.mu.Lock()
 	delete(r.cleaningUp, id)

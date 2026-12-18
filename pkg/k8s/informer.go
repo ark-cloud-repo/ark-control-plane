@@ -12,6 +12,7 @@ import (
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -43,7 +44,7 @@ var (
 )
 
 type ImageRuntimeObserver interface {
-	UpsertObservedImage(img *arkv1.CatalogImage)
+	UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta)
 	RemoveObservedImage(id string)
 	SyncLiveReferences(refs map[string]map[string]struct{})
 }
@@ -2003,6 +2004,35 @@ func isTerminatingObj(u *unstructured.Unstructured) bool {
 	return u != nil && u.GetDeletionTimestamp() != nil && !u.GetDeletionTimestamp().IsZero()
 }
 
+func isManagedCatalogObj(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	labels := u.GetLabels()
+	if labels == nil {
+		return false
+	}
+	return labels["ark.cloud/catalog-image"] == "true" &&
+		labels["app.kubernetes.io/managed-by"] == "ark-control-plane"
+}
+
+func hasAbortedAnnotation(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	anns := u.GetAnnotations()
+	return anns != nil && strings.EqualFold(strings.TrimSpace(anns["ark.cloud/image-aborted"]), "true")
+}
+
+func isInterruptedUploadPhase(phase string) bool {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
+	case "uploadready", "uploadscheduled", "importinprogress", "importscheduled", "pending", "pendingpopulation", "waitforfirstconsumer", "pvcbound":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 	if u == nil || u.GetNamespace() != "ark-images" {
 		return
@@ -2033,7 +2063,9 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 	status := arkv1.ImageStatus_IMAGE_STATUS_READY
 	progress := uint32(100)
 	detail := "OCI registry reference ready"
-	if isTerminatingObj(u) {
+	terminating := isTerminatingObj(u)
+	managed := isManagedCatalogObj(u)
+	if terminating {
 		status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
 		progress = 0
 		detail = "Deleting catalog image"
@@ -2054,7 +2086,11 @@ func (s *ClusterSyncer) onImageConfigMapUpsert(u *unstructured.Unstructured) {
 	if !u.GetCreationTimestamp().Time.IsZero() {
 		img.CreatedAt = timestamppb.New(u.GetCreationTimestamp().Time)
 	}
-	obs.UpsertObservedImage(img)
+	obs.UpsertObservedImage(img, images.ObservedImageMeta{
+		Managed:     managed,
+		Verified:    !terminating,
+		Terminating: terminating,
+	})
 }
 
 func (s *ClusterSyncer) onImageConfigMapDelete(u *unstructured.Unstructured) {
@@ -2190,25 +2226,44 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 
 	dvTerminating := isTerminatingObj(dv)
 	dsTerminating := isTerminatingObj(ds)
+	terminating := dvTerminating || dsTerminating
 	dvPhase := ""
 	if dv != nil {
 		dvPhase, _, _ = unstructured.NestedString(dv.Object, "status", "phase")
 	}
 	dsReady := isDataSourceReadyObj(ds)
-	verified := hasVerifiedAnnotation(ds)
+	dvVerified := hasVerifiedAnnotation(dv)
+	dsVerified := hasVerifiedAnnotation(ds)
+	aborted := hasAbortedAnnotation(dv) || hasAbortedAnnotation(ds)
+	managed := false
+	switch {
+	case dv != nil && ds != nil:
+		managed = isManagedCatalogObj(dv) && isManagedCatalogObj(ds)
+	case dv != nil:
+		managed = isManagedCatalogObj(dv)
+	case ds != nil:
+		managed = isManagedCatalogObj(ds)
+	}
 
 	status := arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
 	detail := dvPhase
 	switch {
-	case dvTerminating || dsTerminating:
+	case terminating:
 		status = arkv1.ImageStatus_IMAGE_STATUS_DELETING
 		detail = "Deleting catalog image"
 	case dv != nil && strings.EqualFold(dvPhase, "Failed"):
 		status = arkv1.ImageStatus_IMAGE_STATUS_FAILED
 		detail = "DataVolume import failed"
-	case dv != nil && strings.EqualFold(dvPhase, "Succeeded") && dsReady && verified:
+	case dv != nil && strings.EqualFold(dvPhase, "Succeeded") && dsReady && dsVerified:
 		status = arkv1.ImageStatus_IMAGE_STATUS_READY
 		detail = "Ready"
+	case dsVerified:
+		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
+		if dv == nil {
+			detail = "Verified image awaiting DataVolume"
+		} else {
+			detail = "Verified image awaiting DataSource readiness"
+		}
 	case dv != nil && strings.EqualFold(dvPhase, "Succeeded"):
 		status = arkv1.ImageStatus_IMAGE_STATUS_IMPORTING
 		detail = "Awaiting verification and DataSource readiness"
@@ -2233,6 +2288,9 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 	if ds != nil {
 		dsImg := catalogImageFromAnnotations(ds, status, detail)
 		if dsImg != nil {
+			if img.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UNSPECIFIED {
+				img.SourceType = dsImg.SourceType
+			}
 			if img.Sha256Checksum == "" {
 				img.Sha256Checksum = dsImg.Sha256Checksum
 			}
@@ -2254,10 +2312,25 @@ func (s *ClusterSyncer) reconcileObservedCatalogImage(id string) {
 			img.StoragePool = sc
 		}
 	}
+	knownManagedSource := img.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD ||
+		img.SourceType == arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_URL
+	unverifiedOrphan := managed && knownManagedSource && !terminating && !dsVerified && dv != nil &&
+		!(ds == nil && dvVerified) &&
+		(isInterruptedUploadPhase(dvPhase) || (strings.EqualFold(dvPhase, "Succeeded") && ds != nil))
+	confirmedFailed := managed && knownManagedSource && !terminating && !dsVerified && dv != nil &&
+		strings.EqualFold(dvPhase, "Failed")
+	obsMeta := images.ObservedImageMeta{
+		Managed:          managed,
+		Verified:         dsVerified,
+		Terminating:      terminating,
+		ConfirmedAborted: managed && knownManagedSource && aborted && !dsVerified,
+		ConfirmedFailed:  confirmedFailed,
+		UnverifiedOrphan: unverifiedOrphan,
+	}
 	if hook != nil {
 		hook()
 	}
-	obs.UpsertObservedImage(img)
+	obs.UpsertObservedImage(img, obsMeta)
 }
 
 func catalogImageFromAnnotations(u *unstructured.Unstructured, status arkv1.ImageStatus, detail string) *arkv1.CatalogImage {

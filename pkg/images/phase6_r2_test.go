@@ -1277,7 +1277,7 @@ func TestR4RestartRecoversOrphanedUnverifiedAndCleanupRetryObjects(t *testing.T)
 			PoolExists:      r2PoolExists,
 			DefaultPool:     r2DefaultPool,
 		})
-		reg2.UpsertObservedImage(&arkv1.CatalogImage{
+		reg2.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
 			Id:             imgID,
 			Name:           "restart-orphan-verify-fail",
 			Format:         arkv1.ImageFormat_IMAGE_FORMAT_QCOW2,
@@ -1286,7 +1286,7 @@ func TestR4RestartRecoversOrphanedUnverifiedAndCleanupRetryObjects(t *testing.T)
 			Status:         arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
 			StatusMessage:  "Awaiting verification and DataSource readiness",
 			VirtualDiskGib: 10,
-		})
+		}, ObservedImageMeta{Managed: true, UnverifiedOrphan: true})
 		reg2.SyncGitReferences(nil)
 		reg2.SetLiveSynced(true)
 		reg2.CompleteRestartRecovery()
@@ -1345,22 +1345,22 @@ func TestR4RestartRecoversOrphanedUnverifiedAndCleanupRetryObjects(t *testing.T)
 			PoolExists:      r2PoolExists,
 			DefaultPool:     r2DefaultPool,
 		})
-		reg.UpsertObservedImage(&arkv1.CatalogImage{
+		reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
 			Id:            unreferencedID,
 			Name:          "upload-ready-leftover",
 			SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
 			StoragePool:   "ceph-nvme-block",
 			Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
 			StatusMessage: "Awaiting upload stream",
-		})
-		reg.UpsertObservedImage(&arkv1.CatalogImage{
+		}, ObservedImageMeta{Managed: true, UnverifiedOrphan: true})
+		reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
 			Id:            referencedID,
 			Name:          "referenced-unverified",
 			SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
 			StoragePool:   "ceph-nvme-block",
 			Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
 			StatusMessage: "Awaiting upload stream",
-		})
+		}, ObservedImageMeta{Managed: true, UnverifiedOrphan: true})
 		reg.SyncGitReferences(map[string][]byte{
 			"tenants/prod-core/virtualmachines/vm-ref/manifest.yaml": []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm-ref\n  namespace: prod-core\n  annotations:\n    ark.cloud/image-id: " + referencedID + "\n"),
 		})
@@ -1387,6 +1387,180 @@ func TestR4RestartRecoversOrphanedUnverifiedAndCleanupRetryObjects(t *testing.T)
 		}
 		if _, exists := mem.Volumes[referencedID]; !exists {
 			t.Fatalf("expected Git-referenced orphan volume preserved by sweep")
+		}
+	})
+}
+
+func TestR5CleanupRetryDefersWhenLateLiveOrGitReferenceOrRecoveryAppears(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("late_live_git_and_recovery_gates_defer_pending_retry", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		imgID := "img-late-ref-retry"
+		mem.Volumes[imgID] = &MemoryVolumeRecord{ID: imgID, StoragePool: "ceph-nvme-block"}
+
+		var failDelete atomic.Bool
+		failDelete.Store(true)
+		var deleteCalls atomic.Int32
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			deleteCalls.Add(1)
+			if failDelete.Load() {
+				return errors.New("simulated transient delete error")
+			}
+			return nil
+		}
+
+		reg := NewRegistry(RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      r2PoolExists,
+			DefaultPool:     r2DefaultPool,
+		})
+		reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
+			Id:            imgID,
+			Name:          "late-ref-orphan",
+			SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
+			StoragePool:   "ceph-nvme-block",
+			Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+			StatusMessage: "Awaiting upload stream",
+		}, ObservedImageMeta{Managed: true, UnverifiedOrphan: true})
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected initial failed sweep (0 swept, 1 delete call), got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		if _, exists := mem.Volumes[imgID]; !exists {
+			t.Fatalf("expected volume preserved after failed delete")
+		}
+
+		failDelete.Store(false)
+
+		reg.SyncLiveReferences(map[string]map[string]struct{}{
+			imgID: {"prod-core/vm-late": {}},
+		})
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected 0 retries when live ref appeared, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		if _, exists := mem.Volumes[imgID]; !exists || !reg.HasPendingCleanups() {
+			t.Fatalf("expected volume and pending cleanup kept while live ref present")
+		}
+
+		reg.SyncLiveReferences(nil)
+		reg.SyncGitReferences(map[string][]byte{
+			"tenants/prod-core/virtualmachines/vm-git-late/manifest.yaml": []byte("apiVersion: kubevirt.io/v1\nkind: VirtualMachine\nmetadata:\n  name: vm-git-late\n  namespace: prod-core\n  annotations:\n    ark.cloud/image-id: " + imgID + "\n"),
+		})
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected 0 retries when Git ref appeared, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		if _, exists := mem.Volumes[imgID]; !exists {
+			t.Fatalf("expected volume preserved while Git ref present")
+		}
+
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(false)
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected 0 retries when liveSynced=false, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		reg.SetLiveSynced(true)
+		reg.MarkGitUnsynced()
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected 0 retries when gitSynced=false, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		reg.SyncGitReferences(nil)
+		reg.BeginRestartRecovery()
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls.Load() != 1 {
+			t.Fatalf("expected 0 retries during BeginRestartRecovery, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		reg.CompleteRestartRecovery()
+
+		if swept := reg.SweepExpiredUploads(ctx); swept != 1 || deleteCalls.Load() != 2 {
+			t.Fatalf("expected cleanup to succeed once refs cleared and synced, got swept=%d calls=%d", swept, deleteCalls.Load())
+		}
+		if _, exists := mem.Volumes[imgID]; exists || reg.HasPendingCleanups() {
+			t.Fatalf("expected volume deleted and pending cleanups empty after successful sweep")
+		}
+	})
+
+	t.Run("multi_item_sweep_rechecks_refs_before_second_delete", func(t *testing.T) {
+		mem := NewMemoryBackend()
+		imgA := "img-a-first"
+		imgB := "img-b-second"
+		mem.Volumes[imgA] = &MemoryVolumeRecord{ID: imgA, StoragePool: "ceph-nvme-block"}
+		mem.Volumes[imgB] = &MemoryVolumeRecord{ID: imgB, StoragePool: "ceph-nvme-block"}
+
+		reg := NewRegistry(RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      r2PoolExists,
+			DefaultPool:     r2DefaultPool,
+		})
+
+		var failInitial atomic.Bool
+		failInitial.Store(true)
+		deleteCounts := map[string]int{}
+		var mu sync.Mutex
+		mem.OnDeleteHook = func(_ context.Context, id string, _ arkv1.ImageSourceType) error {
+			if failInitial.Load() {
+				return errors.New("initial transient failure")
+			}
+			mu.Lock()
+			deleteCounts[id]++
+			mu.Unlock()
+			if id == imgA {
+				reg.SyncLiveReferences(map[string]map[string]struct{}{
+					imgB: {"prod-core/vm-late-claim": {}},
+				})
+			}
+			return nil
+		}
+
+		for _, id := range []string{imgA, imgB} {
+			reg.UpsertObservedImageWithMeta(&arkv1.CatalogImage{
+				Id:            id,
+				Name:          id,
+				SourceType:    arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD,
+				StoragePool:   "ceph-nvme-block",
+				Status:        arkv1.ImageStatus_IMAGE_STATUS_IMPORTING,
+				StatusMessage: "Awaiting upload stream",
+			}, ObservedImageMeta{Managed: true, UnverifiedOrphan: true})
+		}
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 {
+			t.Fatalf("expected 0 swept during initial transient failure, got %d", swept)
+		}
+
+		failInitial.Store(false)
+		if swept := reg.SweepExpiredUploads(ctx); swept != 1 {
+			t.Fatalf("expected only imgA swept after live ref added to imgB mid-sweep, got %d", swept)
+		}
+		mu.Lock()
+		countA := deleteCounts[imgA]
+		countB := deleteCounts[imgB]
+		mu.Unlock()
+		if countA != 1 || countB != 0 {
+			t.Fatalf("expected imgA=1 imgB=0 deletes, got imgA=%d imgB=%d", countA, countB)
+		}
+		if _, existsB := mem.Volumes[imgB]; !existsB {
+			t.Fatalf("expected imgB volume preserved while referenced")
+		}
+
+		reg.SyncLiveReferences(nil)
+		if swept := reg.SweepExpiredUploads(ctx); swept != 1 {
+			t.Fatalf("expected imgB swept once live ref cleared, got %d", swept)
+		}
+		mu.Lock()
+		countB = deleteCounts[imgB]
+		mu.Unlock()
+		if countB != 1 {
+			t.Fatalf("expected imgB=1 delete after live ref cleared, got %d", countB)
+		}
+		if _, existsB := mem.Volumes[imgB]; existsB {
+			t.Fatalf("expected imgB volume deleted after second sweep")
 		}
 	})
 }

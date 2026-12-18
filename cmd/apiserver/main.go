@@ -630,9 +630,9 @@ type clusterImageObserver struct {
 	reg *images.Registry
 }
 
-func (o *clusterImageObserver) UpsertObservedImage(img *arkv1.CatalogImage) {
+func (o *clusterImageObserver) UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta) {
 	if o.reg != nil {
-		o.reg.UpsertObservedImage(img)
+		o.reg.UpsertObservedImageWithMeta(img, meta)
 	}
 }
 

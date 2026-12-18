@@ -18,8 +18,8 @@ type r2ImageObserver struct {
 	reg *images.Registry
 }
 
-func (o r2ImageObserver) UpsertObservedImage(img *arkv1.CatalogImage) {
-	o.reg.UpsertObservedImage(img)
+func (o r2ImageObserver) UpsertObservedImage(img *arkv1.CatalogImage, meta images.ObservedImageMeta) {
+	o.reg.UpsertObservedImageWithMeta(img, meta)
 }
 
 func (o r2ImageObserver) RemoveObservedImage(id string) {
@@ -390,9 +390,12 @@ func TestR4RestartWithTerminatingDVOrDSBlocksReadyAndCloneInBothOrders(t *testin
 			"ark.cloud/image-virtual-gib": "10",
 		}
 		dvMeta := map[string]any{
-			"name":        imgID,
-			"namespace":   images.ImagesNamespace,
-			"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+			"name":      imgID,
+			"namespace": images.ImagesNamespace,
+			"labels": map[string]any{
+				"ark.cloud/catalog-image":      "true",
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+			},
 			"annotations": anns,
 		}
 		if dvTerminating {
@@ -411,9 +414,12 @@ func TestR4RestartWithTerminatingDVOrDSBlocksReadyAndCloneInBothOrders(t *testin
 			"status": map[string]any{"phase": "Succeeded"},
 		}}
 		dsMeta := map[string]any{
-			"name":        imgID,
-			"namespace":   images.ImagesNamespace,
-			"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+			"name":      imgID,
+			"namespace": images.ImagesNamespace,
+			"labels": map[string]any{
+				"ark.cloud/catalog-image":      "true",
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+			},
 			"annotations": anns,
 		}
 		if dsTerminating {
@@ -581,9 +587,12 @@ func TestR4RestartWithTerminatingDVOrDSBlocksReadyAndCloneInBothOrders(t *testin
 			"apiVersion": "v1",
 			"kind":       "ConfigMap",
 			"metadata": map[string]any{
-				"name":              "img-oci-" + imgID,
-				"namespace":         images.ImagesNamespace,
-				"labels":            map[string]any{"ark.cloud/catalog-image": "true"},
+				"name":      "img-oci-" + imgID,
+				"namespace": images.ImagesNamespace,
+				"labels": map[string]any{
+					"ark.cloud/catalog-image":      "true",
+					"app.kubernetes.io/managed-by": "ark-control-plane",
+				},
 				"deletionTimestamp": "2026-12-18T12:00:00Z",
 			},
 			"data": map[string]any{
@@ -606,6 +615,345 @@ func TestR4RestartWithTerminatingDVOrDSBlocksReadyAndCloneInBothOrders(t *testin
 		}
 		if _, _, cloneErr := reg.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
 			t.Fatalf("expected ErrImageNotReady for terminating OCI image, got %v", cloneErr)
+		}
+	})
+}
+
+func TestR5RestartPreservesVerifiedImageDuringTransientDSNotReadyAndUncertainObjects(t *testing.T) {
+	ctx := context.Background()
+
+	makeManagedAnns := func(name string, verified bool) map[string]any {
+		anns := map[string]any{
+			"ark.cloud/image-name":   name,
+			"ark.cloud/image-os":     "Ubuntu 24.04",
+			"ark.cloud/image-arch":   "amd64",
+			"ark.cloud/image-format": arkv1.ImageFormat_IMAGE_FORMAT_QCOW2.String(),
+			"ark.cloud/image-source": arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD.String(),
+			"ark.cloud/storage-pool": "ceph-nvme-block",
+		}
+		if verified {
+			anns["ark.cloud/image-verified"] = "true"
+			anns["ark.cloud/image-sha256"] = "cafebabe01"
+			anns["ark.cloud/image-size-bytes"] = "2097152"
+			anns["ark.cloud/image-virtual-gib"] = "10"
+		}
+		return anns
+	}
+	managedLabels := map[string]any{
+		"ark.cloud/catalog-image":      "true",
+		"app.kubernetes.io/managed-by": "ark-control-plane",
+	}
+
+	runTransientNotReadyCase := func(t *testing.T, name string, dsTransientStatus map[string]any) {
+		t.Helper()
+		imgID := "img-r5-" + name
+		mem := images.NewMemoryBackend()
+		mem.Volumes[imgID] = &images.MemoryVolumeRecord{ID: imgID, StoragePool: "ceph-nvme-block", DSReady: true, Verified: true}
+		var deleteCalls int
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			deleteCalls++
+			return nil
+		}
+
+		store1 := cache.NewStore(true)
+		syncer1 := NewClusterSyncer(nil, store1, "")
+		dvStore1 := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		dsStore1 := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		syncer1.mu.Lock()
+		syncer1.dvStore = dvStore1
+		syncer1.dsStore = dsStore1
+		syncer1.mu.Unlock()
+		reg1 := images.NewRegistry(images.RegistryOptions{
+			Backend:     mem,
+			PoolExists:  func(string) bool { return true },
+			DefaultPool: func() string { return "ceph-nvme-block" },
+		})
+		reg1.SyncGitReferences(nil)
+		syncer1.SetImageObserver(r2ImageObserver{reg: reg1})
+
+		dv := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        imgID,
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns(name, true),
+			},
+			"spec": map[string]any{
+				"storage": map[string]any{
+					"storageClassName": "ceph-nvme-block",
+					"resources":        map[string]any{"requests": map[string]any{"storage": "10Gi"}},
+				},
+			},
+			"status": map[string]any{"phase": "Succeeded"},
+		}}
+		ds := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataSource",
+			"metadata": map[string]any{
+				"name":        imgID,
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns(name, true),
+			},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}}
+		_ = dvStore1.Add(dv)
+		_ = dsStore1.Add(ds)
+		syncer1.ReconcileObservedCatalogImages()
+		cur1, ok1 := reg1.GetImage(imgID)
+		if !ok1 || cur1.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+			t.Fatalf("expected initial READY image before restart, got ok=%v cur=%+v", ok1, cur1)
+		}
+
+		dsRestart := ds.DeepCopy()
+		dsRestart.Object["status"] = dsTransientStatus
+		store2 := cache.NewStore(true)
+		syncer2 := NewClusterSyncer(nil, store2, "")
+		dvStore2 := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		dsStore2 := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		syncer2.mu.Lock()
+		syncer2.dvStore = dvStore2
+		syncer2.dsStore = dsStore2
+		syncer2.mu.Unlock()
+		reg2 := images.NewRegistry(images.RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      func(string) bool { return true },
+			DefaultPool:     func() string { return "ceph-nvme-block" },
+		})
+		syncer2.SetImageObserver(r2ImageObserver{reg: reg2})
+		_ = dvStore2.Add(dv.DeepCopy())
+		_ = dsStore2.Add(dsRestart)
+		syncer2.ReconcileObservedCatalogImages()
+		reg2.SyncGitReferences(nil)
+		reg2.SetLiveSynced(true)
+		reg2.CompleteRestartRecovery()
+
+		if reg2.HasPendingCleanups() {
+			t.Fatalf("verified image with transient DS non-ready must not enqueue cleanup")
+		}
+		cur2, ok2 := reg2.GetImage(imgID)
+		if !ok2 || cur2.Status != arkv1.ImageStatus_IMAGE_STATUS_IMPORTING {
+			t.Fatalf("expected verified image retained as IMPORTING during transient DS non-ready, got ok=%v cur=%+v", ok2, cur2)
+		}
+		if _, _, cloneErr := reg2.ReserveClone(imgID, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+			t.Fatalf("expected ReserveClone rejected while DS non-ready, got %v", cloneErr)
+		}
+		if swept := reg2.SweepExpiredUploads(ctx); swept != 0 || deleteCalls != 0 {
+			t.Fatalf("expected 0 deletes during sweep for verified image, got swept=%d deleteCalls=%d", swept, deleteCalls)
+		}
+		if _, exists := mem.Volumes[imgID]; !exists {
+			t.Fatalf("expected backing volume preserved across sweep")
+		}
+
+		dsRecovered := dsRestart.DeepCopy()
+		dsRecovered.Object["status"] = map[string]any{
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		}
+		_ = dsStore2.Update(dsRecovered)
+		syncer2.onDataSourceUpsert(dsRecovered)
+
+		curRecovered, okRec := reg2.GetImage(imgID)
+		if !okRec || curRecovered.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+			t.Fatalf("expected image to return to READY once DS Ready=True, got ok=%v cur=%+v", okRec, curRecovered)
+		}
+		_, rel, cloneErr := reg2.ReserveClone(imgID, "prod-core", "vm-1")
+		if cloneErr != nil {
+			t.Fatalf("expected ReserveClone to succeed after READY recovery, got %v", cloneErr)
+		}
+		rel(false)
+		if deleteCalls != 0 {
+			t.Fatalf("expected zero DeleteImageObjects calls throughout recovery, got %d", deleteCalls)
+		}
+	}
+
+	t.Run("verified_ds_ready_false_restart_sweep_recover_ready", func(t *testing.T) {
+		runTransientNotReadyCase(t, "ds-ready-false", map[string]any{
+			"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
+		})
+	})
+
+	t.Run("verified_ds_empty_conditions_restart_sweep_recover_ready", func(t *testing.T) {
+		runTransientNotReadyCase(t, "ds-empty-conds", map[string]any{
+			"conditions": []any{},
+		})
+	})
+
+	t.Run("uncertain_ownership_and_status_blocked_from_clone_never_auto_deleted", func(t *testing.T) {
+		mem := images.NewMemoryBackend()
+		var deleteCalls int
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			deleteCalls++
+			return nil
+		}
+		ids := []string{"img-unmanaged", "img-empty-phase", "img-no-source", "img-dv-verified-no-ds"}
+		for _, id := range ids {
+			mem.Volumes[id] = &images.MemoryVolumeRecord{ID: id, StoragePool: "ceph-nvme-block"}
+		}
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "")
+		dvStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		dsStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		syncer.mu.Lock()
+		syncer.dvStore = dvStore
+		syncer.dsStore = dsStore
+		syncer.mu.Unlock()
+		reg := images.NewRegistry(images.RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      func(string) bool { return true },
+			DefaultPool:     func() string { return "ceph-nvme-block" },
+		})
+		syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+		_ = dvStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        "img-unmanaged",
+				"namespace":   images.ImagesNamespace,
+				"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+				"annotations": makeManagedAnns("unmanaged", false),
+			},
+			"status": map[string]any{"phase": "UploadReady"},
+		}})
+		_ = dsStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataSource",
+			"metadata": map[string]any{
+				"name":        "img-unmanaged",
+				"namespace":   images.ImagesNamespace,
+				"labels":      map[string]any{"ark.cloud/catalog-image": "true"},
+				"annotations": makeManagedAnns("unmanaged", false),
+			},
+		}})
+
+		_ = dvStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        "img-empty-phase",
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns("empty-phase", false),
+			},
+			"status": map[string]any{"phase": ""},
+		}})
+
+		noSourceAnns := makeManagedAnns("no-source", false)
+		delete(noSourceAnns, "ark.cloud/image-source")
+		_ = dvStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        "img-no-source",
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": noSourceAnns,
+			},
+			"status": map[string]any{"phase": "UploadReady"},
+		}})
+
+		_ = dvStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        "img-dv-verified-no-ds",
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns("dv-verified-no-ds", true),
+			},
+			"status": map[string]any{"phase": "Succeeded"},
+		}})
+
+		syncer.ReconcileObservedCatalogImages()
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		if swept := reg.SweepExpiredUploads(ctx); swept != 0 || deleteCalls != 0 {
+			t.Fatalf("expected 0 deletes for uncertain objects, got swept=%d deleteCalls=%d", swept, deleteCalls)
+		}
+		for _, id := range ids {
+			if _, exists := mem.Volumes[id]; !exists {
+				t.Fatalf("expected uncertain object %s volume preserved", id)
+			}
+			if _, _, cloneErr := reg.ReserveClone(id, "prod-core", "vm-1"); !errors.Is(cloneErr, images.ErrImageNotReady) {
+				t.Fatalf("expected ErrImageNotReady for uncertain object %s, got %v", id, cloneErr)
+			}
+		}
+	})
+
+	t.Run("confirmed_partial_verify_failure_managed_orphan_cleaned", func(t *testing.T) {
+		mem := images.NewMemoryBackend()
+		imgID := "img-partial-verify-fail"
+		mem.Volumes[imgID] = &images.MemoryVolumeRecord{ID: imgID, StoragePool: "ceph-nvme-block"}
+		var deleteCalls int
+		mem.OnDeleteHook = func(_ context.Context, _ string, _ arkv1.ImageSourceType) error {
+			deleteCalls++
+			return nil
+		}
+
+		store := cache.NewStore(true)
+		syncer := NewClusterSyncer(nil, store, "")
+		dvStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		dsStore := k8scache.NewStore(k8scache.MetaNamespaceKeyFunc)
+		syncer.mu.Lock()
+		syncer.dvStore = dvStore
+		syncer.dsStore = dsStore
+		syncer.mu.Unlock()
+		reg := images.NewRegistry(images.RegistryOptions{
+			Backend:         mem,
+			StartRecovering: true,
+			PoolExists:      func(string) bool { return true },
+			DefaultPool:     func() string { return "ceph-nvme-block" },
+		})
+		syncer.SetImageObserver(r2ImageObserver{reg: reg})
+
+		_ = dvStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataVolume",
+			"metadata": map[string]any{
+				"name":        imgID,
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns("partial-verify-fail", true),
+			},
+			"status": map[string]any{"phase": "Succeeded"},
+		}})
+		_ = dsStore.Add(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cdi.kubevirt.io/v1beta1",
+			"kind":       "DataSource",
+			"metadata": map[string]any{
+				"name":        imgID,
+				"namespace":   images.ImagesNamespace,
+				"labels":      managedLabels,
+				"annotations": makeManagedAnns("partial-verify-fail", false),
+			},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		}})
+
+		syncer.ReconcileObservedCatalogImages()
+		reg.SyncGitReferences(nil)
+		reg.SetLiveSynced(true)
+		reg.CompleteRestartRecovery()
+
+		cur, ok := reg.GetImage(imgID)
+		if !ok || cur.Status != arkv1.ImageStatus_IMAGE_STATUS_FAILED || !reg.HasPendingCleanups() {
+			t.Fatalf("expected FAILED and pending cleanup for partial verification failure, got ok=%v cur=%+v pending=%v", ok, cur, reg.HasPendingCleanups())
+		}
+		if swept := reg.SweepExpiredUploads(ctx); swept != 1 || deleteCalls != 1 {
+			t.Fatalf("expected 1 swept and 1 delete call, got swept=%d deleteCalls=%d", swept, deleteCalls)
+		}
+		if _, exists := mem.Volumes[imgID]; exists {
+			t.Fatalf("expected backing volume cleaned up after sweep")
 		}
 	})
 }
