@@ -10,6 +10,8 @@ import (
 
 const sha512CryptRounds = 656000
 
+const MaxCloudInitPasswordBytes = 128
+
 const cryptB64Alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 var usernamePattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
@@ -51,6 +53,16 @@ func ValidateSSHPublicKeys(keys []string) ([]string, error) {
 	return cleaned, nil
 }
 
+func ValidatePassword(password string) error {
+	if len(password) > MaxCloudInitPasswordBytes {
+		return fmt.Errorf("INVALID_PASSWORD: password exceeds maximum length of %d bytes", MaxCloudInitPasswordBytes)
+	}
+	if strings.IndexByte(password, 0) >= 0 {
+		return fmt.Errorf("INVALID_PASSWORD: password must not contain NUL bytes")
+	}
+	return nil
+}
+
 func GenerateCryptSalt() (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -64,6 +76,9 @@ func GenerateCryptSalt() (string, error) {
 }
 
 func HashSHA512Crypt(password, salt string, rounds int) (string, error) {
+	if err := ValidatePassword(password); err != nil {
+		return "", err
+	}
 	if len(salt) > 16 {
 		salt = salt[:16]
 	}
@@ -89,7 +104,7 @@ func HashSHA512Crypt(password, salt string, rounds int) (string, error) {
 	ctx := sha512.New()
 	ctx.Write(key)
 	ctx.Write(saltBytes)
-	for cnt := len(key); cnt > 64; cnt -= 64 {
+	for cnt := len(key); cnt >= 64; cnt -= 64 {
 		ctx.Write(altSum)
 	}
 	ctx.Write(altSum[:len(key)%64])

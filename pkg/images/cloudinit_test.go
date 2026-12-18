@@ -54,11 +54,79 @@ func TestSHA512CryptReferenceVector(t *testing.T) {
 	if gotCustom != wantCustom {
 		t.Fatalf("HashSHA512Crypt 10000 rounds mismatch:\ngot:  %s\nwant: %s", gotCustom, wantCustom)
 	}
+
+	boundaryVectors := []struct {
+		length int
+		want   string
+	}{
+		{63, "$6$saltstring$GqYQzkALZb2XssQ4JYO6h8OrGdbnVbVYuv8o5IjS4NL5PdNZa6jJUI7Mtn5dACTZNWwg0cVBqpsM2a3EPYUg1/"},
+		{64, "$6$saltstring$SSoAqlzjEXraQ.dDguxosFViX0Mfw4O.kEQXNqWn2FWfLIsQUWxK3xUguKKWh/yPYlb6YCK5MTl1eAQTuZtVf."},
+		{65, "$6$saltstring$6SQS3GtHC3TPYB.63O/KZyn5uBDlYfe1PvIq4EkYEmAojXOtfokMtH82Tj4wQ/EsRh3FgIyhJUtiFulxq4Yel/"},
+		{128, "$6$saltstring$m6IcLtj9EyZQeJLXbgoyST6hdH3ylydKE5FqtwsOCSu9E.tIYNmX14sk5Hwhew7XNULkZo4Y9qD6V1Qb0BbBg."},
+	}
+	for _, tc := range boundaryVectors {
+		pw := strings.Repeat("x", tc.length)
+		gotVec, err := HashSHA512Crypt(pw, "saltstring", 5000)
+		if err != nil {
+			t.Fatalf("HashSHA512Crypt len=%d: %v", tc.length, err)
+		}
+		if gotVec != tc.want {
+			t.Fatalf("HashSHA512Crypt len=%d mismatch:\ngot:  %s\nwant: %s", tc.length, gotVec, tc.want)
+		}
+	}
+}
+
+func TestSHA512CryptAndCloudInitPasswordLimits(t *testing.T) {
+	maxPW := strings.Repeat("x", MaxCloudInitPasswordBytes)
+	if err := ValidatePassword(maxPW); err != nil {
+		t.Fatalf("expected %d-byte password to pass ValidatePassword, got %v", MaxCloudInitPasswordBytes, err)
+	}
+	if err := ValidateCloudInitInput(&arkv1.CloudInitInput{Username: "ubuntu", Password: maxPW}); err != nil {
+		t.Fatalf("expected %d-byte password to pass ValidateCloudInitInput, got %v", MaxCloudInitPasswordBytes, err)
+	}
+	if _, err := HashSHA512Crypt(maxPW, "saltstring", 5000); err != nil {
+		t.Fatalf("expected %d-byte password to pass HashSHA512Crypt, got %v", MaxCloudInitPasswordBytes, err)
+	}
+
+	tooLong := strings.Repeat("x", MaxCloudInitPasswordBytes+1)
+	nulPW := "abc\x00def"
+	store := NewMemoryCloudInitSecretStore()
+	mgr := NewCloudInitManager(store)
+	for _, tc := range []struct {
+		name string
+		pw   string
+	}{
+		{"over max bytes", tooLong},
+		{"contains NUL", nulPW},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePassword(tc.pw); err == nil {
+				t.Fatalf("expected ValidatePassword to reject %s", tc.name)
+			}
+			if _, err := HashSHA512Crypt(tc.pw, "saltstring", 5000); err == nil {
+				t.Fatalf("expected HashSHA512Crypt to reject %s", tc.name)
+			}
+			if err := ValidateCloudInitInput(&arkv1.CloudInitInput{Username: "ubuntu", Password: tc.pw}); err == nil {
+				t.Fatalf("expected ValidateCloudInitInput to reject %s", tc.name)
+			}
+			if _, _, err := mgr.PrepareSecret(context.Background(), "prod-core", "vm-pw", &arkv1.CloudInitInput{
+				Username: "ubuntu",
+				Password: tc.pw,
+			}, false); err == nil {
+				t.Fatalf("expected PrepareSecret to reject %s", tc.name)
+			}
+		})
+	}
 }
 
 func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
+	ctx := context.Background()
 	store := NewMemoryCloudInitSecretStore()
 	mgr := NewCloudInitManager(store)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
 
 	if err := ValidateCloudInitInput(&arkv1.CloudInitInput{
 		Username:          "ubuntu",
@@ -67,7 +135,7 @@ func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
 		t.Fatalf("expected private key rejection, got %v", err)
 	}
 
-	ref1, rel1, err := mgr.PrepareSecret(context.Background(), "prod-core", "vm-1", &arkv1.CloudInitInput{
+	ref1, rel1, err := mgr.PrepareSecret(ctx, "prod-core", "vm-1", &arkv1.CloudInitInput{
 		Username: "ubuntu",
 		Password: "secret-password-1",
 	}, false)
@@ -82,9 +150,21 @@ func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
 	if strings.Contains(userdata1, "secret-password-1") || !strings.Contains(userdata1, "$6$rounds=656000$") {
 		t.Fatalf("expected SHA-512 crypt hash without plaintext password, got %s", userdata1)
 	}
+	vmPath, _ := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-1")
+	vmYAML, _ := adapters.BuildVirtualMachineYAML("prod-core", "vm-1", map[string]any{
+		"vcpu":       2,
+		"memory_mib": 2048,
+		"image_ref":  "ghcr.io/ark/ubuntu:24.04",
+		"cloud_init": map[string]any{"username": "ubuntu", "secret_name": ref1.SecretName},
+	})
+	if _, _, err := eng.CommitBundle(ctx, "test", "127.0.0.1", "prod-core", "commit v1 secret", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: vmPath, Content: vmYAML},
+	}); err != nil {
+		t.Fatalf("CommitBundle v1: %v", err)
+	}
 	rel1(true)
 
-	ref2, rel2, err := mgr.PrepareSecret(context.Background(), "prod-core", "vm-1", &arkv1.CloudInitInput{
+	ref2, rel2, err := mgr.PrepareSecret(ctx, "prod-core", "vm-1", &arkv1.CloudInitInput{
 		Username: "ark",
 		Password: "secret-password-2",
 	}, false)
@@ -94,13 +174,13 @@ func TestCloudInitManagerVersioningAndSafeGC(t *testing.T) {
 	if ref2.SecretName == ref1.SecretName {
 		t.Fatalf("expected new versioned secret name, got %s", ref2.SecretName)
 	}
-	deleted, err := mgr.GcUnreferencedSecrets(context.Background(), "prod-core", map[string]struct{}{ref1.SecretName: {}})
+	deleted, err := mgr.GcUnreferencedSecretsWithEngine(ctx, "prod-core", eng)
 	if err != nil || len(deleted) != 0 {
 		t.Fatalf("GC must not delete Git ref or in-flight secret, deleted=%v err=%v", deleted, err)
 	}
 
 	rel2(false)
-	deleted, err = mgr.GcUnreferencedSecrets(context.Background(), "prod-core", map[string]struct{}{ref1.SecretName: {}})
+	deleted, err = mgr.GcUnreferencedSecretsWithEngine(ctx, "prod-core", eng)
 	if err != nil || len(deleted) != 1 || deleted[0] != ref2.SecretName {
 		t.Fatalf("expected GC to delete only aborted v2 (%s), got %v err=%v", ref2.SecretName, deleted, err)
 	}

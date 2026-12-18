@@ -193,3 +193,81 @@ func TestValidateWorkloadRejectsPlaintextCloudInitPasswords(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreFailClosedWhenCloudInitValidatorNil(t *testing.T) {
+	ctx := context.Background()
+	store := cache.NewStore(true)
+	store.UpsertNode(&arkv1.Node{
+		Name:           "ark-lab-01",
+		InternalIp:     "192.168.200.72",
+		CpuCores:       8,
+		MemoryTotalMib: 16384,
+		Ready:          true,
+	})
+	store.UpsertSubnet(&arkv1.Subnet{
+		Id:        "sub-app",
+		TenantId:  "prod-core",
+		VpcId:     "ovn-cluster",
+		Name:      "sub-app",
+		CidrBlock: "10.20.1.0/24",
+		Synced:    true,
+	})
+
+	val := NewValidator(store, StandaloneDryRunner{})
+	restoreCtx := WithRestoreSecretValidation(ctx)
+
+	specWithSecret, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       2,
+		"memory_mib": 2048,
+		"image_ref":  "ghcr.io/ark/ubuntu:24.04",
+		"cloud_init": map[string]any{"username": "ark", "secret_name": "ci-vm-1-v1"},
+		"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "sub-app"}},
+	})
+	okCreate, _, resCreate, _ := val.ValidateOperationsOrderedWithGit(restoreCtx, []*arkv1.TransactionOperation{{
+		OperationId: "restore-create-nil-val",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "prod-core",
+		TargetName:  "vm-restore-1",
+		Spec:        specWithSecret,
+	}}, nil, nil)
+	if okCreate || len(resCreate) == 0 || resCreate[0].ErrorCode != "CLOUD_INIT_SECRET_UNAPPROVED" {
+		t.Fatalf("expected CLOUD_INIT_SECRET_UNAPPROVED for restore CREATE when validator is nil, ok=%v res=%+v", okCreate, resCreate)
+	}
+
+	specNoSecret, _ := structpb.NewStruct(map[string]any{
+		"vcpu":       2,
+		"memory_mib": 2048,
+		"image_ref":  "ghcr.io/ark/ubuntu:24.04",
+		"nics":       []any{map[string]any{"nic_name": "eth0", "subnet_id": "sub-app"}},
+	})
+	okNoSecret, _, resNoSecret, _ := val.ValidateOperationsOrderedWithGit(restoreCtx, []*arkv1.TransactionOperation{{
+		OperationId: "restore-create-no-secret",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "prod-core",
+		TargetName:  "vm-restore-nosec",
+		Spec:        specNoSecret,
+	}}, nil, nil)
+	if !okNoSecret {
+		t.Fatalf("expected restore CREATE without cloud_init.secret_name to pass, res=%+v", resNoSecret)
+	}
+
+	store.UpsertWorkload(&arkv1.Workload{
+		Id:       "vm-restore-2",
+		TenantId: "prod-core",
+		Name:     "vm-restore-2",
+		Kind:     arkv1.WorkloadKind_WORKLOAD_KIND_VM,
+	})
+	okUpdate, _, resUpdate, _ := val.ValidateOperationsOrderedWithGit(restoreCtx, []*arkv1.TransactionOperation{{
+		OperationId: "restore-update-nil-val",
+		Action:      arkv1.OperationAction_OPERATION_ACTION_UPDATE,
+		Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		TenantId:    "prod-core",
+		TargetName:  "vm-restore-2",
+		Spec:        specWithSecret,
+	}}, nil, nil)
+	if okUpdate || len(resUpdate) == 0 || resUpdate[0].ErrorCode != "CLOUD_INIT_SECRET_UNAPPROVED" {
+		t.Fatalf("expected CLOUD_INIT_SECRET_UNAPPROVED for restore UPDATE when validator is nil, ok=%v res=%+v", okUpdate, resUpdate)
+	}
+}

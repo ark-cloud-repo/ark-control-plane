@@ -317,6 +317,9 @@ func (v *Validator) validateWorkloadCloudInitSecret(
 			return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", fmt.Sprintf("cloud_init.secret_name %q does not match VM %s/%s current secret", secretName, tenant, op.TargetName))
 		}
 	}
+	if restoreMode && v.cloudInitValidator == nil {
+		return failResult(op.OperationId, "preflight", "spec.cloud_init.secret_name", "CLOUD_INIT_SECRET_UNAPPROVED", "cloud-init secret validator is required for restore")
+	}
 	if v.cloudInitValidator != nil {
 		if err := v.cloudInitValidator(ctx, tenant, op.TargetName, secretName); err != nil {
 			code := "CLOUD_INIT_SECRET_UNAPPROVED"

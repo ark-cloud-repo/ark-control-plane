@@ -394,6 +394,11 @@ func ValidateCloudInitInput(in *arkv1.CloudInitInput) error {
 			return err
 		}
 	}
+	if in.Password != "" {
+		if err := ValidatePassword(in.Password); err != nil {
+			return err
+		}
+	}
 	if _, err := ValidateSSHPublicKeys(in.SshAuthorizedKeys); err != nil {
 		return err
 	}
@@ -449,6 +454,9 @@ func (m *CloudInitManager) PrepareSecret(
 		userEntry["ssh_authorized_keys"] = sshKeys
 	}
 	if in.Password != "" {
+		if err := ValidatePassword(in.Password); err != nil {
+			return nil, nil, err
+		}
 		salt, sErr := GenerateCryptSalt()
 		if sErr != nil {
 			return nil, nil, sErr
@@ -714,56 +722,6 @@ func (m *CloudInitManager) GcUnreferencedSecretsWithEngine(ctx context.Context, 
 		}
 		if didDelete {
 			deleted = append(deleted, sec.Name)
-		}
-	}
-	return deleted, nil
-}
-
-func (m *CloudInitManager) GcUnreferencedSecrets(ctx context.Context, tenant string, gitSecretRefs map[string]struct{}) ([]string, error) {
-	if isForbiddenCloudInitTenant(tenant) || !m.IsLiveSynced() {
-		return nil, nil
-	}
-	secrets, err := m.store.ListCloudInitSecrets(ctx, tenant)
-	if err != nil {
-		return nil, err
-	}
-	var deleted []string
-	for _, sec := range secrets {
-		m.mu.Lock()
-		hook := m.beforeVerifyDeleteFn
-		m.mu.Unlock()
-		if hook != nil {
-			hook(tenant, sec.Name)
-		}
-		if _, inGit := gitSecretRefs[sec.Name]; inGit {
-			continue
-		}
-		inFlightKey := tenant + "/" + sec.Name
-		m.mu.Lock()
-		liveSynced := m.liveSynced
-		_, inLive := m.liveRefs[tenant][sec.Name]
-		pending := m.inFlight[inFlightKey] > 0
-		alreadyDeleting := m.deleting[inFlightKey]
-		obs := m.observer
-		if !liveSynced || inLive || pending || alreadyDeleting {
-			m.mu.Unlock()
-			continue
-		}
-		m.deleting[inFlightKey] = true
-		m.mu.Unlock()
-		dErr := m.store.DeleteSecret(ctx, tenant, sec.Name, sec.UID)
-		m.mu.Lock()
-		delete(m.deleting, inFlightKey)
-		m.mu.Unlock()
-		if dErr != nil {
-			if apierrors.IsNotFound(dErr) || apierrors.IsConflict(dErr) {
-				continue
-			}
-			return deleted, dErr
-		}
-		deleted = append(deleted, sec.Name)
-		if obs != nil {
-			obs.OnGcCloudInitSecret(sec.Labels[LabelCloudInitWork], sec.Name)
 		}
 	}
 	return deleted, nil
