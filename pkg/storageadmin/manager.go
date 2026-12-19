@@ -303,7 +303,76 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 			m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix, StorageClustersPrefix})
 		}
 	}
+	if err := m.repairMalformedTombstonesLocked(ctx); err != nil {
+		return err
+	}
 	return m.reconcileOrphanCreateFencesLocked(ctx)
+}
+
+func malformedTombstonePaths(files map[string][]byte) []string {
+	var paths []string
+	for p, raw := range files {
+		if path.Dir(p) != "storage/infra/tombstones" || !strings.HasSuffix(p, ".yaml") {
+			continue
+		}
+		poolName := strings.TrimSuffix(path.Base(p), ".yaml")
+		if ValidatePoolName(poolName) != nil {
+			continue
+		}
+		if IsLegacyMalformedTombstoneYAML(poolName, raw) {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
+	if m.engine == nil {
+		return nil
+	}
+	files, err := m.engine.CurrentTreeFiles()
+	if err != nil {
+		return err
+	}
+	if len(malformedTombstonePaths(files)) == 0 {
+		return nil
+	}
+	_, rev, _, err := m.engine.CommitWithLeaseCheck(
+		ctx,
+		"system",
+		"127.0.0.1",
+		"system",
+		"",
+		"Repair legacy storage tombstone YAML manifests",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		nil,
+		nil,
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			targets := malformedTombstonePaths(cur)
+			if len(targets) == 0 {
+				return &gitengine.LeaseCommitResult{}, nil
+			}
+			ops := make([]gitengine.BundleOp, 0, len(targets))
+			for _, p := range targets {
+				poolName := strings.TrimSuffix(path.Base(p), ".yaml")
+				repaired, rErr := RenderTombstoneYAML(poolName)
+				if rErr != nil {
+					return nil, rErr
+				}
+				ops = append(ops, gitengine.BundleOp{Path: p, Content: repaired})
+			}
+			return &gitengine.LeaseCommitResult{Ops: ops}, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if m.postCommit != nil && rev != nil {
+		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
+	}
+	return nil
 }
 
 func (m *Manager) ReconcileOrphanPoolCreateFences(ctx context.Context) error {

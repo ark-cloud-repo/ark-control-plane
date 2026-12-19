@@ -24,6 +24,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"gopkg.in/yaml.v3"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -3327,4 +3328,118 @@ func TestC2A2DeletePoolLiveStorageClassGuards(t *testing.T) {
 		}
 		assertIntact(t, eng2, fc2, true, false)
 	})
+}
+
+func TestEnsureStorageInfraSeedRepairsLegacyMalformedTombstones(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notified [][]string
+	mgr := NewManager(ManagerOptions{
+		Engine: eng,
+		PostCommit: func(_ context.Context, _ string, paths []string) {
+			notified = append(notified, append([]string(nil), paths...))
+		},
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("initial EnsureStorageInfraSeed: %v", err)
+	}
+	notified = nil
+
+	renderLegacy := func(pool string, mutateLabels func(map[string]string)) []byte {
+		t.Helper()
+		vap, bind := BuildPoolFenceObjects(pool, true, "")
+		if mutateLabels != nil {
+			mutateLabels(vap.Labels)
+			mutateLabels(bind.Labels)
+		}
+		b1, err := yaml.Marshal(vap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := yaml.Marshal(bind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(append(b1, []byte("---\n")...), b2...)
+	}
+
+	legacyMalformed := renderLegacy("e2e-stage1-nfs", nil)
+	if !IsLegacyMalformedTombstoneYAML("e2e-stage1-nfs", legacyMalformed) {
+		t.Fatalf("expected legacy raw-struct tombstone to be detected:\n%s", string(legacyMalformed))
+	}
+	validTombstone, err := RenderTombstoneYAML("valid-old-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customDoc := []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: custom\ndata:\n  keep: \"true\"\n")
+	mismatchedLabelLegacy := renderLegacy("mismatch-pool", func(labels map[string]string) {
+		labels[LabelPoolTombstone] = "other-pool"
+	})
+
+	_, _, _, err = eng.CommitWithLeaseCheck(ctx, "system", "127.0.0.1", "system", "", "seed tombstones",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{
+					{Path: TombstoneGitPath("e2e-stage1-nfs"), Content: legacyMalformed},
+					{Path: TombstoneGitPath("valid-old-pool"), Content: validTombstone},
+					{Path: TombstoneGitPath("custom"), Content: customDoc},
+					{Path: TombstoneGitPath("mismatch-pool"), Content: mismatchedLabelLegacy},
+				},
+			}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	headBefore, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("repair EnsureStorageInfraSeed: %v", err)
+	}
+	headAfter, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headAfter == headBefore {
+		t.Fatal("expected EnsureStorageInfraSeed to commit repaired tombstone YAML")
+	}
+	if len(notified) != 1 || len(notified[0]) != 1 || notified[0][0] != StorageInfraPrefix {
+		t.Fatalf("expected postCommit notified with [%s], got %+v", StorageInfraPrefix, notified)
+	}
+
+	files, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repaired := files[TombstoneGitPath("e2e-stage1-nfs")]
+	if IsLegacyMalformedTombstoneYAML("e2e-stage1-nfs", repaired) || !strings.Contains(string(repaired), "apiVersion: admissionregistration.k8s.io/v1") || !strings.Contains(string(repaired), "metadata:") {
+		t.Fatalf("expected repaired K8s YAML for e2e-stage1-nfs, got:\n%s", string(repaired))
+	}
+	if string(files[TombstoneGitPath("valid-old-pool")]) != string(validTombstone) {
+		t.Fatal("expected valid-old-pool tombstone left untouched")
+	}
+	if string(files[TombstoneGitPath("custom")]) != string(customDoc) {
+		t.Fatal("expected custom tombstone YAML left untouched")
+	}
+	if string(files[TombstoneGitPath("mismatch-pool")]) != string(mismatchedLabelLegacy) {
+		t.Fatal("expected mismatched pool-tombstone label YAML left untouched")
+	}
+
+	notified = nil
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("second EnsureStorageInfraSeed: %v", err)
+	}
+	headSecond, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headSecond != headAfter || len(notified) != 0 {
+		t.Fatalf("expected idempotent second run (0 commits, 0 notify), head=%s->%s notified=%+v", headAfter, headSecond, notified)
+	}
 }

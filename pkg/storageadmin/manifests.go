@@ -1,11 +1,14 @@
 package storageadmin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path"
@@ -557,17 +560,89 @@ func RenderStorageClassYAML(
 	return yaml.Marshal(doc)
 }
 
-func RenderTombstoneYAML(poolName string) ([]byte, error) {
-	vap, binding := BuildPoolFenceObjects(poolName, true, "")
-	b1, err := yaml.Marshal(vap)
+func marshalK8sObjectYAML(obj any) ([]byte, error) {
+	rawJSON, err := json.Marshal(obj)
 	if err != nil {
 		return nil, err
 	}
-	b2, err := yaml.Marshal(binding)
+	var doc map[string]any
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		return nil, err
+	}
+	if meta, ok := doc["metadata"].(map[string]any); ok {
+		if meta["creationTimestamp"] == nil {
+			delete(meta, "creationTimestamp")
+		}
+	}
+	if st, ok := doc["status"].(map[string]any); ok && len(st) == 0 {
+		delete(doc, "status")
+	}
+	return yaml.Marshal(doc)
+}
+
+func RenderTombstoneYAML(poolName string) ([]byte, error) {
+	vap, binding := BuildPoolFenceObjects(poolName, true, "")
+	b1, err := marshalK8sObjectYAML(vap)
+	if err != nil {
+		return nil, err
+	}
+	b2, err := marshalK8sObjectYAML(binding)
 	if err != nil {
 		return nil, err
 	}
 	return append(append(b1, []byte("---\n")...), b2...), nil
+}
+
+func isLegacyMalformedFenceDoc(doc map[string]any, poolName, wantKind string) bool {
+	if doc == nil {
+		return false
+	}
+	if _, hasMeta := doc["metadata"]; hasMeta {
+		return false
+	}
+	tm, _ := doc["typemeta"].(map[string]any)
+	om, _ := doc["objectmeta"].(map[string]any)
+	if tm == nil || om == nil {
+		return false
+	}
+	apiVer, _ := tm["apiversion"].(string)
+	kind, _ := tm["kind"].(string)
+	name, _ := om["name"].(string)
+	labels, _ := om["labels"].(map[string]any)
+	tombLabel, _ := labels[LabelPoolTombstone].(string)
+	managedLabel, _ := labels[LabelManagedByArk].(string)
+	return apiVer == "admissionregistration.k8s.io/v1" &&
+		kind == wantKind &&
+		name == PoolFenceName(poolName) &&
+		tombLabel == poolName &&
+		managedLabel == "true"
+}
+
+func IsLegacyMalformedTombstoneYAML(poolName string, raw []byte) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var docs []map[string]any
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		if len(doc) == 0 {
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	if len(docs) != 2 {
+		return false
+	}
+	return isLegacyMalformedFenceDoc(docs[0], poolName, "ValidatingAdmissionPolicy") &&
+		isLegacyMalformedFenceDoc(docs[1], poolName, "ValidatingAdmissionPolicyBinding")
 }
 
 func RenderISCSISecretData(poolName string, cfg *arkv1.IscsiPoolConfig) (string, map[string][]byte, error) {

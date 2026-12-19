@@ -101,3 +101,80 @@ func TestTenantCloudInitRoleBindingManifestAndOwnership(t *testing.T) {
 		t.Fatal("expected rogue subject cloudinit-rbac to be rejected")
 	}
 }
+
+func TestTenantCDICloneRoleBindingManifestAndOwnership(t *testing.T) {
+	p := TenantCDICloneRBACPath("prod-core")
+	if !IsManagedTenantManifestPath(p) {
+		t.Fatalf("expected %s to be recognized as managed tenant manifest path", p)
+	}
+	raw, err := BuildTenantCDICloneRoleBindingYAML("prod-core")
+	if err != nil {
+		t.Fatalf("BuildTenantCDICloneRoleBindingYAML: %v", err)
+	}
+	doc, tenant, err := ParseOwnedManifest(p, raw)
+	if err != nil || tenant != "prod-core" || doc.Kind != "RoleBinding" || doc.Metadata.Namespace != "ark-images" || doc.Metadata.Name != "ark-cdi-clone-prod-core" {
+		t.Fatalf("ParseOwnedManifest valid cdi-clone-rbac failed: tenant=%q doc=%+v err=%v", tenant, doc, err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "tampered roleRef",
+			path: p,
+			body: strings.ReplaceAll(string(raw), "ark-cdi-image-cloner", "cluster-admin"),
+		},
+		{
+			name: "wrong metadata namespace",
+			path: p,
+			body: strings.Replace(string(raw), "namespace: ark-images", "namespace: prod-core", 1),
+		},
+		{
+			name: "wrong metadata name",
+			path: p,
+			body: strings.Replace(string(raw), "name: ark-cdi-clone-prod-core", "name: ark-cdi-clone-other", 1),
+		},
+		{
+			name: "group wildcard subject",
+			path: p,
+			body: strings.Replace(
+				string(raw),
+				"kind: ServiceAccount\n      name: default\n      namespace: prod-core",
+				"apiGroup: rbac.authorization.k8s.io\n      kind: Group\n      name: system:serviceaccounts",
+				1,
+			),
+		},
+		{
+			name: "extra subject",
+			path: p,
+			body: string(raw) + "    - kind: ServiceAccount\n      name: default\n      namespace: other-ns\n",
+		},
+		{
+			name: "mismatched subject namespace",
+			path: p,
+			body: strings.Replace(string(raw), "      namespace: prod-core", "      namespace: other-ns", 1),
+		},
+		{
+			name: "subject with apiGroup",
+			path: p,
+			body: strings.Replace(string(raw), "    - kind: ServiceAccount", "    - apiGroup: rbac.authorization.k8s.io\n      kind: ServiceAccount", 1),
+		},
+		{
+			name: "excluded system namespace",
+			path: TenantCDICloneRBACPath("kube-system"),
+			body: func() string {
+				b, _ := BuildTenantCDICloneRoleBindingYAML("kube-system")
+				return string(b)
+			}(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := ParseOwnedManifest(tc.path, []byte(tc.body)); err == nil {
+				t.Fatalf("expected %s to be rejected:\n%s", tc.name, tc.body)
+			}
+		})
+	}
+}

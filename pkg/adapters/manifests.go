@@ -303,7 +303,8 @@ func IsManagedTenantManifestPath(p string) bool {
 	return strings.HasSuffix(p, "/manifest.yaml") ||
 		strings.HasSuffix(p, "/namespace.yaml") ||
 		strings.HasSuffix(p, "/cloudinit-rbac.yaml") ||
-		strings.HasSuffix(p, "/cdi-importer-deny-egress.yaml")
+		strings.HasSuffix(p, "/cdi-importer-deny-egress.yaml") ||
+		strings.HasSuffix(p, "/cdi-clone-rbac.yaml")
 }
 
 func parseSpecialTenantFile(p string) (string, string, bool) {
@@ -311,7 +312,7 @@ func parseSpecialTenantFile(p string) (string, string, bool) {
 	parts := strings.Split(clean, "/")
 	if len(parts) == 3 && parts[0] == "tenants" && strings.TrimSpace(parts[1]) != "" {
 		switch parts[2] {
-		case "cloudinit-rbac.yaml", "cdi-importer-deny-egress.yaml":
+		case "cloudinit-rbac.yaml", "cdi-importer-deny-egress.yaml", "cdi-clone-rbac.yaml":
 			return NormalizeTenant(parts[1]), parts[2], true
 		}
 	}
@@ -324,6 +325,35 @@ func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error)
 		return nil, "", fmt.Errorf("%s: %w", p, err)
 	}
 	if specialTenant, specialFile, isSpecial := parseSpecialTenantFile(p); isSpecial {
+		if specialFile == "cdi-clone-rbac.yaml" {
+			if IsAutoManagedNamespaceExcluded(specialTenant) {
+				return nil, "", fmt.Errorf("%s: cdi-clone-rbac forbidden for excluded tenant %q", p, specialTenant)
+			}
+			if kErr := doc.ValidateKindAnnotation(); kErr != nil {
+				return nil, "", fmt.Errorf("%s: %w", p, kErr)
+			}
+			wantName := "ark-cdi-clone-" + specialTenant
+			if doc.Kind != "RoleBinding" || doc.Metadata.Name != wantName || NormalizeTenant(doc.Metadata.Namespace) != "ark-images" {
+				return nil, "", fmt.Errorf("%s: invalid cdi-clone-rbac RoleBinding metadata", p)
+			}
+			if doc.Metadata.Annotations == nil || NormalizeTenant(doc.Metadata.Annotations["ark.cloud/tenant"]) != specialTenant ||
+				doc.Metadata.Labels == nil || NormalizeTenant(doc.Metadata.Labels["ark.cloud/tenant"]) != specialTenant {
+				return nil, "", fmt.Errorf("%s: cdi-clone-rbac tenant labels/annotations must match %q", p, specialTenant)
+			}
+			if stringVal(doc.RoleRef, "apiGroup") != "rbac.authorization.k8s.io" ||
+				stringVal(doc.RoleRef, "kind") != "ClusterRole" ||
+				stringVal(doc.RoleRef, "name") != "ark-cdi-image-cloner" {
+				return nil, "", fmt.Errorf("%s: cdi-clone-rbac must reference ClusterRole/ark-cdi-image-cloner", p)
+			}
+			if len(doc.Subjects) != 1 ||
+				stringVal(doc.Subjects[0], "kind") != "ServiceAccount" ||
+				stringVal(doc.Subjects[0], "name") != "default" ||
+				NormalizeTenant(stringVal(doc.Subjects[0], "namespace")) != specialTenant ||
+				stringVal(doc.Subjects[0], "apiGroup") != "" {
+				return nil, "", fmt.Errorf("%s: cdi-clone-rbac must bind only ServiceAccount %s/default", p, specialTenant)
+			}
+			return doc, specialTenant, nil
+		}
 		switch specialFile {
 		case "cloudinit-rbac.yaml":
 			if doc.Kind != "RoleBinding" || doc.Metadata.Name != "ark-cloudinit-secret-manager" || NormalizeTenant(doc.Metadata.Namespace) != specialTenant {
@@ -633,6 +663,43 @@ func TenantCloudInitRBACPath(tenant string) string {
 
 func TenantCDIImporterDenyEgressPath(tenant string) string {
 	return path.Join("tenants", NormalizeTenant(tenant), "cdi-importer-deny-egress.yaml")
+}
+
+func TenantCDICloneRBACPath(tenant string) string {
+	return path.Join("tenants", NormalizeTenant(tenant), "cdi-clone-rbac.yaml")
+}
+
+func BuildTenantCDICloneRoleBindingYAML(tenant string) ([]byte, error) {
+	ns := NormalizeTenant(tenant)
+	doc := ManifestDocument{
+		APIVersion: "rbac.authorization.k8s.io/v1",
+		Kind:       "RoleBinding",
+		Metadata: ManifestMetadata{
+			Name:      "ark-cdi-clone-" + ns,
+			Namespace: "ark-images",
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "ark-control-plane",
+				"ark.cloud/tenant":             ns,
+			},
+			Annotations: map[string]string{
+				"ark.cloud/tenant":                  ns,
+				"kustomize.toolkit.fluxcd.io/prune": "disabled",
+			},
+		},
+		RoleRef: map[string]any{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "ark-cdi-image-cloner",
+		},
+		Subjects: []map[string]any{
+			{
+				"kind":      "ServiceAccount",
+				"name":      "default",
+				"namespace": ns,
+			},
+		},
+	}
+	return yaml.Marshal(doc)
 }
 
 func BuildTenantCloudInitRoleBindingYAML(tenant string) ([]byte, error) {
