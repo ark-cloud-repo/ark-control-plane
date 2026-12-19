@@ -1,14 +1,18 @@
 package storageadmin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -557,7 +561,40 @@ func RenderStorageClassYAML(
 	return yaml.Marshal(doc)
 }
 
+func marshalK8sObjectYAML(obj any) ([]byte, error) {
+	rawJSON, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		return nil, err
+	}
+	if meta, ok := doc["metadata"].(map[string]any); ok {
+		if meta["creationTimestamp"] == nil {
+			delete(meta, "creationTimestamp")
+		}
+	}
+	if st, ok := doc["status"].(map[string]any); ok && len(st) == 0 {
+		delete(doc, "status")
+	}
+	return yaml.Marshal(doc)
+}
+
 func RenderTombstoneYAML(poolName string) ([]byte, error) {
+	vap, binding := BuildPoolFenceObjects(poolName, true, "")
+	b1, err := marshalK8sObjectYAML(vap)
+	if err != nil {
+		return nil, err
+	}
+	b2, err := marshalK8sObjectYAML(binding)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(b1, []byte("---\n")...), b2...), nil
+}
+
+func renderLegacyMalformedTombstoneYAML(poolName string) ([]byte, error) {
 	vap, binding := BuildPoolFenceObjects(poolName, true, "")
 	b1, err := yaml.Marshal(vap)
 	if err != nil {
@@ -568,6 +605,52 @@ func RenderTombstoneYAML(poolName string) ([]byte, error) {
 		return nil, err
 	}
 	return append(append(b1, []byte("---\n")...), b2...), nil
+}
+
+func decodeLegacyTombstoneDocs(raw []byte) ([]map[string]any, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.IndexByte(raw, '#') >= 0 {
+		return nil, false
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var docs []map[string]any
+	for {
+		var node yaml.Node
+		err := dec.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		var doc map[string]any
+		if err := node.Decode(&doc); err != nil || doc == nil {
+			return nil, false
+		}
+		docs = append(docs, doc)
+	}
+	if len(docs) != 2 {
+		return nil, false
+	}
+	return docs, true
+}
+
+func IsLegacyMalformedTombstoneYAML(poolName string, raw []byte) bool {
+	if ValidatePoolName(poolName) != nil {
+		return false
+	}
+	gotDocs, ok := decodeLegacyTombstoneDocs(raw)
+	if !ok {
+		return false
+	}
+	expectedRaw, err := renderLegacyMalformedTombstoneYAML(poolName)
+	if err != nil {
+		return false
+	}
+	wantDocs, ok := decodeLegacyTombstoneDocs(expectedRaw)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(gotDocs, wantDocs)
 }
 
 func RenderISCSISecretData(poolName string, cfg *arkv1.IscsiPoolConfig) (string, map[string][]byte, error) {

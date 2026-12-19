@@ -3112,6 +3112,18 @@ func maybePrependNamespaceOp(
 			*committedPaths = append(*committedPaths, netPolPath)
 		}
 	}
+	cloneRBACPath := adapters.TenantCDICloneRBACPath(tenant)
+	if !emittedNS[cloneRBACPath] {
+		emittedNS[cloneRBACPath] = true
+		if _, exists := currentFiles[cloneRBACPath]; !exists {
+			cloneRBACBytes, err := adapters.BuildTenantCDICloneRoleBindingYAML(tenant)
+			if err != nil {
+				return err
+			}
+			*bundleOps = append(*bundleOps, gitengine.BundleOp{Path: cloneRBACPath, Content: cloneRBACBytes})
+			*committedPaths = append(*committedPaths, cloneRBACPath)
+		}
+	}
 	return nil
 }
 

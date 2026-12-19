@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -985,5 +987,77 @@ func TestKubeFenceClientStampLegacyStoragePruneDisabled(t *testing.T) {
 	errClient := NewKubeFenceClusterClient(errCS, &rest.Config{})
 	if err := errClient.StampLegacyStoragePruneDisabled(ctx); err == nil {
 		t.Fatalf("expected patch error to fail closed")
+	}
+}
+
+func TestRenderTombstoneYAMLDecodesAsValidKubernetesObjects(t *testing.T) {
+	poolName := "e2e-stage1-nfs"
+	raw, err := RenderTombstoneYAML(poolName)
+	if err != nil {
+		t.Fatalf("RenderTombstoneYAML: %v", err)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{"typemeta:", "objectmeta:", "creationTimestamp:", "\nstatus:"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("rendered tombstone YAML must not contain %q:\n%s", forbidden, text)
+		}
+	}
+	if strings.HasPrefix(text, "status:") {
+		t.Fatalf("rendered tombstone YAML must not start with status:\n%s", text)
+	}
+	if IsLegacyMalformedTombstoneYAML(poolName, raw) {
+		t.Fatalf("fresh tombstone YAML must not be flagged as legacy malformed:\n%s", text)
+	}
+
+	wantVAP, wantBind := BuildPoolFenceObjects(poolName, true, "")
+
+	unstrDec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	var unstrDocs []unstructured.Unstructured
+	for {
+		var u unstructured.Unstructured
+		dErr := unstrDec.Decode(&u)
+		if errors.Is(dErr, io.EOF) {
+			break
+		}
+		if dErr != nil {
+			t.Fatalf("decode unstructured tombstone doc: %v", dErr)
+		}
+		if len(u.Object) == 0 {
+			continue
+		}
+		unstrDocs = append(unstrDocs, u)
+	}
+	if len(unstrDocs) != 2 {
+		t.Fatalf("expected 2 unstructured tombstone docs, got %d", len(unstrDocs))
+	}
+	if unstrDocs[0].GetAPIVersion() != "admissionregistration.k8s.io/v1" ||
+		unstrDocs[0].GetKind() != "ValidatingAdmissionPolicy" ||
+		unstrDocs[0].GetName() != wantVAP.Name ||
+		!reflect.DeepEqual(unstrDocs[0].GetLabels(), wantVAP.Labels) ||
+		!reflect.DeepEqual(unstrDocs[0].GetAnnotations(), wantVAP.Annotations) {
+		t.Fatalf("unexpected unstructured ValidatingAdmissionPolicy: %+v", unstrDocs[0].Object)
+	}
+	if unstrDocs[1].GetAPIVersion() != "admissionregistration.k8s.io/v1" ||
+		unstrDocs[1].GetKind() != "ValidatingAdmissionPolicyBinding" ||
+		unstrDocs[1].GetName() != wantBind.Name ||
+		!reflect.DeepEqual(unstrDocs[1].GetLabels(), wantBind.Labels) ||
+		!reflect.DeepEqual(unstrDocs[1].GetAnnotations(), wantBind.Annotations) {
+		t.Fatalf("unexpected unstructured ValidatingAdmissionPolicyBinding: %+v", unstrDocs[1].Object)
+	}
+
+	typedDec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	var gotVAP admissionv1.ValidatingAdmissionPolicy
+	if err := typedDec.Decode(&gotVAP); err != nil {
+		t.Fatalf("decode typed ValidatingAdmissionPolicy: %v", err)
+	}
+	var gotBind admissionv1.ValidatingAdmissionPolicyBinding
+	if err := typedDec.Decode(&gotBind); err != nil {
+		t.Fatalf("decode typed ValidatingAdmissionPolicyBinding: %v", err)
+	}
+	if !reflect.DeepEqual(&gotVAP, wantVAP) {
+		t.Fatalf("decoded ValidatingAdmissionPolicy mismatch:\ngot:  %+v\nwant: %+v", &gotVAP, wantVAP)
+	}
+	if !reflect.DeepEqual(&gotBind, wantBind) {
+		t.Fatalf("decoded ValidatingAdmissionPolicyBinding mismatch:\ngot:  %+v\nwant: %+v", &gotBind, wantBind)
 	}
 }

@@ -398,11 +398,12 @@ func TestServerOptionsAuthGitHookAndConsoleIdentity(t *testing.T) {
 	hookMu.Lock()
 	gotRev, gotTenant, gotPaths := hookRev, hookTenant, hookPaths
 	hookMu.Unlock()
-	if gotRev != commitResp.Msg.Receipt.Revision.Id || gotTenant != "prod-core" || len(gotPaths) != 4 ||
+	if gotRev != commitResp.Msg.Receipt.Revision.Id || gotTenant != "prod-core" || len(gotPaths) != 5 ||
 		gotPaths[0] != "tenants/prod-core/namespace.yaml" ||
 		gotPaths[1] != "tenants/prod-core/virtual-machine/hook-vm-01/manifest.yaml" ||
 		gotPaths[2] != "tenants/prod-core/cloudinit-rbac.yaml" ||
-		gotPaths[3] != "tenants/prod-core/cdi-importer-deny-egress.yaml" {
+		gotPaths[3] != "tenants/prod-core/cdi-importer-deny-egress.yaml" ||
+		gotPaths[4] != "tenants/prod-core/cdi-clone-rbac.yaml" {
 		t.Fatalf("unexpected post-commit hook args: rev=%q tenant=%q paths=%v", gotRev, gotTenant, gotPaths)
 	}
 

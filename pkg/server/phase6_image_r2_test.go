@@ -270,6 +270,9 @@ func TestC1ServerRBACAndImporterDenyEgressAutoEmission(t *testing.T) {
 	if _, ok := files[adapters.TenantCDIImporterDenyEgressPath("existing-managed")]; !ok {
 		t.Fatalf("expected auto-emitted %s for existing managed tenant", adapters.TenantCDIImporterDenyEgressPath("existing-managed"))
 	}
+	if _, ok := files[adapters.TenantCDICloneRBACPath("existing-managed")]; !ok {
+		t.Fatalf("expected auto-emitted %s for existing managed tenant", adapters.TenantCDICloneRBACPath("existing-managed"))
+	}
 }
 
 func TestR2ServerWatchImagesSentinelAndOverflow(t *testing.T) {
@@ -1156,6 +1159,9 @@ func TestR3FirstCloudInitRequestBootstrapsPoliciesAndWaitsForRBAC(t *testing.T) 
 	}
 	if _, ok := files[adapters.TenantCDIImporterDenyEgressPath("legacy-tenant")]; !ok {
 		t.Fatalf("expected legacy-tenant cdi-importer-deny-egress.yaml bootstrapped on startup")
+	}
+	if _, ok := files[adapters.TenantCDICloneRBACPath("legacy-tenant")]; !ok {
+		t.Fatalf("expected legacy-tenant cdi-clone-rbac.yaml bootstrapped on startup")
 	}
 	secondCount, secondErr := srv.BootstrapManagedTenantPolicies(ctx)
 	if secondErr != nil || secondCount != 0 {
