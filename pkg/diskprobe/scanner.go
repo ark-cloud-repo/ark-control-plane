@@ -343,6 +343,7 @@ func parseMountinfo(mountPath, hostRoot string) (byMajorMinor map[string]string,
 
 	parsedCount := 0
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
