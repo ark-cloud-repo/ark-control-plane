@@ -28,7 +28,7 @@ const (
 	ImagesNamespace           = "ark-images"
 	CDINamespace              = "cdi"
 	CDISignerBundleName       = "cdi-uploadproxy-signer-bundle"
-	DefaultCDIUploadProxyURL  = "https://cdi-uploadproxy.cdi.svc.cluster.local:443/v1beta1/upload"
+	DefaultCDIUploadProxyURL  = "https://cdi-uploadproxy.cdi.svc:443/v1beta1/upload"
 	DefaultUploadReadyTimeout = 2 * time.Minute
 	streamCopyBufferSize      = 64 * 1024
 )
@@ -225,6 +225,8 @@ func (k *K8sBackend) effectiveUploadReadyTimeout() time.Duration {
 	return k.uploadReadyTimeout
 }
 
+var ErrCDIUploadFailed = errors.New("CDI_UPLOAD_FAILED")
+
 func (k *K8sBackend) CreateUploadDataVolume(ctx context.Context, id, storagePool string, pvcGiB uint64, labels, annotations map[string]string) error {
 	if k.dyn == nil {
 		return fmt.Errorf("dynamic client unavailable")
@@ -234,6 +236,7 @@ func (k *K8sBackend) CreateUploadDataVolume(ctx context.Context, id, storagePool
 	}
 	mergedAnns := map[string]any{
 		"cdi.kubevirt.io/storage.bind.immediate.requested": "true",
+		"cdi.kubevirt.io/storage.deleteAfterCompletion":    "false",
 	}
 	for key, val := range annotations {
 		mergedAnns[key] = val
@@ -378,15 +381,15 @@ func (k *K8sBackend) WaitUploadReadyAndOpenStream(ctx context.Context, id string
 	resp, err := client.Do(req)
 	if err != nil {
 		_ = pipeReader.Close()
-		return fmt.Errorf("cdi-uploadproxy upload failed: %w", err)
+		return fmt.Errorf("%w: cdi-uploadproxy upload failed: %w", ErrCDIUploadFailed, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if copyErr := <-copyErrCh; copyErr != nil {
-		return fmt.Errorf("stream to cdi-uploadproxy failed: %w", copyErr)
+		return fmt.Errorf("%w: stream to cdi-uploadproxy failed: %w", ErrCDIUploadFailed, copyErr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("cdi-uploadproxy returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return fmt.Errorf("%w: cdi-uploadproxy returned status %d: %s", ErrCDIUploadFailed, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 	return nil
 }
