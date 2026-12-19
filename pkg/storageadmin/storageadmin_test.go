@@ -72,16 +72,31 @@ type fakeFenceClient struct {
 	autoCreateLiveSCOnList bool
 	onAfterInstallFence    func(poolName string, ref PoolFenceRef)
 	preparedUninstalls     []string
+	restoredUninstalls     []string
 	failPrepareUninstall   error
 }
 
-func (f *fakeFenceClient) PrepareHelmReleaseForUninstall(_ context.Context, namespace, name string) error {
+func (f *fakeFenceClient) PrepareHelmReleaseForUninstall(_ context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failPrepareUninstall != nil {
-		return f.failPrepareUninstall
+		return nil, f.failPrepareUninstall
 	}
-	f.preparedUninstalls = append(f.preparedUninstalls, namespace+"/"+name)
+	f.preparedUninstalls = append(f.preparedUninstalls, spec.Namespace+"/"+spec.ID)
+	return &HelmReleaseUninstallReceipt{
+		Spec:                   spec,
+		ClearedPruneAnnotation: true,
+		PrevPruneValue:         "disabled",
+		Unsuspended:            true,
+	}, nil
+}
+
+func (f *fakeFenceClient) RestoreHelmReleaseAfterCommitFailure(_ context.Context, receipt *HelmReleaseUninstallReceipt) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if receipt != nil {
+		f.restoredUninstalls = append(f.restoredUninstalls, receipt.Spec.Namespace+"/"+receipt.Spec.ID)
+	}
 	return nil
 }
 
@@ -3722,6 +3737,7 @@ func TestBackendUninstallSeedRepairAndDrainingState(t *testing.T) {
 		}
 	}
 	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY, "", 0, 0)
+	fc.preparedUninstalls = nil
 	headBeforeIdemp, _ := eng.HeadRevision()
 	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
 		BackendId: "csi-driver-nfs",
@@ -3733,10 +3749,51 @@ func TestBackendUninstallSeedRepairAndDrainingState(t *testing.T) {
 	if headBeforeIdemp != headAfterIdemp {
 		t.Fatalf("idempotent disable must not create an empty commit")
 	}
+	if len(fc.preparedUninstalls) != 0 {
+		t.Fatalf("idempotent disable must not touch live HelmRelease, got %+v", fc.preparedUninstalls)
+	}
 
-	suspendedNFS, _ := RenderHelmReleaseYAML(nfsSpec, false)
+	reobsCases := []struct {
+		name    string
+		status  arkv1.StorageBackendStatus
+		ready   uint32
+		desired uint32
+		want    arkv1.StorageBackendStatus
+	}{
+		{name: "unspecified-with-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_UNSPECIFIED, ready: 0, desired: 1, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING},
+		{name: "ready-with-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, ready: 2, desired: 2, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING},
+		{name: "activating-with-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING, ready: 0, desired: 1, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING},
+		{name: "degraded-with-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, ready: 1, desired: 1, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED},
+		{name: "ready-zero-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, ready: 0, desired: 0, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY},
+		{name: "unspecified-zero-pods", status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_UNSPECIFIED, ready: 0, desired: 0, want: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY},
+	}
+	for _, tc := range reobsCases {
+		mgr.UpdateBackendRuntimeState("csi-driver-nfs", tc.status, "", tc.ready, tc.desired)
+		resp, lErr := mgr.ListStorageBackends(ctx)
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		var got arkv1.StorageBackendStatus
+		for _, b := range resp.Backends {
+			if b.Id == "csi-driver-nfs" {
+				got = b.Status
+				break
+			}
+		}
+		if got != tc.want {
+			t.Fatalf("re-observation %s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+
+	legacySuspendedNFS, err := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
 	lhSpec, _ := BackendSpecByID("longhorn")
-	suspendedLH, _ := RenderHelmReleaseYAML(lhSpec, false)
+	legacySuspendedLH, err := renderLegacySuspendedHelmReleaseYAML(lhSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
 	activePool, _ := RenderStorageClassYAML("lh-keep", lhSpec.CSIDriver, lhSpec.ID, "Delete", "WaitForFirstConsumer", false, false, nil, nil)
 	malformedRook := []byte("kind: HelmRelease\nspec: [unclosed\n")
 	if _, _, _, err := eng.CommitWithLeaseCheck(ctx, "system", "127.0.0.1", "system", "", "seed legacy suspended backends",
@@ -3744,8 +3801,8 @@ func TestBackendUninstallSeedRepairAndDrainingState(t *testing.T) {
 		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{
-					{Path: BackendGitPath("csi-driver-nfs"), Content: suspendedNFS},
-					{Path: BackendGitPath("longhorn"), Content: suspendedLH},
+					{Path: BackendGitPath("csi-driver-nfs"), Content: legacySuspendedNFS},
+					{Path: BackendGitPath("longhorn"), Content: legacySuspendedLH},
 					{Path: PoolGitPath("lh-keep"), Content: activePool},
 					{Path: BackendGitPath("rook-ceph"), Content: malformedRook},
 				},
@@ -3770,5 +3827,272 @@ func TestBackendUninstallSeedRepairAndDrainingState(t *testing.T) {
 	}
 	if len(fc.preparedUninstalls) != 1 || fc.preparedUninstalls[0] != "csi-nfs/csi-driver-nfs" || len(notified) != 1 {
 		t.Fatalf("unexpected prepare=%+v notified=%+v", fc.preparedUninstalls, notified)
+	}
+}
+
+type hookLease struct {
+	inner     gitengine.Lease
+	onAcquire func()
+}
+
+func (l *hookLease) Acquire(ctx context.Context) error {
+	if l.onAcquire != nil {
+		fn := l.onAcquire
+		l.onAcquire = nil
+		fn()
+	}
+	return l.inner.Acquire(ctx)
+}
+
+func (l *hookLease) Release(ctx context.Context) error {
+	return l.inner.Release(ctx)
+}
+
+type realPrepareFenceClient struct {
+	*fakeFenceClient
+	kube *KubeFenceClusterClient
+}
+
+func (r *realPrepareFenceClient) PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+	return r.kube.PrepareHelmReleaseForUninstall(ctx, spec)
+}
+
+func (r *realPrepareFenceClient) RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
+	return r.kube.RestoreHelmReleaseAfterCommitFailure(ctx, receipt)
+}
+
+func TestLegacyBackendRepairRejectsUserModifiedMultiDocAndLeaseRace(t *testing.T) {
+	ctx := context.Background()
+	nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+	legacyNFS, err := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newGenNoPrune, _ := RenderHelmReleaseYAML(nfsSpec, false)
+	wrongChart := []byte(strings.ReplaceAll(string(legacyNFS), "chart: csi-driver-nfs", "chart: custom-nfs"))
+	wrongName := []byte(strings.ReplaceAll(string(legacyNFS), "name: csi-driver-nfs", "name: other-nfs"))
+	missingLabel := []byte(strings.ReplaceAll(string(legacyNFS), "ark.cloudos.io/managed: \"true\"\n", ""))
+	withComment := append([]byte("# keep me\n"), legacyNFS...)
+	multiDoc := append(append([]byte(nil), legacyNFS...), []byte("---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: user-cm\n")...)
+
+	cases := []struct {
+		name    string
+		content []byte
+	}{
+		{name: "new-generator-no-prune-annotation", content: newGenNoPrune},
+		{name: "modified-chart", content: wrongChart},
+		{name: "wrong-name", content: wrongName},
+		{name: "missing-managed-label", content: missingLabel},
+		{name: "with-comment", content: withComment},
+		{name: "multi-doc", content: multiDoc},
+	}
+	for _, tc := range cases {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "user backend", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Content: tc.content},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		headBefore, _ := eng.HeadRevision()
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatalf("case %s: EnsureStorageInfraSeed: %v", tc.name, err)
+		}
+		headAfter, _ := eng.HeadRevision()
+		if headBefore != headAfter || len(fc.preparedUninstalls) != 0 {
+			t.Fatalf("case %s: expected 0 commits and 0 patches, headChanged=%v prepares=%+v", tc.name, headBefore != headAfter, fc.preparedUninstalls)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if !bytes.Equal(files[BackendGitPath("csi-driver-nfs")], tc.content) {
+			t.Fatalf("case %s: user file modified", tc.name)
+		}
+	}
+
+	hl := &hookLease{inner: gitengine.NewMutexLease()}
+	eng, err := gitengine.NewMemory(hl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeFenceClient()
+	mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed legacy", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hl.onAcquire = func() {
+		_, _, _ = eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "concurrent user edit", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Content: withComment},
+		})
+	}
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("lease race EnsureStorageInfraSeed: %v", err)
+	}
+	if len(fc.preparedUninstalls) != 0 {
+		t.Fatalf("expected 0 live patches after concurrent lease edit, got %+v", fc.preparedUninstalls)
+	}
+	files, _ := eng.CurrentTreeFiles()
+	if !bytes.Equal(files[BackendGitPath("csi-driver-nfs")], withComment) {
+		t.Fatalf("concurrent user edit was overwritten or deleted")
+	}
+}
+
+func TestBackendUninstallRollbackAndAmbiguousHold(t *testing.T) {
+	ctx := context.Background()
+	nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+	legacyNFS, _ := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	newTestHR := func(rv string, status map[string]any, managed bool) *unstructured.Unstructured {
+		labels := map[string]any{}
+		if managed {
+			labels[LabelManagedByArk] = "true"
+		}
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "helm.toolkit.fluxcd.io/v2",
+				"kind":       "HelmRelease",
+				"metadata": map[string]any{
+					"name":            nfsSpec.ID,
+					"namespace":       nfsSpec.Namespace,
+					"resourceVersion": rv,
+					"uid":             "uid-hr-1",
+					"labels":          labels,
+					"annotations":     map[string]any{AnnotationFluxPrune: "disabled"},
+				},
+				"spec": map[string]any{
+					"suspend": true,
+					"chart": map[string]any{
+						"spec": map[string]any{
+							"chart":   nfsSpec.ChartName,
+							"version": nfsSpec.ChartVer,
+							"sourceRef": map[string]any{
+								"kind":      "HelmRepository",
+								"name":      nfsSpec.RepoName,
+								"namespace": "flux-system",
+							},
+						},
+					},
+				},
+				"status": status,
+			},
+		}
+	}
+	deployedStatus := map[string]any{
+		"storageNamespace": nfsSpec.Namespace,
+		"history":          []any{map[string]any{"version": int64(1), "status": "deployed"}},
+		"conditions": []any{
+			map[string]any{"type": "Released", "status": "True", "reason": "InstallSucceeded"},
+		},
+	}
+
+	makeEnv := func(hr *unstructured.Unstructured) (*gitengine.Engine, *Manager, *dynfake.FakeDynamicClient, *int) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			hr,
+		)
+		patches := 0
+		dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		fc := &realPrepareFenceClient{
+			fakeFenceClient: newFakeFenceClient(),
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed legacy nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return eng, mgr, dyn, &patches
+	}
+
+	eng, mgr, dyn, patches := makeEnv(newTestHR("1", deployedStatus, true))
+	eng.InjectNextCommitError(errors.New("injected git commit failure"))
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   false,
+	}); err == nil {
+		t.Fatal("expected disable commit error")
+	}
+	files, _ := eng.CurrentTreeFiles()
+	if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+		t.Fatal("commit failure must keep Git manifest")
+	}
+	hrObj, _ := dyn.Resource(hrGVR).Namespace(nfsSpec.Namespace).Get(ctx, nfsSpec.ID, metav1.GetOptions{})
+	if hrObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+		t.Fatalf("disable commit failure must restore prune=disabled, got %+v", hrObj.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(hrObj.Object, "spec", "suspend"); !susp {
+		t.Fatal("disable commit failure must restore spec.suspend=true")
+	}
+	if *patches != 2 {
+		t.Fatalf("expected 1 forward patch + 1 rollback patch, got %d", *patches)
+	}
+
+	eng, mgr, dyn, patches = makeEnv(newTestHR("2", deployedStatus, true))
+	eng.InjectNextCommitError(errors.New("injected repair commit failure"))
+	if err := mgr.EnsureStorageInfraSeed(ctx); err == nil {
+		t.Fatal("expected repair commit error")
+	}
+	files, _ = eng.CurrentTreeFiles()
+	if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+		t.Fatal("repair commit failure must keep Git manifest")
+	}
+	hrObj, _ = dyn.Resource(hrGVR).Namespace(nfsSpec.Namespace).Get(ctx, nfsSpec.ID, metav1.GetOptions{})
+	if hrObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+		t.Fatalf("repair commit failure must restore prune=disabled, got %+v", hrObj.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(hrObj.Object, "spec", "suspend"); !susp {
+		t.Fatal("repair commit failure must restore spec.suspend=true")
+	}
+	if *patches != 2 {
+		t.Fatalf("expected 1 forward patch + 1 rollback patch for repair, got %d", *patches)
+	}
+
+	holdCases := []struct {
+		name    string
+		status  map[string]any
+		managed bool
+		wantErr error
+	}{
+		{name: "ambiguous-storageNamespace-only", status: map[string]any{"storageNamespace": nfsSpec.Namespace}, managed: true, wantErr: ErrHelmReleaseStateAmbiguous},
+		{name: "external-unmanaged", status: deployedStatus, managed: false, wantErr: ErrHelmReleaseNotArkManaged},
+	}
+	for _, tc := range holdCases {
+		eng, mgr, _, patches = makeEnv(newTestHR("3", tc.status, tc.managed))
+		headBefore, _ := eng.HeadRevision()
+		if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+			BackendId: "csi-driver-nfs",
+			Enabled:   false,
+		}); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("disable %s: got %v want %v", tc.name, err, tc.wantErr)
+		}
+		if err := mgr.EnsureStorageInfraSeed(ctx); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("repair %s: got %v want %v", tc.name, err, tc.wantErr)
+		}
+		headAfter, _ := eng.HeadRevision()
+		if headBefore != headAfter || *patches != 0 {
+			t.Fatalf("%s: expected 0 commits and 0 patches, headChanged=%v patches=%d", tc.name, headBefore != headAfter, *patches)
+		}
 	}
 }

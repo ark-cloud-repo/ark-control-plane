@@ -130,6 +130,12 @@ func TestExtractProbeCAPEMAndClusterStorageObserver(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "127.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatalf("enable csi-driver-nfs: %v", err)
+	}
 	cli := arkv1connect.NewStorageAdminServiceClient(ts.Client(), ts.URL)
 	stream, err := cli.WatchStorageBackends(ctx, connect.NewRequest(&arkv1.WatchStorageBackendsRequest{}))
 	if err != nil {
