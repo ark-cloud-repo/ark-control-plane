@@ -274,6 +274,58 @@ func TestStorageManifestValidatorsSSRFAndProtectedPaths(t *testing.T) {
 		!strings.Contains(cmd, "talosctl -n ark-lab-01") {
 		t.Fatalf("unexpected Talos patch/cmd:\n%s\n%s", patchYAML, cmd)
 	}
+	uvDocs, err := decodeYAMLDocuments([]byte(patchYAML))
+	if err != nil || len(uvDocs) != 2 {
+		t.Fatalf("expected 2 YAML docs in UserVolumeConfig patch, got %d err=%v", len(uvDocs), err)
+	}
+	provMap, _ := uvDocs[1]["provisioning"].(map[string]any)
+	if _, nestedFS := provMap["filesystem"]; nestedFS {
+		t.Fatalf("UserVolumeConfig must not nest filesystem inside provisioning:\n%s", patchYAML)
+	}
+	topFS, _ := uvDocs[1]["filesystem"].(map[string]any)
+	if topFS["type"] != "xfs" {
+		t.Fatalf("expected top-level filesystem.type=xfs, got %#v", uvDocs[1]["filesystem"])
+	}
+
+	verCases := []struct {
+		ver  string
+		want bool
+	}{
+		{"Talos (v1.9.5)", false},
+		{"v1.9.5", false},
+		{"1.8.4", false},
+		{"Talos (v1.10.0)", true},
+		{"v1.10.3", true},
+		{"v2.0.0", true},
+		{"", true},
+		{"custom-linux", true},
+	}
+	for _, vc := range verCases {
+		if got := IsTalosUserVolumeSupported(vc.ver); got != vc.want {
+			t.Fatalf("IsTalosUserVolumeSupported(%q) = %v, want %v", vc.ver, got, vc.want)
+		}
+	}
+
+	if _, _, _, err := RenderTalosV19MachineDiskPatch("ark-lab-01", "/dev/disk/by-path/pci-0000:0a:02.0-scsi-0:0:0:1", 10<<30); err == nil {
+		t.Fatal("expected RenderTalosV19MachineDiskPatch to reject by-path")
+	}
+	if _, _, _, err := RenderTalosV19MachineDiskPatch("ark-lab-01", "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9", 512<<20); err == nil {
+		t.Fatal("expected RenderTalosV19MachineDiskPatch to reject < 1 GiB disk")
+	}
+	v19YAML, v19Cmd, v19MP, err := RenderTalosV19MachineDiskPatch("ark-lab-01", "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9", 10<<30)
+	if err != nil {
+		t.Fatalf("RenderTalosV19MachineDiskPatch: %v", err)
+	}
+	if v19MP != mountPath || !strings.Contains(v19Cmd, "--mode=staged") {
+		t.Fatalf("unexpected v19 mountPath=%q cmd=%q", v19MP, v19Cmd)
+	}
+	if strings.Contains(v19YAML, "UserVolumeConfig") ||
+		!strings.Contains(v19YAML, "disks:") ||
+		!strings.Contains(v19YAML, "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9") ||
+		!strings.Contains(v19YAML, "mountpoint: "+v19MP) ||
+		!strings.Contains(v19YAML, "extraMounts:") {
+		t.Fatalf("unexpected v19 machine.disks patch:\n%s", v19YAML)
+	}
 }
 
 func TestR2Block8LocalPathScriptsAndLonghornNodeSpec(t *testing.T) {

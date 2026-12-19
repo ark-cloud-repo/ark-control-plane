@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -676,6 +677,25 @@ func ValidateTalosSelectorUniqueness(target *arkv1.NodeDisk, liveList []*arkv1.N
 	return fmt.Errorf("%w: disk lacks verified WWN or unique hardware serial", diskprobe.ErrDiskStableIDUnavailable)
 }
 
+var reTalosSemver = regexp.MustCompile(`v?(\d+)\.(\d+)(?:\.\d+)?`)
+
+func IsTalosUserVolumeSupported(talosVersion string) bool {
+	trimmed := strings.TrimSpace(talosVersion)
+	if trimmed == "" {
+		return true
+	}
+	m := reTalosSemver.FindStringSubmatch(trimmed)
+	if len(m) < 3 {
+		return true
+	}
+	major, err1 := strconv.Atoi(m[1])
+	minor, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return major > 1 || (major == 1 && minor >= 10)
+}
+
 func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn, serial string) (yamlText string, talosctlCmd string, mountPath string, err error) {
 	if err := diskprobe.ValidateHardwareStableID(stableID); err != nil {
 		return "", "", "", err
@@ -725,9 +745,9 @@ func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn
 			"diskSelector": map[string]any{
 				"match": celMatch,
 			},
-			"filesystem": map[string]any{
-				"type": "xfs",
-			},
+		},
+		"filesystem": map[string]any{
+			"type": "xfs",
 		},
 	}
 	b1, err := yaml.Marshal(mcPatch)
@@ -741,6 +761,53 @@ func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn
 	yamlText = string(b1) + "---\n" + string(b2)
 	talosctlCmd = fmt.Sprintf("talosctl -n %s patch mc --patch-file %s-%s.yaml", nodeName, nodeName, volName)
 	return yamlText, talosctlCmd, mountPath, nil
+}
+
+func RenderTalosV19MachineDiskPatch(nodeName, stableID string, sizeBytes uint64) (yamlText string, talosctlCmd string, mountPath string, err error) {
+	if err := diskprobe.ValidateHardwareStableID(stableID); err != nil {
+		return "", "", "", err
+	}
+	if sizeBytes < diskprobe.MinHCIDiskBytes {
+		return "", "", "", fmt.Errorf("%w: disk size %d < 1 GiB", diskprobe.ErrDiskStableIDUnavailable, sizeBytes)
+	}
+	mountPath = diskprobe.DeterministicMountPath(stableID)
+	volName := path.Base(mountPath)
+	mcPatch := map[string]any{
+		"machine": map[string]any{
+			"kernel": map[string]any{
+				"modules": []map[string]any{
+					{"name": "iscsi_tcp"},
+					{"name": "configfs"},
+				},
+			},
+			"disks": []map[string]any{
+				{
+					"device": strings.TrimSpace(stableID),
+					"partitions": []map[string]any{
+						{
+							"mountpoint": mountPath,
+						},
+					},
+				},
+			},
+			"kubelet": map[string]any{
+				"extraMounts": []map[string]any{
+					{
+						"destination": mountPath,
+						"type":        "bind",
+						"source":      mountPath,
+						"options":     []string{"bind", "rshared", "rw"},
+					},
+				},
+			},
+		},
+	}
+	b, err := yaml.Marshal(mcPatch)
+	if err != nil {
+		return "", "", "", err
+	}
+	talosctlCmd = fmt.Sprintf("talosctl -n %s patch mc --mode=staged --patch-file %s-%s.yaml", nodeName, nodeName, volName)
+	return string(b), talosctlCmd, mountPath, nil
 }
 
 func RenderRookCephClusterYAML(devicesByNode map[string][]string, singleNode bool) ([]byte, error) {

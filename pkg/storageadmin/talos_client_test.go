@@ -276,10 +276,10 @@ encryption:
 provisioning:
   diskSelector:
     match: disk.wwid == "same"
-  filesystem:
-    type: xfs
   minSize: 10GiB
   grow: false
+filesystem:
+  type: xfs
 `)
 	patchYAML := []byte(`machine:
   kernel:
@@ -303,8 +303,8 @@ name: ark-11112222
 provisioning:
   diskSelector:
     match: disk.wwid == "same"
-  filesystem:
-    type: xfs
+filesystem:
+  type: xfs
 ---
 apiVersion: v1alpha1
 kind: UserVolumeConfig
@@ -312,8 +312,8 @@ name: ark-33334444
 provisioning:
   diskSelector:
     match: disk.wwid == "new"
-  filesystem:
-    type: xfs
+filesystem:
+  type: xfs
 `)
 	merged, err := MergeTalosMachineConfigPatch(baseYAML, patchYAML)
 	if err != nil {
@@ -439,12 +439,12 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 		{
 			name: "user_volume_selector_conflict",
 			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && disk.wwid == \"naa.other\"'\n  filesystem:\n    type: xfs\n",
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && disk.wwid == \"naa.other\"'\nfilesystem:\n  type: xfs\n",
 		},
 		{
 			name: "user_volume_filesystem_conflict",
 			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  filesystem:\n    type: ext4\n",
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\nfilesystem:\n  type: ext4\n",
 		},
 		{
 			name: "extra_mount_source_conflict",
@@ -478,7 +478,7 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 	t.Run("idempotent_retry_preserves_existing_fields_and_options", func(t *testing.T) {
 		baseMC := "version: v1alpha1\nmachine:\n  kernel:\n    modules:\n      - name: iscsi_tcp\n        parameters:\n          - max_lun=512\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
 			"\n        type: bind\n        source: " + mountPath + "\n        options: [bind, rshared, rw, noatime]\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-			"\nencryption:\n  provider: luks2\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  filesystem:\n    type: xfs\n  grow: false\n"
+			"\nencryption:\n  provider: luks2\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  grow: false\nfilesystem:\n  type: xfs\n"
 		srv, paths, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(baseMC), func(string, uint64) (string, string, []byte) {
 			return "0", "", encodeTestApplyResponse("", 0, "")
 		})
@@ -495,6 +495,32 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 			if !strings.Contains(sent, want) {
 				t.Fatalf("expected retry YAML to preserve %q:\n%s", want, sent)
 			}
+		}
+	})
+
+	t.Run("duplicate_extra_mount_second_entry_conflict_rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			second string
+		}{
+			{
+				name:   "source_conflict",
+				second: "\n      - destination: " + mountPath + "\n        type: bind\n        source: /var/mnt/other-disk\n        options: [bind, rshared, rw]\n",
+			},
+			{
+				name:   "options_conflict",
+				second: "\n      - destination: " + mountPath + "\n        type: bind\n        source: " + mountPath + "\n        options: [bind, ro]\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				baseMC := "version: v1alpha1\nmachine:\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
+					"\n        type: bind\n        source: " + mountPath + "\n        options: [bind, rshared, rw]" + tc.second
+				_, err := MergeTalosMachineConfigPatch([]byte(baseMC), []byte(patchYAML))
+				if !errors.Is(err, ErrTalosConfigConflict) {
+					t.Fatalf("expected ErrTalosConfigConflict on duplicate extraMount %s, got %v", tc.name, err)
+				}
+			})
 		}
 	})
 }

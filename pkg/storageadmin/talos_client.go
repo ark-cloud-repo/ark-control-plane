@@ -631,8 +631,8 @@ func upsertExtraTalosDoc(docs []map[string]any, incoming map[string]any) ([]map[
 				if eSel == "" || pSel == "" || eSel != pSel {
 					return nil, fmt.Errorf("%w: UserVolumeConfig %s diskSelector.match mismatch", ErrTalosConfigConflict, trimmedName)
 				}
-				eFS := strings.TrimSpace(nestedMapString(existing, "provisioning", "filesystem", "type"))
-				pFS := strings.TrimSpace(nestedMapString(incoming, "provisioning", "filesystem", "type"))
+				eFS := strings.TrimSpace(nestedMapString(existing, "filesystem", "type"))
+				pFS := strings.TrimSpace(nestedMapString(incoming, "filesystem", "type"))
 				if eFS == "" || pFS == "" || eFS != pFS {
 					return nil, fmt.Errorf("%w: UserVolumeConfig %s filesystem.type mismatch (%q vs %q)", ErrTalosConfigConflict, trimmedName, eFS, pFS)
 				}
@@ -677,7 +677,7 @@ func verifyDocCompatible(existing, incoming map[string]any, prefix string) error
 			}
 			continue
 		}
-		if strings.HasSuffix(fullKey, ".provisioning.diskSelector.match") || strings.HasSuffix(fullKey, ".provisioning.filesystem.type") {
+		if strings.HasSuffix(fullKey, ".provisioning.diskSelector.match") || strings.HasSuffix(fullKey, ".filesystem.type") {
 			eStr, eOK := ev.(string)
 			iStr, iOK := iv.(string)
 			if eOK && iOK && strings.TrimSpace(eStr) == strings.TrimSpace(iStr) {
@@ -771,7 +771,6 @@ func mergeKernelModules(base, patch []any) ([]any, error) {
 					return nil, err
 				}
 				matched = true
-				break
 			}
 		}
 		if !matched && !sliceContainsEqual(out, item) {
@@ -894,7 +893,6 @@ func mergeExtraMounts(base, patch []any) ([]any, error) {
 					}
 				}
 				matched = true
-				break
 			}
 		}
 		if !matched && !sliceContainsEqual(out, item) {
