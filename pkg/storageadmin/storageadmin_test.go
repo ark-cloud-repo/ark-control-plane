@@ -1890,7 +1890,7 @@ func TestR2Block6KubeFenceClusterClientAPFDriftMalformedMetricsAndSizeCap(t *tes
 	})
 
 	t.Run("VerifyBackendWorkloadReady checks Longhorn Node and CephCluster", func(t *testing.T) {
-		_, dyn, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		cs, dyn, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
 		if err := client.VerifyBackendWorkloadReady(ctx, "longhorn"); !errors.Is(err, ErrBackendNotReady) {
 			t.Fatalf("expected empty Longhorn nodes to fail, got %v", err)
 		}
@@ -1928,8 +1928,61 @@ func TestR2Block6KubeFenceClusterClientAPFDriftMalformedMetricsAndSizeCap(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected CephCluster without pods to fail, got %v", err)
+		}
+		mkRookPod := func(name, app, ownerKind string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            name,
+					Namespace:       "rook-ceph",
+					Labels:          map[string]string{"app": app},
+					OwnerReferences: []metav1.OwnerReference{{Kind: ownerKind, Name: app}},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			}
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Create(ctx, mkRookPod("rook-ceph-operator-0", "rook-ceph-operator", "ReplicaSet"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected operator-only rook-ceph to fail, got %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Create(ctx, mkRookPod("csi-rbdplugin-provisioner-0", "csi-rbdplugin-provisioner", "ReplicaSet"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected rook-ceph without csi-rbdplugin node pod to fail, got %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Create(ctx, mkRookPod("csi-rbdplugin-0", "csi-rbdplugin", "DaemonSet"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
-			t.Fatalf("expected ready CephCluster to pass, got %v", err)
+			t.Fatalf("expected ready CephCluster with operator+provisioner+node pods to pass, got %v", err)
+		}
+		if err := cs.CoreV1().Pods("rook-ceph").Delete(ctx, "csi-rbdplugin-provisioner-0", metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected deleting csi-rbdplugin-provisioner to fail, got %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Create(ctx, mkRookPod("csi-rbdplugin-provisioner-0", "csi-rbdplugin-provisioner", "ReplicaSet"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.CoreV1().Pods("rook-ceph").Delete(ctx, "csi-rbdplugin-0", metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); !errors.Is(err, ErrBackendNotReady) {
+			t.Fatalf("expected deleting csi-rbdplugin node pod to fail, got %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("rook-ceph").Create(ctx, mkRookPod("csi-rbdplugin-0", "csi-rbdplugin", "DaemonSet"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.VerifyBackendWorkloadReady(ctx, "rook-ceph"); err != nil {
+			t.Fatalf("expected rook-ceph to pass after both RBD pods restored, got %v", err)
 		}
 	})
 }

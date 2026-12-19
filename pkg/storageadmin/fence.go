@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -1382,13 +1383,78 @@ func (k *KubeFenceClusterClient) VerifyBackendWorkloadReady(ctx context.Context,
 		if err != nil {
 			return fmt.Errorf("%w: query CephCluster/rook-ceph: %v", ErrBackendNotReady, err)
 		}
+		if obj.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("%w: CephCluster/rook-ceph is terminating", ErrBackendNotReady)
+		}
 		if !cephClusterHasDevices(obj.Object) || !cephClusterReady(obj.Object) {
 			return fmt.Errorf("%w: CephCluster/rook-ceph is not Ready with storage devices", ErrBackendNotReady)
+		}
+		if k.kube == nil {
+			return fmt.Errorf("%w: Kubernetes client unavailable to verify rook-ceph RBD CSI pods", ErrBackendNotReady)
+		}
+		pods, err := k.kube.CoreV1().Pods("rook-ceph").List(ctx, metav1.ListOptions{ResourceVersion: ""})
+		if err != nil {
+			return fmt.Errorf("%w: list rook-ceph pods: %v", ErrBackendNotReady, err)
+		}
+		var readyOperator, readyProvisioner, readyNode, unreadyMatched int
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			app := p.Labels["app"]
+			switch {
+			case app == "rook-ceph-operator" && podHasOwnerKind(p, "ReplicaSet"):
+				if podIsReady(p) {
+					readyOperator++
+				} else {
+					unreadyMatched++
+				}
+			case app == "csi-rbdplugin-provisioner" && podHasOwnerKind(p, "ReplicaSet"):
+				if podIsReady(p) {
+					readyProvisioner++
+				} else {
+					unreadyMatched++
+				}
+			case app == "csi-rbdplugin" && podHasOwnerKind(p, "DaemonSet"):
+				if podIsReady(p) {
+					readyNode++
+				} else {
+					unreadyMatched++
+				}
+			}
+		}
+		if readyOperator == 0 || readyProvisioner == 0 || readyNode == 0 || unreadyMatched > 0 {
+			return fmt.Errorf("%w: rook-ceph RBD CSI driver pods not ready (operator=%d provisioner=%d node=%d unready=%d)", ErrBackendNotReady, readyOperator, readyProvisioner, readyNode, unreadyMatched)
 		}
 		return nil
 	default:
 		return nil
 	}
+}
+
+func podHasOwnerKind(p *corev1.Pod, kind string) bool {
+	if p == nil {
+		return false
+	}
+	for _, ref := range p.OwnerReferences {
+		if ref.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func podIsReady(p *corev1.Pod) bool {
+	if p == nil || p.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func longhornDiskReady(st map[string]any) bool {
@@ -1477,6 +1543,54 @@ func (k *KubeFenceClusterClient) VerifyProbeTokenAndPod(ctx context.Context, bea
 		PodIP:    pod.Status.PodIP,
 		NodeName: pod.Spec.NodeName,
 	}, nil
+}
+
+func (k *KubeFenceClusterClient) StampLegacyStoragePruneDisabled(ctx context.Context) error {
+	if k == nil || (k.kube == nil && k.dyn == nil) {
+		return errors.New("kubernetes client unavailable for legacy prune stamp")
+	}
+	patchPayload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{
+				AnnotationFluxPrune: "disabled",
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if k.kube != nil {
+		if _, pErr := k.kube.StorageV1().StorageClasses().Patch(
+			ctx, "local-path", types.MergePatchType, patchPayload, metav1.PatchOptions{},
+		); pErr != nil && !apierrors.IsNotFound(pErr) {
+			return fmt.Errorf("stamp prune=disabled on StorageClass/local-path: %w", pErr)
+		}
+		if _, pErr := k.kube.CoreV1().ConfigMaps("local-path-storage").Patch(
+			ctx, "local-path-config", types.MergePatchType, patchPayload, metav1.PatchOptions{},
+		); pErr != nil && !apierrors.IsNotFound(pErr) {
+			return fmt.Errorf("stamp prune=disabled on ConfigMap/local-path-storage/local-path-config: %w", pErr)
+		}
+	}
+	if k.dyn != nil {
+		hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+		targets := []struct {
+			ns   string
+			name string
+		}{
+			{ns: "csi-nfs", name: "csi-driver-nfs"},
+			{ns: "democratic-csi", name: "democratic-csi"},
+			{ns: "longhorn-system", name: "longhorn"},
+			{ns: "rook-ceph", name: "rook-ceph"},
+		}
+		for _, t := range targets {
+			if _, pErr := k.dyn.Resource(hrGVR).Namespace(t.ns).Patch(
+				ctx, t.name, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+			); pErr != nil && !apierrors.IsNotFound(pErr) && !meta.IsNoMatchError(pErr) {
+				return fmt.Errorf("stamp prune=disabled on HelmRelease/%s/%s: %w", t.ns, t.name, pErr)
+			}
+		}
+	}
+	return nil
 }
 
 func isNodeReady(n *corev1.Node) bool {

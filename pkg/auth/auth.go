@@ -243,6 +243,8 @@ func isPublicOrSeparateAuthPath(p string) bool {
 		return true
 	case p == "/ws/console":
 		return true
+	case p == "/ark.v1.NodeDiskProbeService/ReportNodeDisks":
+		return true
 	case p == "/internal/git/state.git", strings.HasPrefix(p, "/internal/git/state.git/"):
 		return true
 	default:

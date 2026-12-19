@@ -25,7 +25,9 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -730,5 +732,81 @@ func TestKubeFenceClientLiveStorageClassPreconditions(t *testing.T) {
 	}
 	if existsAfter, _, err := client.LiveStorageClassExists(ctx, "nfs-nas"); err != nil || existsAfter {
 		t.Fatalf("expected StorageClass deleted, exists=%v err=%v", existsAfter, err)
+	}
+}
+
+func TestKubeFenceClientStampLegacyStoragePruneDisabled(t *testing.T) {
+	ctx := context.Background()
+	cs := k8sfake.NewSimpleClientset(
+		&storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "local-path"},
+			Provisioner: "rancher.io/local-path",
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "local-path-config", Namespace: "local-path-storage"},
+		},
+	)
+	scheme := runtime.NewScheme()
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	newHR := func(ns, name string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "helm.toolkit.fluxcd.io/v2",
+				"kind":       "HelmRelease",
+				"metadata": map[string]any{
+					"name":      name,
+					"namespace": ns,
+				},
+			},
+		}
+	}
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+		newHR("csi-nfs", "csi-driver-nfs"),
+		newHR("democratic-csi", "democratic-csi"),
+		newHR("longhorn-system", "longhorn"),
+		newHR("rook-ceph", "rook-ceph"),
+	)
+
+	client := NewKubeFenceClusterClientWithDynamic(cs, dyn, &rest.Config{})
+	if err := client.StampLegacyStoragePruneDisabled(ctx); err != nil {
+		t.Fatalf("StampLegacyStoragePruneDisabled: %v", err)
+	}
+
+	sc, err := cs.StorageV1().StorageClasses().Get(ctx, "local-path", metav1.GetOptions{})
+	if err != nil || sc.Annotations[AnnotationFluxPrune] != "disabled" {
+		t.Fatalf("expected local-path StorageClass prune=disabled, got anns=%+v err=%v", sc.Annotations, err)
+	}
+	cm, err := cs.CoreV1().ConfigMaps("local-path-storage").Get(ctx, "local-path-config", metav1.GetOptions{})
+	if err != nil || cm.Annotations[AnnotationFluxPrune] != "disabled" {
+		t.Fatalf("expected local-path-config prune=disabled, got anns=%+v err=%v", cm.Annotations, err)
+	}
+	for _, target := range []struct{ ns, name string }{
+		{"csi-nfs", "csi-driver-nfs"},
+		{"democratic-csi", "democratic-csi"},
+		{"longhorn-system", "longhorn"},
+		{"rook-ceph", "rook-ceph"},
+	} {
+		hr, gErr := dyn.Resource(hrGVR).Namespace(target.ns).Get(ctx, target.name, metav1.GetOptions{})
+		if gErr != nil || hr.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+			t.Fatalf("expected HelmRelease %s/%s prune=disabled, got anns=%+v err=%v", target.ns, target.name, hr.GetAnnotations(), gErr)
+		}
+	}
+
+	emptyClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme, map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+	), &rest.Config{})
+	if err := emptyClient.StampLegacyStoragePruneDisabled(ctx); err != nil {
+		t.Fatalf("expected missing legacy targets tolerated, got %v", err)
+	}
+
+	errCS := k8sfake.NewSimpleClientset(&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "local-path"}})
+	errCS.PrependReactor("patch", "storageclasses", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "storageclasses"}, "local-path", errors.New("forbidden"))
+	})
+	errClient := NewKubeFenceClusterClient(errCS, &rest.Config{})
+	if err := errClient.StampLegacyStoragePruneDisabled(ctx); err == nil {
+		t.Fatalf("expected patch error to fail closed")
 	}
 }

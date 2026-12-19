@@ -44,6 +44,7 @@ var (
 	gvrConfigMap         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
 	gvrDataVolume        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}
 	gvrDataSource        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datasources"}
+	gvrHelmRelease       = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
 )
 
 type ImageRuntimeObserver interface {
@@ -53,53 +54,108 @@ type ImageRuntimeObserver interface {
 	SyncLiveSecretRefs(tenantRefs map[string]map[string]struct{})
 }
 
+type StorageRuntimeObserver interface {
+	UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32)
+}
+
+type helmReleaseRuntimeState struct {
+	present                 bool
+	suspended               bool
+	deleting                bool
+	generation              int64
+	observedGeneration      int64
+	readyKnown              bool
+	ready                   bool
+	readyObservedGeneration int64
+	reason                  string
+	message                 string
+}
+
+type csiPodRuntimeEntry struct {
+	component string
+	ready     bool
+}
+
+type storageRuntimeNotification struct {
+	backendID   string
+	seq         uint64
+	status      arkv1.StorageBackendStatus
+	driverReady bool
+	detail      string
+	readyPods   uint32
+	desiredPods uint32
+}
+
 type ClusterSyncer struct {
-	client                    dynamic.Interface
-	disc                      discovery.DiscoveryInterface
-	namespace                 string
-	fluxNamespace             string
-	factory                   dynamicinformer.DynamicSharedInformerFactory
-	fluxFactory               dynamicinformer.DynamicSharedInformerFactory
-	store                     *cache.Store
-	synced                    []k8scache.InformerSynced
-	vmSynced                  k8scache.InformerSynced
-	vmiSynced                 k8scache.InformerSynced
-	podSynced                 k8scache.InformerSynced
-	vmStore                   k8scache.Store
-	vmiStore                  k8scache.Store
-	podStore                  k8scache.Store
-	preUpsertHook             func(schema.GroupVersionResource, *unstructured.Unstructured)
-	syncOverrideSet           bool
-	vmSyncedManual            bool
-	vmiSyncedManual           bool
-	podSyncedManual           bool
-	mu                        sync.Mutex
-	netMu                     sync.Mutex
-	afterSubnetListHook       func()
-	extraFactory              dynamicinformer.DynamicSharedInformerFactory
-	extraFluxFactory          dynamicinformer.DynamicSharedInformerFactory
-	pendingCRDs               []string
-	batchObserver             watchdog.RuntimeEventObserver
-	imageObserver             ImageRuntimeObserver
-	imagesFactory             dynamicinformer.DynamicSharedInformerFactory
-	cdiFactory                dynamicinformer.DynamicSharedInformerFactory
-	dvSynced                  k8scache.InformerSynced
-	dsSynced                  k8scache.InformerSynced
-	nodeSynced                k8scache.InformerSynced
-	dvStore                   k8scache.Store
-	dsStore                   k8scache.Store
-	imageCMStore              k8scache.Store
-	onRequiredSynced          func()
-	liveRefMu                 sync.Mutex
-	catalogImageMu            sync.Mutex
-	afterLiveRefListHook      func()
-	afterCatalogImageReadHook func()
-	observedCatalogIDs        map[string]struct{}
-	observedOCICatalogIDs     map[string]struct{}
-	vmRuntime                 map[string]*vmRuntimeState
-	podRuntime                map[string]bool
-	subnetReady               map[string]bool
-	traceAdapter              *informerTraceAdapter
+	client                      dynamic.Interface
+	disc                        discovery.DiscoveryInterface
+	namespace                   string
+	fluxNamespace               string
+	factory                     dynamicinformer.DynamicSharedInformerFactory
+	fluxFactory                 dynamicinformer.DynamicSharedInformerFactory
+	store                       *cache.Store
+	synced                      []k8scache.InformerSynced
+	vmSynced                    k8scache.InformerSynced
+	vmiSynced                   k8scache.InformerSynced
+	podSynced                   k8scache.InformerSynced
+	vmStore                     k8scache.Store
+	vmiStore                    k8scache.Store
+	podStore                    k8scache.Store
+	preUpsertHook               func(schema.GroupVersionResource, *unstructured.Unstructured)
+	syncOverrideSet             bool
+	vmSyncedManual              bool
+	vmiSyncedManual             bool
+	podSyncedManual             bool
+	mu                          sync.Mutex
+	netMu                       sync.Mutex
+	afterSubnetListHook         func()
+	extraFactory                dynamicinformer.DynamicSharedInformerFactory
+	extraFluxFactory            dynamicinformer.DynamicSharedInformerFactory
+	helmFactory                 dynamicinformer.DynamicSharedInformerFactory
+	pendingCRDs                 []string
+	batchObserver               watchdog.RuntimeEventObserver
+	imageObserver               ImageRuntimeObserver
+	storageRuntimeObs           StorageRuntimeObserver
+	imagesFactory               dynamicinformer.DynamicSharedInformerFactory
+	cdiFactory                  dynamicinformer.DynamicSharedInformerFactory
+	dvSynced                    k8scache.InformerSynced
+	dsSynced                    k8scache.InformerSynced
+	nodeSynced                  k8scache.InformerSynced
+	helmSynced                  k8scache.InformerSynced
+	dvStore                     k8scache.Store
+	dsStore                     k8scache.Store
+	imageCMStore                k8scache.Store
+	onRequiredSynced            func()
+	liveRefMu                   sync.Mutex
+	catalogImageMu              sync.Mutex
+	afterLiveRefListHook        func()
+	afterCatalogImageReadHook   func()
+	observedCatalogIDs          map[string]struct{}
+	observedOCICatalogIDs       map[string]struct{}
+	vmRuntime                   map[string]*vmRuntimeState
+	podRuntime                  map[string]bool
+	subnetReady                 map[string]bool
+	pvcPoolByKey                map[string]string
+	pvcCountByPool              map[string]uint32
+	scRawByName                 map[string]*unstructured.Unstructured
+	csiPodsByBackend            map[string]map[string]csiPodRuntimeEntry
+	csiHelmByBackend            map[string]helmReleaseRuntimeState
+	csiRuntimeSeqByBackend      map[string]uint64
+	storageEmitMu               sync.Mutex
+	testAfterStorageComputeHook func(storageRuntimeNotification)
+	traceAdapter                *informerTraceAdapter
+}
+
+func (s *ClusterSyncer) SetStorageRuntimeObserver(obs StorageRuntimeObserver) {
+	s.mu.Lock()
+	s.storageRuntimeObs = obs
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) getStorageRuntimeObserver() StorageRuntimeObserver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.storageRuntimeObs
 }
 
 func (s *ClusterSyncer) SetImageObserver(obs ImageRuntimeObserver) {
@@ -222,6 +278,13 @@ func NewClusterSyncerWithFluxNamespace(
 	} else {
 		s.pendingCRDs = append(s.pendingCRDs, "cdi.kubevirt.io/v1beta1")
 	}
+	if hasGroupResource(disc, "helm.toolkit.fluxcd.io/v2", "helmreleases") {
+		helmFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "", nil)
+		s.helmFactory = helmFactory
+		s.register(helmFactory, gvrHelmRelease, s.onHelmReleaseUpsert, s.onHelmReleaseDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "helm.toolkit.fluxcd.io/v2")
+	}
 	return s
 }
 
@@ -325,6 +388,8 @@ func (s *ClusterSyncer) register(
 		s.imageCMStore = store
 	case gvrNode:
 		s.nodeSynced = syncedFn
+	case gvrHelmRelease:
+		s.helmSynced = syncedFn
 	}
 	s.mu.Unlock()
 }
@@ -386,6 +451,9 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 	if s.cdiFactory != nil {
 		s.cdiFactory.Start(runCtx.Done())
 	}
+	if s.helmFactory != nil {
+		s.helmFactory.Start(runCtx.Done())
+	}
 	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
 		if syncCtx.Err() != nil {
 			return syncCtx.Err()
@@ -393,6 +461,7 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		return fmt.Errorf("failed to sync cluster informers")
 	}
 	s.ReconcileObservedCatalogImages()
+	s.ReconcileStorageRuntime()
 	s.notifyRequiredInformersSynced()
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnRuntimeSyncComplete(runCtx)
@@ -518,7 +587,11 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 		case <-ticker.C:
 			var remaining []string
 			for _, gv := range pending {
-				if !hasGroupVersion(s.disc, gv) {
+				readyGV := hasGroupVersion(s.disc, gv)
+				if gv == "helm.toolkit.fluxcd.io/v2" {
+					readyGV = hasGroupResource(s.disc, gv, "helmreleases")
+				}
+				if !readyGV {
 					remaining = append(remaining, gv)
 					continue
 				}
@@ -571,6 +644,19 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 						if k8scache.WaitForCacheSync(ctx.Done(), dvFn, dsFn) {
 							s.ReconcileObservedCatalogImages()
 							s.notifyRequiredInformersSynced()
+						}
+					}()
+				case "helm.toolkit.fluxcd.io/v2":
+					hf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "", nil)
+					s.register(hf, gvrHelmRelease, s.onHelmReleaseUpsert, s.onHelmReleaseDelete)
+					s.mu.Lock()
+					s.helmFactory = hf
+					helmFn := s.helmSynced
+					s.mu.Unlock()
+					hf.Start(ctx.Done())
+					go func() {
+						if helmFn != nil && k8scache.WaitForCacheSync(ctx.Done(), helmFn) {
+							s.ReconcileStorageRuntime()
 						}
 					}()
 				}
@@ -1063,7 +1149,10 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 	if observedMemMiB > 0 && w.Spec != nil {
 		w.Spec.MemoryMib = observedMemMiB
 	}
-	s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
+	if s.store != nil {
+		s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
+	}
+	s.recordCSIPodUpsert(u)
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
@@ -1119,6 +1208,42 @@ func (s *ClusterSyncer) HandleNamespaceDelete(u *unstructured.Unstructured) {
 	}
 }
 
+func (s *ClusterSyncer) HandleStorageClassUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onStorageClassUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleStorageClassDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onStorageClassDelete(u)
+	}
+}
+
+func (s *ClusterSyncer) HandlePVCUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onPVCUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandlePVCDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onPVCDelete(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleHelmReleaseUpsert(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onHelmReleaseUpsert(u)
+	}
+}
+
+func (s *ClusterSyncer) HandleHelmReleaseDelete(u *unstructured.Unstructured) {
+	if u != nil {
+		s.onHelmReleaseDelete(u)
+	}
+}
+
 func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	id := resourceID(u)
 	tenant := resourceTenant(u)
@@ -1167,6 +1292,7 @@ func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 		delete(s.podRuntime, resourceTenant(u)+"/"+u.GetName())
 	}
 	s.mu.Unlock()
+	s.recordCSIPodDelete(u)
 	s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_POD)
 }
 
@@ -1503,22 +1629,67 @@ func (s *ClusterSyncer) onPVCUpsert(u *unstructured.Unstructured) {
 		status = arkv1.VolumeStatus_VOLUME_STATUS_DEGRADED
 	}
 
-	s.store.UpsertVolume(&arkv1.Volume{
-		Id:                id,
-		TenantId:          tenant,
-		Name:              u.GetName(),
-		PoolName:          pool,
-		SizeGib:           sizeGib,
-		AccessMode:        accessMode,
-		Status:            status,
-		ImportProgressPct: 100,
-		CreatedAt:         timestamppb.New(u.GetCreationTimestamp().Time),
-		Relations:         &arkv1.ResourceRelations{VolumeIds: []string{id}},
-	})
+	if s.store != nil {
+		s.store.UpsertVolume(&arkv1.Volume{
+			Id:                id,
+			TenantId:          tenant,
+			Name:              u.GetName(),
+			PoolName:          pool,
+			SizeGib:           sizeGib,
+			AccessMode:        accessMode,
+			Status:            status,
+			ImportProgressPct: 100,
+			CreatedAt:         timestamppb.New(u.GetCreationTimestamp().Time),
+			Relations:         &arkv1.ResourceRelations{VolumeIds: []string{id}},
+		})
+	}
+	pvcKey := u.GetNamespace() + "/" + u.GetName()
+	var changedPools []string
+	s.mu.Lock()
+	if s.pvcPoolByKey == nil {
+		s.pvcPoolByKey = make(map[string]string)
+	}
+	if s.pvcCountByPool == nil {
+		s.pvcCountByPool = make(map[string]uint32)
+	}
+	prevPool := s.pvcPoolByKey[pvcKey]
+	if prevPool != pool {
+		if prevPool != "" && s.pvcCountByPool[prevPool] > 0 {
+			s.pvcCountByPool[prevPool]--
+			changedPools = append(changedPools, prevPool)
+		}
+		if pool != "" {
+			s.pvcPoolByKey[pvcKey] = pool
+			s.pvcCountByPool[pool]++
+			changedPools = append(changedPools, pool)
+		} else {
+			delete(s.pvcPoolByKey, pvcKey)
+		}
+	}
+	s.mu.Unlock()
+	for _, poolName := range changedPools {
+		s.refreshStoragePoolBoundCount(poolName)
+	}
 }
 
 func (s *ClusterSyncer) onPVCDelete(u *unstructured.Unstructured) {
-	s.store.DeleteVolume(resourceID(u))
+	if s.store != nil {
+		s.store.DeleteVolume(resourceID(u))
+	}
+	pvcKey := u.GetNamespace() + "/" + u.GetName()
+	var affectedPool string
+	s.mu.Lock()
+	if prevPool, ok := s.pvcPoolByKey[pvcKey]; ok {
+		delete(s.pvcPoolByKey, pvcKey)
+		if prevPool != "" && s.pvcCountByPool[prevPool] > 0 {
+			s.pvcCountByPool[prevPool]--
+		}
+		affectedPool = prevPool
+	}
+	s.mu.Unlock()
+	if affectedPool != "" {
+		s.refreshStoragePoolBoundCount(affectedPool)
+	}
 }
 
 func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
@@ -1599,10 +1770,27 @@ func (s *ClusterSyncer) onNamespaceDelete(u *unstructured.Unstructured) {
 }
 
 func (s *ClusterSyncer) onStorageClassUpsert(u *unstructured.Unstructured) {
+	s.mu.Lock()
+	if s.scRawByName == nil {
+		s.scRawByName = make(map[string]*unstructured.Unstructured)
+	}
+	s.scRawByName[u.GetName()] = u.DeepCopy()
+	boundCount := s.pvcCountByPool[u.GetName()]
+	s.mu.Unlock()
+	s.upsertStoragePoolFromUnstructured(u, boundCount)
+}
+
+func (s *ClusterSyncer) upsertStoragePoolFromUnstructured(u *unstructured.Unstructured, boundCount uint32) {
+	if s.store == nil || u == nil {
+		return
+	}
 	provisioner, _, _ := unstructured.NestedString(u.Object, "provisioner")
 	if provisioner == "" {
 		provisioner = u.GetName()
 	}
+	reclaimPolicy, _, _ := unstructured.NestedString(u.Object, "reclaimPolicy")
+	bindingMode, _, _ := unstructured.NestedString(u.Object, "volumeBindingMode")
+	params, _, _ := unstructured.NestedStringMap(u.Object, "parameters")
 	anns := u.GetAnnotations()
 	isDefault := anns != nil && (anns["storageclass.kubernetes.io/is-default-class"] == "true" ||
 		anns["storageclass.beta.kubernetes.io/is-default-class"] == "true")
@@ -1616,16 +1804,536 @@ func (s *ClusterSyncer) onStorageClassUpsert(u *unstructured.Unstructured) {
 			}
 		}
 	}
+	backendID := ""
+	draining := false
+	if anns != nil {
+		backendID = strings.TrimSpace(anns["ark.cloud/backend-id"])
+		if backendID == "" {
+			backendID = strings.TrimSpace(anns["ark.cloud/storage-backend"])
+		}
+		draining = strings.EqualFold(strings.TrimSpace(anns["ark.cloud/draining"]), "true")
+	}
 	s.store.UpsertStoragePool(&arkv1.StoragePool{
-		Name:        u.GetName(),
-		CsiDriver:   provisioner,
-		SupportsRwx: supportsRWX,
-		DefaultPool: isDefault,
+		Name:              u.GetName(),
+		CsiDriver:         provisioner,
+		SupportsRwx:       supportsRWX,
+		DefaultPool:       isDefault,
+		BackendId:         backendID,
+		BoundPvcCount:     boundCount,
+		ReclaimPolicy:     reclaimPolicy,
+		VolumeBindingMode: bindingMode,
+		Parameters:        params,
+		Draining:          draining,
 	})
 }
 
+func (s *ClusterSyncer) refreshStoragePoolBoundCount(poolName string) {
+	if s.store == nil || poolName == "" {
+		return
+	}
+	s.mu.Lock()
+	rawSC := s.scRawByName[poolName]
+	count := s.pvcCountByPool[poolName]
+	s.mu.Unlock()
+	if rawSC != nil {
+		s.upsertStoragePoolFromUnstructured(rawSC, count)
+		return
+	}
+	if existing, ok := s.store.GetStoragePool(poolName); ok && existing != nil {
+		existing.BoundPvcCount = count
+		s.store.UpsertStoragePool(existing)
+	}
+}
+
 func (s *ClusterSyncer) onStorageClassDelete(u *unstructured.Unstructured) {
-	s.store.DeleteStoragePool(u.GetName())
+	s.mu.Lock()
+	if s.scRawByName != nil {
+		delete(s.scRawByName, u.GetName())
+	}
+	s.mu.Unlock()
+	if s.store != nil {
+		s.store.DeleteStoragePool(u.GetName())
+	}
+}
+
+func csiBackendIDForNamespace(ns string) string {
+	switch strings.TrimSpace(ns) {
+	case "local-path-storage":
+		return "local-path"
+	case "csi-nfs":
+		return "csi-driver-nfs"
+	case "democratic-csi":
+		return "democratic-csi"
+	case "longhorn-system":
+		return "longhorn"
+	case "rook-ceph":
+		return "rook-ceph"
+	default:
+		return ""
+	}
+}
+
+func csiBackendIDForHelmRelease(ns, name string) string {
+	switch strings.TrimSpace(ns) + "/" + strings.TrimSpace(name) {
+	case "csi-nfs/csi-driver-nfs":
+		return "csi-driver-nfs"
+	case "democratic-csi/democratic-csi":
+		return "democratic-csi"
+	case "longhorn-system/longhorn":
+		return "longhorn"
+	case "rook-ceph/rook-ceph":
+		return "rook-ceph"
+	default:
+		return ""
+	}
+}
+
+func isPodConditionReady(u *unstructured.Unstructured) bool {
+	if u == nil || u.GetDeletionTimestamp() != nil {
+		return false
+	}
+	conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	if !ok {
+		return false
+	}
+	for _, raw := range conds {
+		m, _ := raw.(map[string]any)
+		if m["type"] == "Ready" && m["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOwnerKind(u *unstructured.Unstructured, kind string) bool {
+	if u == nil {
+		return false
+	}
+	for _, ref := range u.GetOwnerReferences() {
+		if ref.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyCSIPod(u *unstructured.Unstructured) (string, string, bool) {
+	if u == nil {
+		return "", "", false
+	}
+	labels := u.GetLabels()
+	switch strings.TrimSpace(u.GetNamespace()) {
+	case "local-path-storage":
+		if labels["app"] == "local-path-provisioner" && hasOwnerKind(u, "ReplicaSet") {
+			return "local-path", "provisioner", true
+		}
+	case "csi-nfs":
+		if (labels["app"] == "csi-nfs-controller" ||
+			(labels["app.kubernetes.io/name"] == "csi-driver-nfs" && labels["app.kubernetes.io/component"] == "controller")) &&
+			hasOwnerKind(u, "ReplicaSet") {
+			return "csi-driver-nfs", "controller", true
+		}
+		if (labels["app"] == "csi-nfs-node" ||
+			(labels["app.kubernetes.io/name"] == "csi-driver-nfs" && labels["app.kubernetes.io/component"] == "node")) &&
+			hasOwnerKind(u, "DaemonSet") {
+			return "csi-driver-nfs", "node", true
+		}
+	case "democratic-csi":
+		isDem := labels["app.kubernetes.io/name"] == "democratic-csi" || labels["app.kubernetes.io/instance"] == "democratic-csi"
+		if isDem && (labels["app.kubernetes.io/csi-role"] == "controller" || labels["app.kubernetes.io/component"] == "controller-linux") &&
+			hasOwnerKind(u, "ReplicaSet") {
+			return "democratic-csi", "controller", true
+		}
+		if isDem && (labels["app.kubernetes.io/csi-role"] == "node" || labels["app.kubernetes.io/component"] == "node-linux") &&
+			hasOwnerKind(u, "DaemonSet") {
+			return "democratic-csi", "node", true
+		}
+	case "longhorn-system":
+		if labels["app"] == "longhorn-manager" && hasOwnerKind(u, "DaemonSet") {
+			return "longhorn", "manager", true
+		}
+		if labels["app"] == "csi-provisioner" && hasOwnerKind(u, "ReplicaSet") {
+			return "longhorn", "csi-provisioner", true
+		}
+		if labels["app"] == "longhorn-csi-plugin" && hasOwnerKind(u, "DaemonSet") {
+			return "longhorn", "csi-plugin", true
+		}
+	case "rook-ceph":
+		if labels["app"] == "rook-ceph-operator" && hasOwnerKind(u, "ReplicaSet") {
+			return "rook-ceph", "operator", true
+		}
+		if labels["app"] == "csi-rbdplugin-provisioner" && hasOwnerKind(u, "ReplicaSet") {
+			return "rook-ceph", "csi-provisioner", true
+		}
+		if labels["app"] == "csi-rbdplugin" && hasOwnerKind(u, "DaemonSet") {
+			return "rook-ceph", "csi-node", true
+		}
+	}
+	return "", "", false
+}
+
+func requiredCSIComponents(backendID string) []string {
+	switch backendID {
+	case "local-path":
+		return []string{"provisioner"}
+	case "csi-driver-nfs", "democratic-csi":
+		return []string{"controller", "node"}
+	case "longhorn":
+		return []string{"manager", "csi-provisioner", "csi-plugin"}
+	case "rook-ceph":
+		return []string{"operator"}
+	default:
+		return nil
+	}
+}
+
+func missingRequiredCSIComponents(backendID string, readyByComponent map[string]uint32) []string {
+	var missing []string
+	for _, comp := range requiredCSIComponents(backendID) {
+		if readyByComponent[comp] == 0 {
+			missing = append(missing, comp)
+		}
+	}
+	return missing
+}
+
+func requiredDefaultPoolCSIComponents(backendID string) []string {
+	if backendID == "rook-ceph" {
+		return []string{"operator", "csi-provisioner", "csi-node"}
+	}
+	return requiredCSIComponents(backendID)
+}
+
+func missingRequiredDefaultPoolCSIComponents(backendID string, readyByComponent map[string]uint32) []string {
+	var missing []string
+	for _, comp := range requiredDefaultPoolCSIComponents(backendID) {
+		if readyByComponent[comp] == 0 {
+			missing = append(missing, comp)
+		}
+	}
+	return missing
+}
+
+func computeBackendRuntimeLocked(backendID string, pods map[string]csiPodRuntimeEntry, hr helmReleaseRuntimeState) storageRuntimeNotification {
+	desired := uint32(len(pods))
+	var ready uint32
+	readyByComponent := make(map[string]uint32)
+	for _, entry := range pods {
+		if entry.ready {
+			ready++
+			readyByComponent[entry.component]++
+		}
+	}
+	missing := missingRequiredCSIComponents(backendID, readyByComponent)
+	missingDefault := missingRequiredDefaultPoolCSIComponents(backendID, readyByComponent)
+	if backendID == "local-path" {
+		if len(missing) == 0 && ready > 0 && ready >= desired {
+			return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, driverReady: true, readyPods: ready, desiredPods: desired}
+		}
+		if desired > 0 {
+			return storageRuntimeNotification{
+				backendID:   backendID,
+				status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+				detail:      fmt.Sprintf("%d/%d pods ready", ready, desired),
+				readyPods:   ready,
+				desiredPods: desired,
+			}
+		}
+		return storageRuntimeNotification{
+			backendID: backendID,
+			status:    arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+			detail:    "waiting for local-path-provisioner pod",
+		}
+	}
+	if hr.present && hr.deleting {
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING,
+			driverReady: false,
+			detail:      "HelmRelease is terminating",
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	if hr.present && hr.suspended {
+		if ready > 0 || desired > 0 {
+			return storageRuntimeNotification{
+				backendID:   backendID,
+				status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING,
+				detail:      fmt.Sprintf("draining %d pod(s)", desired),
+				readyPods:   ready,
+				desiredPods: desired,
+			}
+		}
+		return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY}
+	}
+	if !hr.present {
+		if desired > 0 {
+			return storageRuntimeNotification{
+				backendID:   backendID,
+				status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+				detail:      "waiting for HelmRelease",
+				readyPods:   ready,
+				desiredPods: desired,
+			}
+		}
+		return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY}
+	}
+	genCurrent := hr.generation == 0 || (hr.observedGeneration >= hr.generation && (hr.readyObservedGeneration == 0 || hr.readyObservedGeneration >= hr.generation))
+	if !genCurrent {
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+			detail:      fmt.Sprintf("reconciling HelmRelease generation %d", hr.generation),
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	if hr.readyKnown && !hr.ready {
+		detail := strings.TrimSpace(hr.message)
+		if detail == "" {
+			detail = strings.TrimSpace(hr.reason)
+		}
+		lowerReason := strings.ToLower(strings.TrimSpace(hr.reason))
+		if lowerReason == "" || strings.Contains(lowerReason, "progress") || strings.Contains(lowerReason, "reconcil") ||
+			lowerReason == "installinprogress" || lowerReason == "upgradeinprogress" {
+			return storageRuntimeNotification{
+				backendID:   backendID,
+				status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+				detail:      detail,
+				readyPods:   ready,
+				desiredPods: desired,
+			}
+		}
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED,
+			detail:      detail,
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	if !hr.readyKnown {
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+			detail:      strings.TrimSpace(hr.message),
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	if len(missing) == 0 && ready > 0 && ready >= desired {
+		driverReady := len(missingDefault) == 0
+		detail := ""
+		if !driverReady {
+			detail = "missing required CSI driver pod(s): " + strings.Join(missingDefault, ", ")
+		}
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY,
+			driverReady: driverReady,
+			detail:      detail,
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	if len(missing) > 0 {
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED,
+			detail:      "missing required CSI component pod(s): " + strings.Join(missing, ", "),
+			readyPods:   ready,
+			desiredPods: desired,
+		}
+	}
+	return storageRuntimeNotification{
+		backendID:   backendID,
+		status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
+		detail:      fmt.Sprintf("%d/%d pods ready", ready, desired),
+		readyPods:   ready,
+		desiredPods: desired,
+	}
+}
+
+func (s *ClusterSyncer) nextBackendRuntimeLocked(backendID string) storageRuntimeNotification {
+	if s.csiRuntimeSeqByBackend == nil {
+		s.csiRuntimeSeqByBackend = make(map[string]uint64)
+	}
+	s.csiRuntimeSeqByBackend[backendID]++
+	note := computeBackendRuntimeLocked(backendID, s.csiPodsByBackend[backendID], s.csiHelmByBackend[backendID])
+	note.seq = s.csiRuntimeSeqByBackend[backendID]
+	return note
+}
+
+func (s *ClusterSyncer) setAfterStorageComputeHook(fn func(storageRuntimeNotification)) {
+	s.mu.Lock()
+	s.testAfterStorageComputeHook = fn
+	s.mu.Unlock()
+}
+
+func (s *ClusterSyncer) getAfterStorageComputeHook() func(storageRuntimeNotification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.testAfterStorageComputeHook
+}
+
+func (s *ClusterSyncer) emitBackendRuntimeNotification(note storageRuntimeNotification) {
+	if hook := s.getAfterStorageComputeHook(); hook != nil {
+		hook(note)
+	}
+	obs := s.getStorageRuntimeObserver()
+	if obs == nil {
+		return
+	}
+	s.storageEmitMu.Lock()
+	defer s.storageEmitMu.Unlock()
+	obs.UpdateBackendRuntimeState(note.backendID, note.seq, note.status, note.driverReady, note.detail, note.readyPods, note.desiredPods)
+}
+
+func (s *ClusterSyncer) recordCSIPodUpsert(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	nsBackendID := csiBackendIDForNamespace(u.GetNamespace())
+	if nsBackendID == "" {
+		return
+	}
+	backendID, component, matched := classifyCSIPod(u)
+	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+	podKey := u.GetNamespace() + "/" + u.GetName()
+	terminal := strings.EqualFold(phase, "Succeeded") || strings.EqualFold(phase, "Failed")
+
+	s.mu.Lock()
+	if !matched || terminal {
+		pods := s.csiPodsByBackend[nsBackendID]
+		if pods == nil {
+			s.mu.Unlock()
+			return
+		}
+		if _, existed := pods[podKey]; !existed {
+			s.mu.Unlock()
+			return
+		}
+		delete(pods, podKey)
+		note := s.nextBackendRuntimeLocked(nsBackendID)
+		s.mu.Unlock()
+		s.emitBackendRuntimeNotification(note)
+		return
+	}
+	if s.csiPodsByBackend == nil {
+		s.csiPodsByBackend = make(map[string]map[string]csiPodRuntimeEntry)
+	}
+	pods := s.csiPodsByBackend[backendID]
+	if pods == nil {
+		pods = make(map[string]csiPodRuntimeEntry)
+		s.csiPodsByBackend[backendID] = pods
+	}
+	pods[podKey] = csiPodRuntimeEntry{
+		component: component,
+		ready:     isPodConditionReady(u),
+	}
+	note := s.nextBackendRuntimeLocked(backendID)
+	s.mu.Unlock()
+	s.emitBackendRuntimeNotification(note)
+}
+
+func (s *ClusterSyncer) recordCSIPodDelete(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	backendID := csiBackendIDForNamespace(u.GetNamespace())
+	if backendID == "" {
+		return
+	}
+	podKey := u.GetNamespace() + "/" + u.GetName()
+	s.mu.Lock()
+	pods := s.csiPodsByBackend[backendID]
+	if pods == nil {
+		s.mu.Unlock()
+		return
+	}
+	if _, existed := pods[podKey]; !existed {
+		s.mu.Unlock()
+		return
+	}
+	delete(pods, podKey)
+	note := s.nextBackendRuntimeLocked(backendID)
+	s.mu.Unlock()
+	s.emitBackendRuntimeNotification(note)
+}
+
+func parseHelmReleaseRuntimeState(u *unstructured.Unstructured) helmReleaseRuntimeState {
+	suspended, _, _ := unstructured.NestedBool(u.Object, "spec", "suspend")
+	st := helmReleaseRuntimeState{
+		present:            true,
+		suspended:          suspended,
+		deleting:           u.GetDeletionTimestamp() != nil,
+		generation:         u.GetGeneration(),
+		observedGeneration: nestedInt64(u.Object, "status", "observedGeneration"),
+	}
+	if conds, ok, _ := unstructured.NestedSlice(u.Object, "status", "conditions"); ok {
+		for _, raw := range conds {
+			m, _ := raw.(map[string]any)
+			if m["type"] == "Ready" {
+				st.readyKnown = true
+				st.ready = m["status"] == "True"
+				st.readyObservedGeneration = nestedInt64(m, "observedGeneration")
+				st.reason, _ = m["reason"].(string)
+				st.message, _ = m["message"].(string)
+				break
+			}
+		}
+	}
+	return st
+}
+
+func (s *ClusterSyncer) onHelmReleaseUpsert(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	backendID := csiBackendIDForHelmRelease(u.GetNamespace(), u.GetName())
+	if backendID == "" {
+		return
+	}
+	hrState := parseHelmReleaseRuntimeState(u)
+	s.mu.Lock()
+	if s.csiHelmByBackend == nil {
+		s.csiHelmByBackend = make(map[string]helmReleaseRuntimeState)
+	}
+	s.csiHelmByBackend[backendID] = hrState
+	note := s.nextBackendRuntimeLocked(backendID)
+	s.mu.Unlock()
+	s.emitBackendRuntimeNotification(note)
+}
+
+func (s *ClusterSyncer) onHelmReleaseDelete(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
+	backendID := csiBackendIDForHelmRelease(u.GetNamespace(), u.GetName())
+	if backendID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.csiHelmByBackend != nil {
+		delete(s.csiHelmByBackend, backendID)
+	}
+	note := s.nextBackendRuntimeLocked(backendID)
+	s.mu.Unlock()
+	s.emitBackendRuntimeNotification(note)
+}
+
+func (s *ClusterSyncer) ReconcileStorageRuntime() {
+	backends := []string{"local-path", "csi-driver-nfs", "democratic-csi", "longhorn", "rook-ceph"}
+	s.mu.Lock()
+	notes := make([]storageRuntimeNotification, 0, len(backends))
+	for _, bID := range backends {
+		notes = append(notes, s.nextBackendRuntimeLocked(bID))
+	}
+	s.mu.Unlock()
+	for _, note := range notes {
+		s.emitBackendRuntimeNotification(note)
+	}
 }
 
 func toUnstructured(obj any) *unstructured.Unstructured {

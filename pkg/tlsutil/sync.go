@@ -32,18 +32,20 @@ import (
 var ErrCAKeyRequiredForReissue = errors.New("ca.key is required to reissue leaf certificate without replacing external CA")
 
 type SyncConfig struct {
-	SecretDir      string
-	PVCDir         string
-	OutDir         string
-	NodeIP         string
-	RenewBefore    time.Duration
-	VerifyHostname string
-	FluxNamespace  string
-	FluxSecretName string
-	KubeClient     kubernetes.Interface
-	Now            func() time.Time
-	Trace          *SyncTraceSession
-	afterPVCWrite  func(name string) error
+	SecretDir            string
+	PVCDir               string
+	OutDir               string
+	NodeIP               string
+	RenewBefore          time.Duration
+	VerifyHostname       string
+	FluxNamespace        string
+	FluxSecretName       string
+	ProbeCANamespace     string
+	ProbeCAConfigMapName string
+	KubeClient           kubernetes.Interface
+	Now                  func() time.Time
+	Trace                *SyncTraceSession
+	afterPVCWrite        func(name string) error
 }
 
 type SyncTraceSession struct {
@@ -935,6 +937,32 @@ func SyncTLSAndFluxCA(ctx context.Context, cfg SyncConfig) error {
 				ctx, cfg.FluxSecretName, types.MergePatchType, patchPayload, metav1.PatchOptions{},
 			); err != nil {
 				return fmt.Errorf("patch %s/%s: %w", cfg.FluxNamespace, cfg.FluxSecretName, err)
+			}
+		}
+		if cmName := strings.TrimSpace(cfg.ProbeCAConfigMapName); cmName != "" {
+			probeNS := strings.TrimSpace(cfg.ProbeCANamespace)
+			if probeNS == "" {
+				probeNS = "ark-system"
+			}
+			cm, err := cfg.KubeClient.CoreV1().ConfigMaps(probeNS).Get(ctx, cmName, metav1.GetOptions{})
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					return fmt.Errorf("get %s/%s: %w", probeNS, cmName, err)
+				}
+			} else if cm.Data["ca.crt"] != string(pubParsed.caPEM) {
+				patchPayload, err := json.Marshal(map[string]any{
+					"data": map[string]string{
+						"ca.crt": string(pubParsed.caPEM),
+					},
+				})
+				if err != nil {
+					return err
+				}
+				if _, err := cfg.KubeClient.CoreV1().ConfigMaps(probeNS).Patch(
+					ctx, cmName, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+				); err != nil {
+					return fmt.Errorf("patch %s/%s: %w", probeNS, cmName, err)
+				}
 			}
 		}
 	}
