@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ark-cloud-os/ark-control-plane/pkg/diskprobe"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	talosblock "github.com/siderolabs/talos/pkg/machinery/config/types/block"
 	"gopkg.in/yaml.v3"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -286,6 +288,86 @@ func TestStorageManifestValidatorsSSRFAndProtectedPaths(t *testing.T) {
 	if topFS["type"] != "xfs" {
 		t.Fatalf("expected top-level filesystem.type=xfs, got %#v", uvDocs[1]["filesystem"])
 	}
+	uv80 := validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, patchYAML))
+	if got := uv80.ProvisioningSpec.ProvisioningMinSize.Value(); got != 81904*(1<<20) {
+		t.Fatalf("80 GiB UserVolumeConfig minSize = %d, want %d", got, 81904*(1<<20))
+	}
+	if !uv80.ProvisioningSpec.ProvisioningMaxSize.IsZero() {
+		t.Fatalf("expected maxSize to be omitted, got %d", uv80.ProvisioningSpec.ProvisioningMaxSize.Value())
+	}
+	if gotFS := uv80.FilesystemSpec.Type().String(); gotFS != "xfs" {
+		t.Fatalf("expected filesystem.type=xfs, got %q", gotFS)
+	}
+
+	uvSizeCases := []struct {
+		name      string
+		stableID  string
+		sizeBytes uint64
+		wwn       string
+		serial    string
+		wantMin   uint64
+	}{
+		{
+			name:      "min_1gib",
+			stableID:  "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+			sizeBytes: diskprobe.MinHCIDiskBytes,
+			wwn:       "naa.5000c500a1b2c3d9",
+			serial:    "ARK-01",
+			wantMin:   1008 * (1 << 20),
+		},
+		{
+			name:      "10gib",
+			stableID:  "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+			sizeBytes: 10 << 30,
+			wwn:       "naa.5000c500a1b2c3d9",
+			serial:    "ARK-02",
+			wantMin:   10224 * (1 << 20),
+		},
+		{
+			name:      "decimal_100gb",
+			stableID:  "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+			sizeBytes: 100_000_000_000,
+			wwn:       "naa.5000c500a1b2c3d9",
+			serial:    "ARK-03",
+			wantMin:   95351 * (1 << 20),
+		},
+		{
+			name:      "serial_only_fallback",
+			stableID:  "/dev/disk/by-id/scsi-QEMU_HARDDISK_ARK-SER-04",
+			sizeBytes: 10 << 30,
+			wwn:       "",
+			serial:    "ARK-SER-04",
+			wantMin:   10224 * (1 << 20),
+		},
+	}
+	for _, tc := range uvSizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			y, _, _, rErr := RenderTalosUserVolumePatch("ark-lab-01", tc.stableID, tc.sizeBytes, tc.wwn, tc.serial)
+			if rErr != nil {
+				t.Fatalf("RenderTalosUserVolumePatch(%s): %v", tc.name, rErr)
+			}
+			uv := validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, y))
+			gotMin := uv.ProvisioningSpec.ProvisioningMinSize.Value()
+			if gotMin != tc.wantMin {
+				t.Fatalf("%s minSize = %d, want %d", tc.name, gotMin, tc.wantMin)
+			}
+			if gotMin == 0 || gotMin > tc.sizeBytes-talosUserVolumeGPTHeadroomBytes {
+				t.Fatalf("%s minSize %d outside valid bounds (0, %d]", tc.name, gotMin, tc.sizeBytes-talosUserVolumeGPTHeadroomBytes)
+			}
+			if tc.wwn == "" && !strings.Contains(y, `disk.serial == "ARK-SER-04"`) {
+				t.Fatalf("expected serial selector in:\n%s", y)
+			}
+		})
+	}
+
+	var missingSizeUV talosblock.UserVolumeConfigV1Alpha1
+	missingSizeRaw := []byte("apiVersion: v1alpha1\nkind: UserVolumeConfig\nname: ark-deadbeef\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d9\" && disk.size == 10737418240u'\nfilesystem:\n  type: xfs\n")
+	if err := yaml.Unmarshal(missingSizeRaw, &missingSizeUV); err != nil {
+		t.Fatalf("unmarshal missingSizeRaw: %v", err)
+	}
+	if _, err := missingSizeUV.Validate(talosV110ValidationMode{}); err == nil || !strings.Contains(err.Error(), "min size or max size is required") {
+		t.Fatalf("expected Talos v1.10.0 validator to reject missing size, got %v", err)
+	}
 
 	verCases := []struct {
 		ver  string
@@ -326,6 +408,49 @@ func TestStorageManifestValidatorsSSRFAndProtectedPaths(t *testing.T) {
 		!strings.Contains(v19YAML, "extraMounts:") {
 		t.Fatalf("unexpected v19 machine.disks patch:\n%s", v19YAML)
 	}
+}
+
+type talosV110ValidationMode struct{}
+
+func (talosV110ValidationMode) String() string        { return "" }
+func (talosV110ValidationMode) RequiresInstall() bool { return false }
+func (talosV110ValidationMode) InContainer() bool     { return false }
+
+func extractUserVolumeConfigDocBytes(t *testing.T, multiDocYAML string) []byte {
+	t.Helper()
+	for _, chunk := range strings.Split(multiDocYAML, "---\n") {
+		trimmed := strings.TrimSpace(chunk)
+		if trimmed == "" {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(trimmed), &doc); err != nil {
+			continue
+		}
+		if kind, _ := doc["kind"].(string); strings.EqualFold(strings.TrimSpace(kind), "UserVolumeConfig") {
+			return []byte(trimmed)
+		}
+	}
+	t.Fatalf("UserVolumeConfig document not found in:\n%s", multiDocYAML)
+	return nil
+}
+
+func validateRenderedTalosV110UserVolumeYAML(t *testing.T, rawDoc []byte) *talosblock.UserVolumeConfigV1Alpha1 {
+	t.Helper()
+	var uv talosblock.UserVolumeConfigV1Alpha1
+	dec := yaml.NewDecoder(bytes.NewReader(rawDoc))
+	dec.KnownFields(true)
+	if err := dec.Decode(&uv); err != nil {
+		t.Fatalf("decode Talos v1.10.0 UserVolumeConfig: %v\n%s", err, string(rawDoc))
+	}
+	warnings, err := uv.Validate(talosV110ValidationMode{})
+	if err != nil {
+		t.Fatalf("Talos v1.10.0 UserVolumeConfig.Validate failed: %v\n%s", err, string(rawDoc))
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected Talos v1.10.0 UserVolumeConfig warnings: %v", warnings)
+	}
+	return &uv
 }
 
 func TestR2Block8LocalPathScriptsAndLonghornNodeSpec(t *testing.T) {

@@ -303,6 +303,7 @@ name: ark-11112222
 provisioning:
   diskSelector:
     match: disk.wwid == "same"
+  minSize: 96GiB
 filesystem:
   type: xfs
 ---
@@ -312,6 +313,7 @@ name: ark-33334444
 provisioning:
   diskSelector:
     match: disk.wwid == "new"
+  minSize: 10GiB
 filesystem:
   type: xfs
 `)
@@ -326,7 +328,7 @@ filesystem:
 	if strings.Count(text, "destination: /var/mnt/ark-11112222") != 1 || !strings.Contains(text, "noatime") || !strings.Contains(text, "destination: /var/mnt/ark-33334444") {
 		t.Fatalf("extraMounts not preserved/appended:\n%s", text)
 	}
-	if strings.Count(text, "name: ark-11112222") != 1 || !strings.Contains(text, `disk.wwid == "same"`) || !strings.Contains(text, "provider: luks2") || !strings.Contains(text, "minSize: 10GiB") || !strings.Contains(text, "grow: false") || !strings.Contains(text, "name: ark-33334444") {
+	if strings.Count(text, "name: ark-11112222") != 1 || !strings.Contains(text, `disk.wwid == "same"`) || !strings.Contains(text, "provider: luks2") || !strings.Contains(text, "minSize: 10GiB") || strings.Contains(text, "96GiB") || !strings.Contains(text, "grow: false") || !strings.Contains(text, "name: ark-33334444") {
 		t.Fatalf("UserVolumeConfig existing fields not preserved or new doc missing:\n%s", text)
 	}
 	if !strings.Contains(text, "clusterName: ark-lab") {
@@ -381,6 +383,7 @@ func TestInClusterTalosClientGRPCAndErrors(t *testing.T) {
 	if len(*appliedYAMLs) != 1 || !strings.Contains((*appliedYAMLs)[0], "kind: UserVolumeConfig") || !strings.Contains((*appliedYAMLs)[0], "clusterName: ark") {
 		t.Fatalf("unexpected merged YAML:\n%v", *appliedYAMLs)
 	}
+	validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, (*appliedYAMLs)[0]))
 
 	errCases := []struct {
 		name    string
@@ -439,12 +442,37 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 		{
 			name: "user_volume_selector_conflict",
 			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && disk.wwid == \"naa.other\"'\nfilesystem:\n  type: xfs\n",
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && disk.wwid == \"naa.other\"'\n  minSize: 10GiB\nfilesystem:\n  type: xfs\n",
 		},
 		{
 			name: "user_volume_filesystem_conflict",
 			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\nfilesystem:\n  type: ext4\n",
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 10GiB\nfilesystem:\n  type: ext4\n",
+		},
+		{
+			name: "user_volume_missing_size_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\nfilesystem:\n  type: xfs\n",
+		},
+		{
+			name: "user_volume_zero_size_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 0\nfilesystem:\n  type: xfs\n",
+		},
+		{
+			name: "user_volume_invalid_size_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: not-a-size\nfilesystem:\n  type: xfs\n",
+		},
+		{
+			name: "user_volume_min_gt_max_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 80GiB\n  maxSize: 50GiB\nfilesystem:\n  type: xfs\n",
+		},
+		{
+			name: "user_volume_zero_max_size_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 10GiB\n  maxSize: 0\nfilesystem:\n  type: xfs\n",
 		},
 		{
 			name: "extra_mount_source_conflict",
@@ -478,7 +506,7 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 	t.Run("idempotent_retry_preserves_existing_fields_and_options", func(t *testing.T) {
 		baseMC := "version: v1alpha1\nmachine:\n  kernel:\n    modules:\n      - name: iscsi_tcp\n        parameters:\n          - max_lun=512\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
 			"\n        type: bind\n        source: " + mountPath + "\n        options: [bind, rshared, rw, noatime]\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
-			"\nencryption:\n  provider: luks2\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  grow: false\nfilesystem:\n  type: xfs\n"
+			"\nencryption:\n  provider: luks2\n  keys:\n    - slot: 0\n      tpm: {}\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 10GiB\n  grow: false\nfilesystem:\n  type: xfs\n"
 		srv, paths, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(baseMC), func(string, uint64) (string, string, []byte) {
 			return "0", "", encodeTestApplyResponse("", 0, "")
 		})
@@ -491,11 +519,51 @@ func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t
 			t.Fatalf("expected 1 ApplyConfiguration call, paths=%v applied=%d", *paths, len(*appliedYAMLs))
 		}
 		sent := (*appliedYAMLs)[0]
-		for _, want := range []string{"max_lun=512", "noatime", "provider: luks2", "grow: false"} {
+		for _, want := range []string{"max_lun=512", "noatime", "provider: luks2", "minSize: 10GiB", "grow: false"} {
 			if !strings.Contains(sent, want) {
 				t.Fatalf("expected retry YAML to preserve %q:\n%s", want, sent)
 			}
 		}
+		if strings.Contains(sent, "102384MiB") {
+			t.Fatalf("expected retry YAML not to overwrite minSize with 102384MiB:\n%s", sent)
+		}
+		validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, sent))
+	})
+
+	t.Run("idempotent_retry_preserves_existing_max_size_only", func(t *testing.T) {
+		baseMC := "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+			"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  maxSize: 50GiB\nfilesystem:\n  type: xfs\n"
+		srv, _, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(baseMC), func(string, uint64) (string, string, []byte) {
+			return "0", "", encodeTestApplyResponse("", 0, "")
+		})
+		cfgPath := writeTestTalosConfig(t, t.TempDir(), []string{srv.Listener.Addr().String()}, certs)
+		cli := NewInClusterTalosClient(InClusterTalosClientOptions{ConfigPath: cfgPath})
+		if err := cli.ApplyConfigurationNoReboot(ctx, "ark-lab-01", patchYAML); err != nil {
+			t.Fatalf("expected maxSize-only retry to succeed, got %v", err)
+		}
+		sent := (*appliedYAMLs)[0]
+		if !strings.Contains(sent, "maxSize: 50GiB") || strings.Contains(sent, "minSize:") {
+			t.Fatalf("expected maxSize-only retry to preserve maxSize and omit minSize:\n%s", sent)
+		}
+		validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, sent))
+	})
+
+	t.Run("idempotent_retry_preserves_existing_min_and_max_size", func(t *testing.T) {
+		baseMC := "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+			"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  minSize: 10GiB\n  maxSize: 50GiB\nfilesystem:\n  type: xfs\n"
+		srv, _, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(baseMC), func(string, uint64) (string, string, []byte) {
+			return "0", "", encodeTestApplyResponse("", 0, "")
+		})
+		cfgPath := writeTestTalosConfig(t, t.TempDir(), []string{srv.Listener.Addr().String()}, certs)
+		cli := NewInClusterTalosClient(InClusterTalosClientOptions{ConfigPath: cfgPath})
+		if err := cli.ApplyConfigurationNoReboot(ctx, "ark-lab-01", patchYAML); err != nil {
+			t.Fatalf("expected min+max retry to succeed, got %v", err)
+		}
+		sent := (*appliedYAMLs)[0]
+		if !strings.Contains(sent, "minSize: 10GiB") || !strings.Contains(sent, "maxSize: 50GiB") || strings.Contains(sent, "102384MiB") {
+			t.Fatalf("expected min+max retry to preserve both sizes:\n%s", sent)
+		}
+		validateRenderedTalosV110UserVolumeYAML(t, extractUserVolumeConfigDocBytes(t, sent))
 	})
 
 	t.Run("duplicate_extra_mount_second_entry_conflict_rejected", func(t *testing.T) {

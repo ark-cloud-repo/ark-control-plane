@@ -19,6 +19,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const talosUserVolumeGPTHeadroomBytes uint64 = 16 << 20
+
 const (
 	StorageInfraPrefix      = "storage/infra/"
 	StorageClustersPrefix   = "storage/clusters/"
@@ -703,6 +705,13 @@ func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn
 	if sizeBytes < diskprobe.MinHCIDiskBytes {
 		return "", "", "", fmt.Errorf("%w: disk size %d < 1 GiB", diskprobe.ErrDiskStableIDUnavailable, sizeBytes)
 	}
+	if sizeBytes <= talosUserVolumeGPTHeadroomBytes {
+		return "", "", "", fmt.Errorf("%w: disk size %d insufficient for GPT headroom", diskprobe.ErrDiskStableIDUnavailable, sizeBytes)
+	}
+	minSizeMiB := (sizeBytes - talosUserVolumeGPTHeadroomBytes) / (1 << 20)
+	if minSizeMiB == 0 {
+		return "", "", "", fmt.Errorf("%w: disk size %d yields zero provisioning minSize", diskprobe.ErrDiskStableIDUnavailable, sizeBytes)
+	}
 	var hwClause string
 	switch {
 	case diskprobe.IsValidHardwareWWN(wwn):
@@ -745,6 +754,7 @@ func RenderTalosUserVolumePatch(nodeName, stableID string, sizeBytes uint64, wwn
 			"diskSelector": map[string]any{
 				"match": celMatch,
 			},
+			"minSize": fmt.Sprintf("%dMiB", minSizeMiB),
 		},
 		"filesystem": map[string]any{
 			"type": "xfs",
