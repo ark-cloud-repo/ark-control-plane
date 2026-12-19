@@ -1508,6 +1508,26 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 		}
 	})
 
+	t.Run("PreflightHelmReleaseUninstall guards installed suspended release without prune disabled", func(t *testing.T) {
+		noPruneInstalled := makeHR(nfsSpec, "60", "uid-np-inst", true, false, nil, deployedStatus)
+		noPruneInstalledClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, noPruneInstalled), &rest.Config{})
+		if err := noPruneInstalledClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+			t.Fatalf("expected ErrHelmReleaseStateAmbiguous for installed suspended release without prune=disabled, got %v", err)
+		}
+
+		pruneInstalled := makeHR(nfsSpec, "61", "uid-p-inst", true, true, nil, deployedStatus)
+		pruneInstalledClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, pruneInstalled), &rest.Config{})
+		if err := pruneInstalledClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); err != nil {
+			t.Fatalf("expected installed suspended release with prune=disabled to pass preflight, got %v", err)
+		}
+
+		noPruneNever := makeHR(lhSpec, "62", "uid-np-never", true, false, nil, nil)
+		noPruneNeverClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, noPruneNever), &rest.Config{})
+		if err := noPruneNeverClient.PreflightHelmReleaseUninstall(ctx, lhSpec); err != nil {
+			t.Fatalf("expected never-installed suspended release without prune=disabled to pass preflight, got %v", err)
+		}
+	})
+
 	t.Run("ReadFluxStorageInfraConvergence validates GitRepository and Kustomization strictly", func(t *testing.T) {
 		sha1 := strings.Repeat("a", 40)
 		sha2 := strings.Repeat("b", 40)
@@ -1531,6 +1551,7 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 				"metadata":   map[string]any{"name": "ark-storage-infra", "namespace": "flux-system", "generation": gen},
 				"spec": map[string]any{
 					"suspend":   susp,
+					"prune":     true,
 					"path":      specPath,
 					"sourceRef": map[string]any{"kind": srcKind, "name": srcName, "namespace": "flux-system"},
 				},
@@ -1580,6 +1601,22 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 		}, "status", "conditions")
 		ksPruneFalse := makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)
 		_ = unstructured.SetNestedField(ksPruneFalse.Object, false, "spec", "prune")
+		ksPruneMissing := makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)
+		unstructured.RemoveNestedField(ksPruneMissing.Object, "spec", "prune")
+		gitReconciling := makeGit(2, 2, "True", "main@sha1:"+sha1, false)
+		_ = unstructured.SetNestedSlice(gitReconciling.Object, []any{
+			map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(2)},
+			map[string]any{"type": "Reconciling", "status": "True", "observedGeneration": int64(2)},
+		}, "status", "conditions")
+		ksReconciling := makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)
+		_ = unstructured.SetNestedSlice(ksReconciling.Object, []any{
+			map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)},
+			map[string]any{"type": "Stalled", "status": "False", "observedGeneration": int64(3)},
+			map[string]any{"type": "Reconciling", "status": "True", "observedGeneration": int64(3)},
+		}, "status", "conditions")
+		ksTerminating := makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)
+		termNow := metav1.Now()
+		ksTerminating.SetDeletionTimestamp(&termNow)
 		badCases = append(badCases,
 			struct {
 				name string
@@ -1591,6 +1628,26 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 				git  *unstructured.Unstructured
 				ks   *unstructured.Unstructured
 			}{name: "ks-prune-false", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: ksPruneFalse},
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "ks-prune-missing", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: ksPruneMissing},
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "git-reconciling", git: gitReconciling, ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "ks-reconciling", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: ksReconciling},
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "ks-terminating", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: ksTerminating},
 		)
 		for _, tc := range badCases {
 			badDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, tc.git, tc.ks)
@@ -1672,5 +1729,79 @@ func TestRenderTombstoneYAMLDecodesAsValidKubernetesObjects(t *testing.T) {
 	}
 	if !reflect.DeepEqual(&gotBind, wantBind) {
 		t.Fatalf("decoded ValidatingAdmissionPolicyBinding mismatch:\ngot:  %+v\nwant: %+v", &gotBind, wantBind)
+	}
+}
+
+func TestDeployRBACMigratorHelmReleaseDeleteLeastPrivilege(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/k8s/rbac.yaml")
+	if err != nil {
+		t.Fatalf("read deploy/k8s/rbac.yaml: %v", err)
+	}
+	type rule struct {
+		APIGroups     []string `yaml:"apiGroups"`
+		Resources     []string `yaml:"resources"`
+		ResourceNames []string `yaml:"resourceNames"`
+		Verbs         []string `yaml:"verbs"`
+	}
+	type roleDoc struct {
+		Kind     string `yaml:"kind"`
+		Metadata struct {
+			Name      string `yaml:"name"`
+			Namespace string `yaml:"namespace"`
+		} `yaml:"metadata"`
+		Rules []rule `yaml:"rules"`
+	}
+	got := make(map[string][]rule)
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	for {
+		var doc roleDoc
+		dErr := dec.Decode(&doc)
+		if errors.Is(dErr, io.EOF) {
+			break
+		}
+		if dErr != nil {
+			t.Fatalf("decode rbac doc: %v", dErr)
+		}
+		if doc.Kind == "Role" {
+			got[doc.Metadata.Namespace+"/"+doc.Metadata.Name] = doc.Rules
+		}
+	}
+	want := map[string]rule{
+		"csi-nfs/ark-csi-nfs-migrator": {
+			APIGroups:     []string{"helm.toolkit.fluxcd.io"},
+			Resources:     []string{"helmreleases"},
+			ResourceNames: []string{"csi-driver-nfs"},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		"democratic-csi/ark-democratic-csi-migrator": {
+			APIGroups:     []string{"helm.toolkit.fluxcd.io"},
+			Resources:     []string{"helmreleases"},
+			ResourceNames: []string{"democratic-csi"},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		"longhorn-system/ark-longhorn-migrator": {
+			APIGroups:     []string{"helm.toolkit.fluxcd.io"},
+			Resources:     []string{"helmreleases"},
+			ResourceNames: []string{"longhorn"},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		"rook-ceph/ark-rook-ceph-migrator": {
+			APIGroups:     []string{"helm.toolkit.fluxcd.io"},
+			Resources:     []string{"helmreleases"},
+			ResourceNames: []string{"rook-ceph"},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		"local-path-storage/ark-local-path-config-migrator": {
+			APIGroups:     []string{""},
+			Resources:     []string{"configmaps"},
+			ResourceNames: []string{"local-path-config"},
+			Verbs:         []string{"get", "patch"},
+		},
+	}
+	for key, wantRule := range want {
+		rules, ok := got[key]
+		if !ok || len(rules) != 1 || !reflect.DeepEqual(rules[0], wantRule) {
+			t.Fatalf("role %s rules = %+v, want [%+v]", key, rules, wantRule)
+		}
 	}
 }

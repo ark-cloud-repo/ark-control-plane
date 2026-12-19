@@ -4056,6 +4056,7 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 			"metadata":   map[string]any{"name": "ark-storage-infra", "namespace": "flux-system", "generation": int64(1)},
 			"spec": map[string]any{
 				"suspend":   false,
+				"prune":     true,
 				"path":      "./storage/infra",
 				"sourceRef": map[string]any{"kind": "GitRepository", "name": "ark-state-git", "namespace": "flux-system"},
 			},

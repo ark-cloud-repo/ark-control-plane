@@ -1955,6 +1955,12 @@ func (k *KubeFenceClusterClient) PreflightHelmReleaseUninstall(ctx context.Conte
 		if state == suspendedHelmReleaseAmbiguous {
 			return fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
 		}
+		if state == suspendedHelmReleaseInstalled {
+			pruneVal, hasPrune := u.GetAnnotations()[AnnotationFluxPrune]
+			if !hasPrune || !strings.EqualFold(strings.TrimSpace(pruneVal), "disabled") {
+				return fmt.Errorf("%w: HelmRelease/%s/%s is suspended with an installed release and lacks %s=disabled; Flux prune would skip helm uninstall", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, AnnotationFluxPrune)
+			}
+		}
 	}
 	return nil
 }
@@ -2035,6 +2041,9 @@ func (k *KubeFenceClusterClient) ReadFluxStorageInfraConvergence(ctx context.Con
 		}
 		return nil, fmt.Errorf("get Kustomization/%s/%s: %w", fluxNS, ksName, err)
 	}
+	if gitObj.GetDeletionTimestamp() != nil || ksObj.GetDeletionTimestamp() != nil {
+		return &FluxStorageInfraConvergence{}, nil
+	}
 
 	ksSuspended, _, ksSuspErr := unstructured.NestedBool(ksObj.Object, "spec", "suspend")
 	ksGen := ksObj.GetGeneration()
@@ -2056,10 +2065,11 @@ func (k *KubeFenceClusterClient) ReadFluxStorageInfraConvergence(ctx context.Con
 	}
 	gitReadyFound, gitReadyStatus, gitReadyObsGen, gitCondOK := conditionStatusAndObsGen(gitObj.Object, "Ready")
 	gitStalledFound, gitStalledStatus, _, gitStalledOK := conditionStatusAndObsGen(gitObj.Object, "Stalled")
-	if !gitCondOK || !gitStalledOK || !gitReadyFound || gitReadyStatus != "True" || (gitReadyObsGen != 0 && gitReadyObsGen != gitGen) {
+	gitRecFound, gitRecStatus, _, gitRecOK := conditionStatusAndObsGen(gitObj.Object, "Reconciling")
+	if !gitCondOK || !gitStalledOK || !gitRecOK || !gitReadyFound || gitReadyStatus != "True" || (gitReadyObsGen != 0 && gitReadyObsGen != gitGen) {
 		return out, nil
 	}
-	if gitStalledFound && gitStalledStatus == "True" {
+	if (gitStalledFound && gitStalledStatus == "True") || (gitRecFound && gitRecStatus == "True") {
 		return out, nil
 	}
 	rawGitRev, _, revErr := unstructured.NestedString(gitObj.Object, "status", "artifact", "revision")
@@ -2083,7 +2093,7 @@ func (k *KubeFenceClusterClient) ReadFluxStorageInfraConvergence(ctx context.Con
 		return out, nil
 	}
 	ksPrune, hasPrune, pruneErr := unstructured.NestedBool(ksObj.Object, "spec", "prune")
-	if pruneErr != nil || (hasPrune && !ksPrune) {
+	if pruneErr != nil || !hasPrune || !ksPrune {
 		return out, nil
 	}
 	cleanSpecPath := strings.TrimPrefix(path.Clean(strings.TrimSpace(specPath)), "/")
@@ -2093,10 +2103,11 @@ func (k *KubeFenceClusterClient) ReadFluxStorageInfraConvergence(ctx context.Con
 
 	ksReadyFound, ksReadyStatus, ksReadyObsGen, ksReadyOK := conditionStatusAndObsGen(ksObj.Object, "Ready")
 	stalledFound, stalledStatus, _, stalledOK := conditionStatusAndObsGen(ksObj.Object, "Stalled")
-	if !ksReadyOK || !stalledOK || !ksReadyFound || ksReadyStatus != "True" || (ksReadyObsGen != 0 && ksReadyObsGen != ksGen) {
+	ksRecFound, ksRecStatus, _, ksRecOK := conditionStatusAndObsGen(ksObj.Object, "Reconciling")
+	if !ksReadyOK || !stalledOK || !ksRecOK || !ksReadyFound || ksReadyStatus != "True" || (ksReadyObsGen != 0 && ksReadyObsGen != ksGen) {
 		return out, nil
 	}
-	if stalledFound && stalledStatus == "True" {
+	if (stalledFound && stalledStatus == "True") || (ksRecFound && ksRecStatus == "True") {
 		return out, nil
 	}
 
@@ -2240,7 +2251,7 @@ func (k *KubeFenceClusterClient) deleteHelmReleaseConditional(
 	expectedNS := k.fluxNamespaceOrDefault()
 	curRV := strings.TrimSpace(initialRV)
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("delete HelmRelease/%s/%s aborted: %w", spec.Namespace, spec.ID, err)
 		}
