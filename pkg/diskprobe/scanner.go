@@ -98,6 +98,9 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 		model := readTrimmedFile(filepath.Join(devDir, "model"))
 		serial := readTrimmedFile(filepath.Join(devDir, "serial"))
 		wwn := readTrimmedFile(filepath.Join(devDir, "wwid"))
+		if wwn == "" {
+			wwn = readTrimmedFile(filepath.Join(blockDir, "wwid"))
+		}
 
 		var udev map[string]string
 		if majorMinor == "" {
@@ -110,13 +113,17 @@ func (s *HostScanner) Scan(ctx context.Context) ([]*arkv1.NodeDisk, uint64, time
 				udev = map[string]string{}
 			}
 		}
-		if udev["ID_WWN_WITH_EXTENSION"] != "" {
-			wwn = udev["ID_WWN_WITH_EXTENSION"]
-		} else if udev["ID_WWN"] != "" && wwn == "" {
-			wwn = udev["ID_WWN"]
+		if wwn == "" {
+			if udev["ID_WWN_WITH_EXTENSION"] != "" {
+				wwn = udev["ID_WWN_WITH_EXTENSION"]
+			} else if udev["ID_WWN"] != "" {
+				wwn = udev["ID_WWN"]
+			}
 		}
 		if udev["ID_SERIAL_SHORT"] != "" {
 			serial = udev["ID_SERIAL_SHORT"]
+		} else if serial == "" && udev["ID_SCSI_SERIAL"] != "" {
+			serial = udev["ID_SCSI_SERIAL"]
 		}
 		if udev["ID_MODEL"] != "" && model == "" {
 			model = udev["ID_MODEL"]
@@ -264,6 +271,9 @@ func scanSymlinkDir(dir string) (map[string][]string, error) {
 	}
 	prefix := filepath.Base(dir)
 	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
 		target, rErr := os.Readlink(filepath.Join(dir, e.Name()))
 		if rErr != nil {
 			return nil, rErr
@@ -291,6 +301,9 @@ func scanProtectedLabelDevs(devDiskRoot string) (map[string]bool, error) {
 		}
 		for _, e := range entries {
 			if !IsProtectedPartitionLabel(e.Name()) {
+				continue
+			}
+			if e.Type()&os.ModeSymlink == 0 {
 				continue
 			}
 			target, rErr := os.Readlink(filepath.Join(dir, e.Name()))

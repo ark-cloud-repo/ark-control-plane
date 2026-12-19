@@ -44,4 +44,20 @@ func TestParseProbeConfigAndBuildHostScanner(t *testing.T) {
 			t.Fatal("expected error on unknown flag")
 		}
 	})
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"blank mountinfo path", []string{"--mountinfo-path=   "}},
+		{"blank host root", []string{"--host-root=   "}},
+		{"zero interval", []string{"--interval=0s"}},
+		{"positional argument before flag", []string{"extra", "--mountinfo-path=/host/mountinfo"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseProbeConfig(tc.args, "ark-node-01"); err == nil {
+				t.Fatalf("expected error for %s (%v)", tc.name, tc.args)
+			}
+		})
+	}
 }
