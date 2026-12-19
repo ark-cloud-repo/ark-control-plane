@@ -4380,6 +4380,18 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 					fc.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "deleted-sc", Phase: corev1.ClaimBound}}
 				},
 			},
+			{
+				name: "bound-pvc-missing-sc-mismatched-provisioner",
+				setupFC: func(fc *fakeFenceClient) {
+					fc.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "deleted-sc", Provisioner: "driver.longhorn.io", Phase: corev1.ClaimBound}}
+				},
+			},
+			{
+				name: "terminating-pvc-missing-sc-mismatched-provisioner",
+				setupFC: func(fc *fakeFenceClient) {
+					fc.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "deleted-sc", Provisioner: "driver.longhorn.io", Phase: corev1.ClaimPending, Terminating: true}}
+				},
+			},
 		}
 		for _, tc := range cases {
 			eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
@@ -4408,12 +4420,19 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			setFluxRevs(t, dyn, rev.Id, rev.Id, rev.Id)
+			headBefore, _ := eng.HeadRevision()
 
 			if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{BackendId: "csi-driver-nfs", Enabled: false}); err == nil {
 				t.Fatalf("case %s: expected disable error", tc.name)
 			}
+			if headAfter, _ := eng.HeadRevision(); headAfter != headBefore {
+				t.Fatalf("case %s: disable must not commit Git deletion", tc.name)
+			}
 			if err := mgr.EnsureStorageInfraSeed(ctx); err == nil {
 				t.Fatalf("case %s: expected legacy prune error", tc.name)
+			}
+			if headAfter, _ := eng.HeadRevision(); headAfter != headBefore {
+				t.Fatalf("case %s: legacy prune must not commit Git deletion", tc.name)
 			}
 			files, _ := eng.CurrentTreeFiles()
 			if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {

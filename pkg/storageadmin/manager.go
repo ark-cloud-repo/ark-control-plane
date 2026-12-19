@@ -3280,14 +3280,11 @@ func (m *Manager) findPVCClaimingBackend(
 			}
 			continue
 		}
-		if strings.TrimSpace(pvc.Provisioner) != "" {
-			continue
+		if pvc.Phase == corev1.ClaimBound || pvc.Phase == corev1.ClaimLost || pvc.Terminating {
+			return nil, fmt.Errorf("cannot verify provisioner for active PVC %s/%s referencing missing StorageClass %q", pvc.Namespace, pvc.Name, scName)
 		}
 		if strings.Contains(scName, spec.ID) {
 			return pvc, nil
-		}
-		if pvc.Phase == corev1.ClaimBound || pvc.Phase == corev1.ClaimLost || pvc.Terminating {
-			return nil, fmt.Errorf("cannot verify provisioner for active PVC %s/%s referencing missing StorageClass %q", pvc.Namespace, pvc.Name, scName)
 		}
 	}
 	return nil, nil
