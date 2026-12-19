@@ -484,7 +484,7 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			ResourceVersion: "1",
 			Provisioner:     "nfs.csi.k8s.io",
 			Labels:          map[string]string{LabelManagedByArk: "true"},
-			Annotations:     map[string]string{AnnotationStorageBackend: "csi-driver-nfs"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "csi-driver-nfs", AnnotationFluxPrune: "disabled"},
 		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()
@@ -566,7 +566,7 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			ResourceVersion: "1",
 			Provisioner:     "driver.longhorn.io",
 			Labels:          map[string]string{LabelManagedByArk: "true"},
-			Annotations:     map[string]string{AnnotationStorageBackend: "longhorn"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "longhorn", AnnotationFluxPrune: "disabled"},
 		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()
@@ -588,7 +588,7 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 			ResourceVersion: "1",
 			Provisioner:     "rook-ceph.rbd.csi.ceph.com",
 			Labels:          map[string]string{LabelManagedByArk: "true"},
-			Annotations:     map[string]string{AnnotationStorageBackend: "rook-ceph"},
+			Annotations:     map[string]string{AnnotationStorageBackend: "rook-ceph", AnnotationFluxPrune: "disabled"},
 		}
 		fc.mu.Unlock()
 		rec.ReconcileInfra()

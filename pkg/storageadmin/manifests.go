@@ -740,10 +740,26 @@ func isLegacyDrainingPoolYAML(poolName string, raw []byte) bool {
 	if fmt.Sprint(anns[AnnotationStorageDraining]) != "true" {
 		return false
 	}
-	if fmt.Sprint(anns["storageclass.kubernetes.io/is-default-class"]) == "true" {
+	if fmt.Sprint(anns["storageclass.kubernetes.io/is-default-class"]) == "true" ||
+		fmt.Sprint(anns["storageclass.beta.kubernetes.io/is-default-class"]) == "true" {
 		return false
 	}
 	return true
+}
+
+func equalLegacyDrainingPoolYAML(poolName string, legacyRaw, drainingRaw []byte) bool {
+	if !isLegacyDrainingPoolYAML(poolName, legacyRaw) || !isLegacyDrainingPoolYAML(poolName, drainingRaw) {
+		return false
+	}
+	legacyDocs, ok := decodeExactYAMLDocsNoComments(legacyRaw, 1)
+	if !ok {
+		return false
+	}
+	drainingDocs, ok := decodeExactYAMLDocsNoComments(drainingRaw, 1)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(legacyDocs[0], drainingDocs[0])
 }
 
 func RenderISCSISecretData(poolName string, cfg *arkv1.IscsiPoolConfig) (string, map[string][]byte, error) {
