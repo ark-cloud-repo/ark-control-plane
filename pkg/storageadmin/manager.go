@@ -1662,6 +1662,18 @@ func (m *Manager) validateProvisionPoolInTreeLocked(
 	return false, parsedPoolDoc{}, nil
 }
 
+func (m *Manager) nodeTalosVersion(nodeName string) string {
+	if m == nil || m.store == nil {
+		return ""
+	}
+	for _, n := range m.store.ListNodes() {
+		if n != nil && n.Name == nodeName {
+			return n.TalosVersion
+		}
+	}
+	return ""
+}
+
 func (m *Manager) ProvisionNodeDisk(
 	ctx context.Context,
 	actor, sourceIP string,
@@ -1762,7 +1774,8 @@ func (m *Manager) ProvisionNodeDisk(
 	var guidedYAML, guidedCmd string
 	claimPhase := arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_PROVISIONING
 	mountPath := ""
-	autoTalos := isTalosTarget && m.talosClient != nil && m.talosClient.Configured()
+	uvSupported := IsTalosUserVolumeSupported(m.nodeTalosVersion(nodeName))
+	autoTalos := isTalosTarget && uvSupported && m.talosClient != nil && m.talosClient.Configured()
 
 	if isTalosTarget && !autoTalos {
 		claimPhase = arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT
@@ -1958,7 +1971,13 @@ func (m *Manager) ProvisionNodeDisk(
 					if uErr := ValidateTalosSelectorUniqueness(freshDisk, freshList); uErr != nil {
 						return nil, uErr
 					}
-					yamlText, cmd, mp, rErr := RenderTalosUserVolumePatch(nodeName, baseline.StableID, baseline.SizeBytes, baseline.WWN, baseline.Serial)
+					var yamlText, cmd, mp string
+					var rErr error
+					if uvSupported {
+						yamlText, cmd, mp, rErr = RenderTalosUserVolumePatch(nodeName, baseline.StableID, baseline.SizeBytes, baseline.WWN, baseline.Serial)
+					} else {
+						yamlText, cmd, mp, rErr = RenderTalosV19MachineDiskPatch(nodeName, baseline.StableID, baseline.SizeBytes)
+					}
 					if rErr != nil {
 						return nil, rErr
 					}

@@ -3080,6 +3080,67 @@ func TestC2A2ProvisionNodeDiskPreservesInitialBaselineAndRejectsZeroSize(t *test
 			t.Fatalf("expected 0 fences left behind, got %d", len(fc.fences))
 		}
 	})
+
+	t.Run("Talos v1.9.5 forces staged machine.disks guided patch even when talosClient configured", func(t *testing.T) {
+		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+		store := cache.NewStore(true)
+		store.UpsertNode(&arkv1.Node{
+			Name:         "ark-lab-01",
+			InternalIp:   "192.168.200.72",
+			TalosVersion: "Talos (v1.9.5)",
+			Ready:        true,
+		})
+		fc := newFakeFenceClient()
+		fc.autoCreateLiveSCOnList = true
+		fc.tokenPodByToken["tok-lab"] = VerifiedProbePod{PodName: "p1", PodUID: "pod-lab", PodIP: "10.244.0.12", NodeName: "ark-lab-01"}
+		disk10 := &arkv1.NodeDisk{
+			NodeName: "ark-lab-01", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Wwn: origDisk().Wwn, Serial: origDisk().Serial, SizeBytes: diskSize,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW,
+		}
+		osLab := &arkv1.NodeDisk{
+			NodeName: "ark-lab-01", DevPath: "/dev/sda", SizeBytes: diskSize,
+			Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED,
+		}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"ark-lab-01": {osLab, disk10}}}
+		talos := &fakeTalosClient{configured: true}
+		mgr := NewManager(ManagerOptions{
+			Store: store, Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: talos,
+			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ReportNodeDisks(ctx, "tok-lab", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "ark-lab-01", ReportGeneration: 1, ObservedAt: nowTS, Disks: []*arkv1.NodeDisk{osLab, disk10},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "ark-lab-01", DevPath: "/dev/sdb", StableId: origDisk().StableId,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH, PoolName: "local-path", ExpectedSizeBytes: diskSize,
+		})
+		if err != nil {
+			t.Fatalf("ProvisionNodeDisk v1.9.5: %v", err)
+		}
+		if len(talos.applied) != 0 {
+			t.Fatalf("expected 0 ApplyConfigurationNoReboot calls on Talos v1.9.5, got %v", talos.applied)
+		}
+		if resp.TalosPatchApplied {
+			t.Fatal("expected TalosPatchApplied=false on Talos v1.9.5")
+		}
+		if resp.Disk.ClaimPhase != arkv1.DiskClaimPhase_DISK_CLAIM_PHASE_AWAITING_TALOS_MOUNT {
+			t.Fatalf("expected AWAITING_TALOS_MOUNT, got %v", resp.Disk.ClaimPhase)
+		}
+		if !strings.Contains(resp.GuidedTalosPatchYaml, "disks:") ||
+			!strings.Contains(resp.GuidedTalosPatchYaml, origDisk().StableId) ||
+			strings.Contains(resp.GuidedTalosPatchYaml, "UserVolumeConfig") {
+			t.Fatalf("unexpected v1.9.5 guided patch:\n%s", resp.GuidedTalosPatchYaml)
+		}
+		if !strings.Contains(resp.GuidedTalosctlCommand, "--mode=staged") {
+			t.Fatalf("expected --mode=staged in guided command, got %q", resp.GuidedTalosctlCommand)
+		}
+	})
 }
 
 func TestC2A2DeletePoolLiveStorageClassGuards(t *testing.T) {

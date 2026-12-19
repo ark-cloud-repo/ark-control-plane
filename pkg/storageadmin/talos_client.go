@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/http2"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -36,6 +38,137 @@ const (
 )
 
 var ErrTalosConfigConflict = errors.New("talos machine config conflict")
+
+var talosByteSizeMultipliers = map[string]uint64{
+	"":    1,
+	"b":   1,
+	"k":   1000,
+	"kb":  1000,
+	"ki":  1 << 10,
+	"kib": 1 << 10,
+	"m":   1000 * 1000,
+	"mb":  1000 * 1000,
+	"mi":  1 << 20,
+	"mib": 1 << 20,
+	"g":   1000 * 1000 * 1000,
+	"gb":  1000 * 1000 * 1000,
+	"gi":  1 << 30,
+	"gib": 1 << 30,
+	"t":   1000 * 1000 * 1000 * 1000,
+	"tb":  1000 * 1000 * 1000 * 1000,
+	"ti":  1 << 40,
+	"tib": 1 << 40,
+	"p":   1000 * 1000 * 1000 * 1000 * 1000,
+	"pb":  1000 * 1000 * 1000 * 1000 * 1000,
+	"pi":  1 << 50,
+	"pib": 1 << 50,
+	"e":   1000 * 1000 * 1000 * 1000 * 1000 * 1000,
+	"eb":  1000 * 1000 * 1000 * 1000 * 1000 * 1000,
+	"ei":  1 << 60,
+	"eib": 1 << 60,
+}
+
+func parseTalosByteSize(s string) (uint64, error) {
+	lastDigit := len(s)
+	hasComma := false
+	for i, r := range s {
+		if !(unicode.IsDigit(r) || r == '.' || r == ',') {
+			lastDigit = i
+			break
+		}
+		if r == ',' {
+			hasComma = true
+		}
+	}
+	num := s[:lastDigit]
+	if hasComma {
+		num = strings.ReplaceAll(num, ",", "")
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", s)
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[lastDigit:]))
+	mult, ok := talosByteSizeMultipliers[unit]
+	if !ok {
+		return 0, fmt.Errorf("unhandled size name: %v", unit)
+	}
+	f *= float64(mult)
+	if math.IsInf(f, 0) || f >= math.MaxUint64 {
+		return 0, fmt.Errorf("too large: %v", s)
+	}
+	return uint64(f), nil
+}
+
+func parseOptionalTalosByteSize(prov map[string]any, key string) (bool, uint64, error) {
+	raw, exists := prov[key]
+	if !exists || raw == nil {
+		return false, 0, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return false, 0, nil
+		}
+		parsed, err := parseTalosByteSize(v)
+		if err != nil {
+			return false, 0, err
+		}
+		return true, parsed, nil
+	case int:
+		if v < 0 {
+			return false, 0, fmt.Errorf("negative %s: %d", key, v)
+		}
+		return true, uint64(v), nil
+	case int64:
+		if v < 0 {
+			return false, 0, fmt.Errorf("negative %s: %d", key, v)
+		}
+		return true, uint64(v), nil
+	case uint:
+		return true, uint64(v), nil
+	case uint64:
+		return true, v, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= math.MaxUint64 {
+			return false, 0, fmt.Errorf("invalid %s: %v", key, v)
+		}
+		return true, uint64(v), nil
+	default:
+		return false, 0, fmt.Errorf("unsupported %s type %T", key, raw)
+	}
+}
+
+func validateExistingUserVolumeProvisioningSize(existing map[string]any, name string) error {
+	prov, ok := existing["provisioning"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("%w: UserVolumeConfig %s missing provisioning block", ErrTalosConfigConflict, name)
+	}
+	hasMin, minVal, err := parseOptionalTalosByteSize(prov, "minSize")
+	if err != nil {
+		return fmt.Errorf("%w: UserVolumeConfig %s invalid minSize: %v", ErrTalosConfigConflict, name, err)
+	}
+	hasMax, maxVal, err := parseOptionalTalosByteSize(prov, "maxSize")
+	if err != nil {
+		return fmt.Errorf("%w: UserVolumeConfig %s invalid maxSize: %v", ErrTalosConfigConflict, name, err)
+	}
+	if hasMin && minVal == 0 {
+		return fmt.Errorf("%w: UserVolumeConfig %s minSize must be positive", ErrTalosConfigConflict, name)
+	}
+	if hasMax && maxVal == 0 {
+		return fmt.Errorf("%w: UserVolumeConfig %s maxSize must be positive", ErrTalosConfigConflict, name)
+	}
+	if !hasMin && !hasMax {
+		return fmt.Errorf("%w: UserVolumeConfig %s requires minSize or maxSize", ErrTalosConfigConflict, name)
+	}
+	if hasMin && hasMax && minVal > maxVal {
+		return fmt.Errorf("%w: UserVolumeConfig %s minSize exceeds maxSize", ErrTalosConfigConflict, name)
+	}
+	return nil
+}
 
 type InClusterTalosClientOptions struct {
 	ConfigPath     string
@@ -631,10 +764,13 @@ func upsertExtraTalosDoc(docs []map[string]any, incoming map[string]any) ([]map[
 				if eSel == "" || pSel == "" || eSel != pSel {
 					return nil, fmt.Errorf("%w: UserVolumeConfig %s diskSelector.match mismatch", ErrTalosConfigConflict, trimmedName)
 				}
-				eFS := strings.TrimSpace(nestedMapString(existing, "provisioning", "filesystem", "type"))
-				pFS := strings.TrimSpace(nestedMapString(incoming, "provisioning", "filesystem", "type"))
+				eFS := strings.TrimSpace(nestedMapString(existing, "filesystem", "type"))
+				pFS := strings.TrimSpace(nestedMapString(incoming, "filesystem", "type"))
 				if eFS == "" || pFS == "" || eFS != pFS {
 					return nil, fmt.Errorf("%w: UserVolumeConfig %s filesystem.type mismatch (%q vs %q)", ErrTalosConfigConflict, trimmedName, eFS, pFS)
+				}
+				if err := validateExistingUserVolumeProvisioningSize(existing, trimmedName); err != nil {
+					return nil, err
 				}
 			}
 			if err := verifyDocCompatible(existing, incoming, trimmedKind+"/"+trimmedName); err != nil {
@@ -677,12 +813,16 @@ func verifyDocCompatible(existing, incoming map[string]any, prefix string) error
 			}
 			continue
 		}
-		if strings.HasSuffix(fullKey, ".provisioning.diskSelector.match") || strings.HasSuffix(fullKey, ".provisioning.filesystem.type") {
+		if strings.HasSuffix(fullKey, ".provisioning.diskSelector.match") || strings.HasSuffix(fullKey, ".filesystem.type") {
 			eStr, eOK := ev.(string)
 			iStr, iOK := iv.(string)
 			if eOK && iOK && strings.TrimSpace(eStr) == strings.TrimSpace(iStr) {
 				continue
 			}
+		}
+		if strings.HasPrefix(strings.ToLower(fullKey), "uservolumeconfig/") &&
+			(strings.HasSuffix(fullKey, ".provisioning.minSize") || strings.HasSuffix(fullKey, ".provisioning.maxSize")) {
+			continue
 		}
 		if !reflect.DeepEqual(ev, iv) {
 			return fmt.Errorf("%w: field %s conflicts with existing value", ErrTalosConfigConflict, fullKey)
@@ -771,7 +911,6 @@ func mergeKernelModules(base, patch []any) ([]any, error) {
 					return nil, err
 				}
 				matched = true
-				break
 			}
 		}
 		if !matched && !sliceContainsEqual(out, item) {
@@ -894,7 +1033,6 @@ func mergeExtraMounts(base, patch []any) ([]any, error) {
 					}
 				}
 				matched = true
-				break
 			}
 		}
 		if !matched && !sliceContainsEqual(out, item) {
