@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -44,6 +45,9 @@ func parseProbeConfig(args []string, envNodeName string) (probeConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return probeConfig{}, err
 	}
+	if fs.NArg() > 0 {
+		return probeConfig{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	cfg := probeConfig{
 		nodeName:        strings.TrimSpace(*nodeName),
 		controlPlaneURL: strings.TrimSpace(*controlPlaneURL),
@@ -56,6 +60,13 @@ func parseProbeConfig(args []string, envNodeName string) (probeConfig, error) {
 	}
 	if cfg.nodeName == "" {
 		return probeConfig{}, errors.New("--node-name or ARK_NODE_NAME is required")
+	}
+	if cfg.controlPlaneURL == "" || cfg.tokenFile == "" || cfg.caFile == "" ||
+		cfg.listenAddr == "" || cfg.hostRoot == "" || cfg.mountinfoPath == "" {
+		return probeConfig{}, errors.New("probe configuration path and address flags must be non-empty")
+	}
+	if cfg.interval <= 0 {
+		return probeConfig{}, errors.New("--interval must be positive")
 	}
 	return cfg, nil
 }

@@ -768,3 +768,220 @@ func TestHostScannerStandaloneHostMountinfoDynamicDetection(t *testing.T) {
 		t.Fatalf("expected /dev/sdb MOUNTED_ARK at /var/mnt/ark-59f851b2, got %+v", sdbAfter)
 	}
 }
+
+func TestHostScannerTalosV195VM2072Layout(t *testing.T) {
+	setupBase := func(t *testing.T) string {
+		t.Helper()
+		hostRoot := filepath.Join(t.TempDir(), "host")
+		dirs := []string{
+			filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "queue"),
+			filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "queue"),
+			filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
+			filepath.Join(hostRoot, "udev"),
+			filepath.Join(hostRoot, "dev-disk", "by-id"),
+			filepath.Join(hostRoot, "dev-disk", "by-path", "pci-0000:0a:01.0-scsi-0:0:0:0-part", "by-label"),
+			filepath.Join(hostRoot, "dev-disk", "by-path", "pci-0000:0a:01.0-scsi-0:0:0:0-part", "by-partlabel"),
+			filepath.Join(hostRoot, "dev-disk", "by-path", "pci-0000:0a:01.0-scsi-0:0:0:0-part", "by-partnum"),
+			filepath.Join(hostRoot, "dev-disk", "by-path", "pci-0000:0a:01.0-scsi-0:0:0:0-part", "by-partuuid"),
+			filepath.Join(hostRoot, "dev-disk", "by-path", "pci-0000:0a:01.0-scsi-0:0:0:0-part", "by-uuid"),
+			filepath.Join(hostRoot, "dev-disk", "by-partlabel"),
+			filepath.Join(hostRoot, "dev-disk", "by-label", "BOOT"),
+		}
+		for i := 1; i <= 7; i++ {
+			dirs = append(dirs, filepath.Join(hostRoot, "sys", "block", "sda", "sda"+string(rune('0'+i))))
+		}
+		for _, d := range dirs {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF := func(p, content string) {
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "queue", "rotational"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "device", "model"), "QEMU HARDDISK   \n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sda", "device", "wwid"), "\n")
+		for i := 1; i <= 7; i++ {
+			part := "sda" + string(rune('0'+i))
+			writeF(filepath.Join(hostRoot, "sys", "block", "sda", part, "partition"), string(rune('0'+i))+"\n")
+			writeF(filepath.Join(hostRoot, "sys", "block", "sda", part, "dev"), "8:"+string(rune('0'+i))+"\n")
+		}
+		writeF(filepath.Join(hostRoot, "udev", "b8:0"), strings.Join([]string{
+			"S:disk/by-path/pci-0000:0a:01.0-scsi-0:0:0:0",
+			"S:disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0",
+			"E:ID_SCSI=1",
+			"E:ID_MODEL=QEMU_HARDDISK",
+			"E:ID_SERIAL=0QEMU_QEMU_HARDDISK_drive-scsi0",
+			"E:ID_SERIAL_SHORT=drive-scsi0",
+			"E:ID_BUS=scsi",
+		}, "\n")+"\n")
+
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), "8:16\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "20971520\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "queue", "rotational"), "0\n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "device", "model"), "QEMU HARDDISK   \n")
+		writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "device", "wwid"), "naa.5000c500a1b2c3d4\n")
+		writeF(filepath.Join(hostRoot, "udev", "b8:16"), strings.Join([]string{
+			"S:disk/by-id/wwn-0x5000c500a1b2c3d4",
+			"S:disk/by-id/scsi-35000c500a1b2c3d4",
+			"S:disk/by-path/pci-0000:0a:02.0-scsi-0:0:0:1",
+			"E:ID_SCSI=1",
+			"E:ID_MODEL=QEMU_HARDDISK",
+			"E:ID_SERIAL=35000c500a1b2c3d4",
+			"E:ID_SERIAL_SHORT=5000c500a1b2c3d4",
+			"E:ID_WWN=0x5000c500a1b2c3d4",
+			"E:ID_WWN_WITH_EXTENSION=0x5000c500a1b2c3d4",
+			"E:ID_SCSI_SERIAL=ARKLABHCI01",
+			"E:ID_BUS=scsi",
+		}, "\n")+"\n")
+
+		for name, target := range map[string]string{
+			"scsi-0QEMU_QEMU_HARDDISK_drive-scsi0": "../../sda",
+			"scsi-35000c500a1b2c3d4":               "../../sdb",
+			"wwn-0x5000c500a1b2c3d4":               "../../sdb",
+		} {
+			if err := os.Symlink(target, filepath.Join(hostRoot, "dev-disk", "by-id", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, target := range map[string]string{
+			"pci-0000:0a:01.0-scsi-0:0:0:0": "../../sda",
+			"pci-0000:0a:02.0-scsi-0:0:0:1": "../../sdb",
+		} {
+			if err := os.Symlink(target, filepath.Join(hostRoot, "dev-disk", "by-path", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, target := range map[string]string{
+			"EFI":       "../../sda1",
+			"BIOS":      "../../sda2",
+			"BOOT":      "../../sda3",
+			"META":      "../../sda4",
+			"STATE":     "../../sda5",
+			"EPHEMERAL": "../../sda6",
+			"CIDATA":    "../../sda7",
+		} {
+			if err := os.Symlink(target, filepath.Join(hostRoot, "dev-disk", "by-partlabel", name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(hostRoot, "mountinfo"), strings.Join([]string{
+			"61 37 8:5 / /system/state rw,relatime shared:26 - xfs /dev/sda5 rw",
+			"80 48 8:6 / /var rw,relatime shared:27 - xfs /dev/sda6 rw",
+		}, "\n")+"\n")
+		return hostRoot
+	}
+
+	findDisk := func(t *testing.T, disks []*arkv1.NodeDisk, devPath string) *arkv1.NodeDisk {
+		t.Helper()
+		for _, d := range disks {
+			if d.DevPath == devPath {
+				return d
+			}
+		}
+		t.Fatalf("disk %s missing", devPath)
+		return nil
+	}
+
+	t.Run("exact VM 2072 layout skips by-path and by-label directories and preserves sysfs wwid", func(t *testing.T) {
+		hostRoot := setupBase(t)
+		scanner := &HostScanner{
+			HostRoot:      hostRoot,
+			MountinfoPath: filepath.Join(hostRoot, "mountinfo"),
+			NodeName:      "ark-lab-01",
+		}
+		disks, _, _, err := scanner.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		sda := findDisk(t, disks, "/dev/sda")
+		if sda.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED {
+			t.Fatalf("expected sda OS_PROTECTED, got %+v", sda)
+		}
+		sdb := findDisk(t, disks, "/dev/sdb")
+		if sdb.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW ||
+			sdb.StableId != "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4" ||
+			sdb.Wwn != "naa.5000c500a1b2c3d4" ||
+			sdb.SizeBytes != 10737418240 ||
+			sdb.BusPath != "pci-0000:0a:02.0-scsi-0:0:0:1" {
+			t.Fatalf("unexpected sdb result: %+v", sdb)
+		}
+	})
+
+	t.Run("block wwid fallback preserved over udev ID_WWN_WITH_EXTENSION", func(t *testing.T) {
+		hostRoot := setupBase(t)
+		if err := os.Remove(filepath.Join(hostRoot, "sys", "block", "sdb", "device", "wwid")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostRoot, "sys", "block", "sdb", "wwid"), []byte("eui.0025388901001234\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scanner := &HostScanner{
+			HostRoot:      hostRoot,
+			MountinfoPath: filepath.Join(hostRoot, "mountinfo"),
+			NodeName:      "ark-lab-01",
+		}
+		disks, _, _, err := scanner.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		sdb := findDisk(t, disks, "/dev/sdb")
+		if sdb.Wwn != "eui.0025388901001234" {
+			t.Fatalf("expected blockDir/wwid preserved, got %q", sdb.Wwn)
+		}
+	})
+
+	t.Run("zero-filled sysfs wwid is not masked by valid udev wwn", func(t *testing.T) {
+		hostRoot := setupBase(t)
+		if err := os.WriteFile(filepath.Join(hostRoot, "sys", "block", "sdb", "device", "wwid"), []byte("naa.0000000000000000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scanner := &HostScanner{
+			HostRoot:      hostRoot,
+			MountinfoPath: filepath.Join(hostRoot, "mountinfo"),
+			NodeName:      "ark-lab-01",
+		}
+		disks, _, _, err := scanner.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		sdb := findDisk(t, disks, "/dev/sdb")
+		if sdb.Wwn != "naa.0000000000000000" || sdb.StableId != "" {
+			t.Fatalf("zero-filled sysfs wwid must remain unmasked and clear stable_id: %+v", sdb)
+		}
+	})
+
+	t.Run("ID_SCSI_SERIAL fallback when device serial and ID_SERIAL_SHORT are absent", func(t *testing.T) {
+		hostRoot := setupBase(t)
+		if err := os.WriteFile(filepath.Join(hostRoot, "udev", "b8:16"), []byte(strings.Join([]string{
+			"S:disk/by-id/wwn-0x5000c500a1b2c3d4",
+			"E:ID_WWN_WITH_EXTENSION=0x5000c500a1b2c3d4",
+			"E:ID_SCSI_SERIAL=ARKLABHCI01",
+			"E:ID_BUS=scsi",
+		}, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scanner := &HostScanner{
+			HostRoot:      hostRoot,
+			MountinfoPath: filepath.Join(hostRoot, "mountinfo"),
+			NodeName:      "ark-lab-01",
+		}
+		disks, _, _, err := scanner.Scan(context.Background())
+		if err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		sdb := findDisk(t, disks, "/dev/sdb")
+		if sdb.Serial != "ARKLABHCI01" {
+			t.Fatalf("expected ID_SCSI_SERIAL fallback ARKLABHCI01, got %q", sdb.Serial)
+		}
+	})
+}
