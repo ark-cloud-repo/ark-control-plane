@@ -1817,7 +1817,8 @@ func classifySuspendedHelmRelease(u *unstructured.Unstructured) (suspendedHelmRe
 	}
 
 	lowerStatus := strings.ToLower(strings.TrimSpace(latestStatus))
-	if lowerStatus == "uninstalled" || strings.TrimSpace(latestDeleted) != "" {
+	hasDeletedTimestamp := strings.TrimSpace(latestDeleted) != ""
+	if lowerStatus == "uninstalled" {
 		if failures == 0 &&
 			installFailures == 0 &&
 			upgradeFailures == 0 &&
@@ -1827,6 +1828,9 @@ func classifySuspendedHelmRelease(u *unstructured.Unstructured) (suspendedHelmRe
 			return suspendedHelmReleaseNeverInstalled, ""
 		}
 		return suspendedHelmReleaseAmbiguous, "uninstalled history conflicts with failure or active conditions"
+	}
+	if hasDeletedTimestamp {
+		return suspendedHelmReleaseAmbiguous, fmt.Sprintf("non-uninstalled history status %q has deleted timestamp", latestStatus)
 	}
 	if lowerStatus == "deployed" || lowerStatus == "superseded" {
 		if strings.TrimSpace(storageNS) != "" &&
@@ -1926,6 +1930,9 @@ func (k *KubeFenceClusterClient) RestoreHelmReleaseAfterCommitFailure(ctx contex
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("restore HelmRelease/%s/%s aborted: %w", receipt.Spec.Namespace, receipt.Spec.ID, err)
+		}
 		u, err := k.dyn.Resource(helmReleaseGVR).Namespace(receipt.Spec.Namespace).Get(ctx, receipt.Spec.ID, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {

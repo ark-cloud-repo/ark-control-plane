@@ -304,13 +304,17 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 			m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix, StorageClustersPrefix})
 		}
 	}
+	var repairErrs []error
 	if err := m.repairMalformedTombstonesLocked(ctx); err != nil {
-		return err
+		repairErrs = append(repairErrs, err)
 	}
 	if err := m.repairSuspendedBackendsLocked(ctx); err != nil {
-		return err
+		repairErrs = append(repairErrs, err)
 	}
-	return m.reconcileOrphanCreateFencesLocked(ctx)
+	if err := m.reconcileOrphanCreateFencesLocked(ctx); err != nil {
+		repairErrs = append(repairErrs, err)
+	}
+	return errors.Join(repairErrs...)
 }
 
 func malformedTombstonePaths(files map[string][]byte) []string {
@@ -353,6 +357,28 @@ func backendHasStateGitRefs(files map[string][]byte, id string) bool {
 		}
 	}
 	return false
+}
+
+const helmReleaseRollbackTimeout = 5 * time.Second
+
+func restorePreparedHelmReleases(ctx context.Context, prep HelmReleaseUninstallPreparer, receipts []*HelmReleaseUninstallReceipt) []error {
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	var errs []error
+	for i := len(receipts) - 1; i >= 0; i-- {
+		if receipts[i] == nil {
+			continue
+		}
+		rbCtx, rbCancel := context.WithTimeout(baseCtx, helmReleaseRollbackTimeout)
+		rbErr := prep.RestoreHelmReleaseAfterCommitFailure(rbCtx, receipts[i])
+		rbCancel()
+		if rbErr != nil {
+			errs = append(errs, rbErr)
+		}
+	}
+	return errs
 }
 
 func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
@@ -461,12 +487,7 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 	}
 	if err != nil {
 		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && len(preparedReceipts) > 0 {
-			errs := []error{err}
-			for i := len(preparedReceipts) - 1; i >= 0; i-- {
-				if rbErr := prep.RestoreHelmReleaseAfterCommitFailure(ctx, preparedReceipts[i]); rbErr != nil {
-					errs = append(errs, rbErr)
-				}
-			}
+			errs := append([]error{err}, restorePreparedHelmReleases(ctx, prep, preparedReceipts)...)
 			return errors.Join(errs...)
 		}
 		return err
@@ -963,8 +984,8 @@ func (m *Manager) SetStorageBackendEnabled(
 	}
 	if err != nil {
 		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && preparedReceipt != nil {
-			if rbErr := prep.RestoreHelmReleaseAfterCommitFailure(ctx, preparedReceipt); rbErr != nil {
-				return nil, errors.Join(err, rbErr)
+			if rbErrs := restorePreparedHelmReleases(ctx, prep, []*HelmReleaseUninstallReceipt{preparedReceipt}); len(rbErrs) > 0 {
+				return nil, errors.Join(append([]error{err}, rbErrs...)...)
 			}
 		}
 		return nil, err

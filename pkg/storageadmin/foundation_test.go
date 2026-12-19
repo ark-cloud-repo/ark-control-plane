@@ -1206,6 +1206,25 @@ func TestPrepareHelmReleaseForUninstall(t *testing.T) {
 				"history":          []any{map[string]any{"version": float64(1), "status": "deployed"}},
 			},
 		},
+		{
+			name: "uninstalling-with-deleted-timestamp",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
+		{
+			name: "deployed-with-deleted-timestamp",
+			status: map[string]any{
+				"storageNamespace": "csi-nfs",
+				"history":          []any{map[string]any{"version": int64(1), "status": "deployed", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
+		{
+			name: "empty-status-with-deleted-timestamp",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
 	}
 	for _, tc := range ambiguousCases {
 		ambDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
@@ -1295,6 +1314,12 @@ func TestPrepareHelmReleaseForUninstall(t *testing.T) {
 	}
 	if susp, _, _ := unstructured.NestedBool(staleObj.Object, "spec", "suspend"); !susp {
 		t.Fatal("stale RV failure must leave spec.suspend=true intact")
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := client.RestoreHelmReleaseAfterCommitFailure(canceledCtx, nfsReceipt); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on cancelled rollback ctx, got %v", err)
 	}
 }
 

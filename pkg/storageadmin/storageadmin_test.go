@@ -4076,6 +4076,14 @@ func TestBackendUninstallRollbackAndAmbiguousHold(t *testing.T) {
 		wantErr error
 	}{
 		{name: "ambiguous-storageNamespace-only", status: map[string]any{"storageNamespace": nfsSpec.Namespace}, managed: true, wantErr: ErrHelmReleaseStateAmbiguous},
+		{
+			name: "uninstalling-with-deleted-timestamp",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+			managed: true,
+			wantErr: ErrHelmReleaseStateAmbiguous,
+		},
 		{name: "external-unmanaged", status: deployedStatus, managed: false, wantErr: ErrHelmReleaseNotArkManaged},
 	}
 	for _, tc := range holdCases {
@@ -4095,4 +4103,299 @@ func TestBackendUninstallRollbackAndAmbiguousHold(t *testing.T) {
 			t.Fatalf("%s: expected 0 commits and 0 patches, headChanged=%v patches=%d", tc.name, headBefore != headAfter, *patches)
 		}
 	}
+}
+
+type cancelAwarePrepareFenceClient struct {
+	*realPrepareFenceClient
+	onPrepare func(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error)
+	onRestore func(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error
+}
+
+func (c *cancelAwarePrepareFenceClient) PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+	if c.onPrepare != nil {
+		return c.onPrepare(ctx, spec)
+	}
+	return c.realPrepareFenceClient.PrepareHelmReleaseForUninstall(ctx, spec)
+}
+
+func (c *cancelAwarePrepareFenceClient) RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
+	if c.onRestore != nil {
+		return c.onRestore(ctx, receipt)
+	}
+	return c.realPrepareFenceClient.RestoreHelmReleaseAfterCommitFailure(ctx, receipt)
+}
+
+func TestRepairRollbackUsesDetachedTimeoutAndRunsOrphanFenceCleanup(t *testing.T) {
+	nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+	iscsiSpec, _ := BackendSpecByID("democratic-csi")
+	legacyNFS, err := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyISCSI, err := renderLegacySuspendedHelmReleaseYAML(iscsiSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	newHR := func(spec BackendSpec, rv, uid string, status map[string]any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "helm.toolkit.fluxcd.io/v2",
+				"kind":       "HelmRelease",
+				"metadata": map[string]any{
+					"name":            spec.ID,
+					"namespace":       spec.Namespace,
+					"resourceVersion": rv,
+					"uid":             uid,
+					"labels":          map[string]any{LabelManagedByArk: "true"},
+					"annotations":     map[string]any{AnnotationFluxPrune: "disabled"},
+				},
+				"spec": map[string]any{
+					"suspend": true,
+					"chart": map[string]any{
+						"spec": map[string]any{
+							"chart":   spec.ChartName,
+							"version": spec.ChartVer,
+							"sourceRef": map[string]any{
+								"kind":      "HelmRepository",
+								"name":      spec.RepoName,
+								"namespace": "flux-system",
+							},
+						},
+					},
+				},
+				"status": status,
+			},
+		}
+	}
+	deployedStatusFor := func(ns string) map[string]any {
+		return map[string]any{
+			"storageNamespace": ns,
+			"history":          []any{map[string]any{"version": int64(1), "status": "deployed"}},
+			"conditions": []any{
+				map[string]any{"type": "Released", "status": "True", "reason": "InstallSucceeded"},
+			},
+		}
+	}
+
+	assertDetachedBounded := func(t *testing.T, rbCtx context.Context) {
+		t.Helper()
+		if err := rbCtx.Err(); err != nil {
+			t.Fatalf("expected detached rollback context to be active, got err=%v", err)
+		}
+		deadline, ok := rbCtx.Deadline()
+		if !ok {
+			t.Fatal("expected bounded deadline on rollback context")
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 || rem > helmReleaseRollbackTimeout {
+			t.Fatalf("expected rollback deadline in (0, %v], got %v", helmReleaseRollbackTimeout, rem)
+		}
+	}
+
+	t.Run("multi-backend repair restores first release on second prepare cancel", func(t *testing.T) {
+		bgCtx := context.Background()
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			newHR(nfsSpec, "1", "uid-nfs", deployedStatusFor(nfsSpec.Namespace)),
+			newHR(iscsiSpec, "2", "uid-iscsi", deployedStatusFor(iscsiSpec.Namespace)),
+		)
+		baseFC := &realPrepareFenceClient{
+			fakeFenceClient: newFakeFenceClient(),
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		reqCtx, cancel := context.WithCancel(bgCtx)
+		defer cancel()
+		restored := 0
+		fc := &cancelAwarePrepareFenceClient{
+			realPrepareFenceClient: baseFC,
+			onPrepare: func(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+				if spec.ID == iscsiSpec.ID {
+					cancel()
+					return nil, ctx.Err()
+				}
+				return baseFC.kube.PrepareHelmReleaseForUninstall(ctx, spec)
+			},
+			onRestore: func(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
+				assertDetachedBounded(t, ctx)
+				restored++
+				return baseFC.kube.RestoreHelmReleaseAfterCommitFailure(ctx, receipt)
+			},
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(bgCtx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.CommitBundle(bgCtx, "admin", "127.0.0.1", "system", "seed legacy pair", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath(nfsSpec.ID), Content: legacyNFS},
+			{Path: BackendGitPath(iscsiSpec.ID), Content: legacyISCSI},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		headBefore, _ := eng.HeadRevision()
+		err = mgr.EnsureStorageInfraSeed(reqCtx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		headAfter, _ := eng.HeadRevision()
+		if headBefore != headAfter {
+			t.Fatalf("expected 0 git commits on prepare cancel")
+		}
+		if restored != 1 {
+			t.Fatalf("expected exactly 1 detached rollback call, got %d", restored)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[BackendGitPath(nfsSpec.ID)]; !ok {
+			t.Fatal("expected csi-driver-nfs manifest preserved in git")
+		}
+		if _, ok := files[BackendGitPath(iscsiSpec.ID)]; !ok {
+			t.Fatal("expected democratic-csi manifest preserved in git")
+		}
+		nfsObj, _ := dyn.Resource(hrGVR).Namespace(nfsSpec.Namespace).Get(bgCtx, nfsSpec.ID, metav1.GetOptions{})
+		if nfsObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+			t.Fatalf("expected csi-driver-nfs prune=disabled restored, got %+v", nfsObj.GetAnnotations())
+		}
+		if susp, _, _ := unstructured.NestedBool(nfsObj.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected csi-driver-nfs spec.suspend=true restored")
+		}
+		iscsiObj, _ := dyn.Resource(hrGVR).Namespace(iscsiSpec.Namespace).Get(bgCtx, iscsiSpec.ID, metav1.GetOptions{})
+		if iscsiObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+			t.Fatalf("expected democratic-csi prune=disabled untouched, got %+v", iscsiObj.GetAnnotations())
+		}
+		if susp, _, _ := unstructured.NestedBool(iscsiObj.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected democratic-csi spec.suspend=true untouched")
+		}
+	})
+
+	t.Run("disable restores release after request context cancel", func(t *testing.T) {
+		bgCtx := context.Background()
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			newHR(nfsSpec, "10", "uid-nfs-disable", deployedStatusFor(nfsSpec.Namespace)),
+		)
+		baseFC := &realPrepareFenceClient{
+			fakeFenceClient: newFakeFenceClient(),
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		reqCtx, cancel := context.WithCancel(bgCtx)
+		defer cancel()
+		restored := 0
+		fc := &cancelAwarePrepareFenceClient{
+			realPrepareFenceClient: baseFC,
+			onPrepare: func(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+				rec, pErr := baseFC.kube.PrepareHelmReleaseForUninstall(ctx, spec)
+				if pErr != nil {
+					return nil, pErr
+				}
+				cancel()
+				return rec, nil
+			},
+			onRestore: func(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
+				assertDetachedBounded(t, ctx)
+				restored++
+				return baseFC.kube.RestoreHelmReleaseAfterCommitFailure(ctx, receipt)
+			},
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(bgCtx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.CommitBundle(bgCtx, "admin", "127.0.0.1", "system", "seed legacy nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath(nfsSpec.ID), Content: legacyNFS},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eng.InjectNextCommitError(context.DeadlineExceeded)
+		if _, err := mgr.SetStorageBackendEnabled(reqCtx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+			BackendId: nfsSpec.ID,
+			Enabled:   false,
+		}); err == nil {
+			t.Fatal("expected disable commit error")
+		}
+		if restored != 1 {
+			t.Fatalf("expected exactly 1 detached rollback call, got %d", restored)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[BackendGitPath(nfsSpec.ID)]; !ok {
+			t.Fatal("expected csi-driver-nfs manifest preserved in git")
+		}
+		nfsObj, _ := dyn.Resource(hrGVR).Namespace(nfsSpec.Namespace).Get(bgCtx, nfsSpec.ID, metav1.GetOptions{})
+		if nfsObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+			t.Fatalf("expected csi-driver-nfs prune=disabled restored, got %+v", nfsObj.GetAnnotations())
+		}
+		if susp, _, _ := unstructured.NestedBool(nfsObj.Object, "spec", "suspend"); !susp {
+			t.Fatal("expected csi-driver-nfs spec.suspend=true restored")
+		}
+	})
+
+	t.Run("orphan fence cleanup runs despite ambiguous backend and joins errors", func(t *testing.T) {
+		bgCtx := context.Background()
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ambiguousStatus := map[string]any{
+			"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}},
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			newHR(nfsSpec, "20", "uid-nfs-amb", ambiguousStatus),
+		)
+		patches := 0
+		dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		baseFC := newFakeFenceClient()
+		fc := &realPrepareFenceClient{
+			fakeFenceClient: baseFC,
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true, OrphanFenceGrace: 5 * time.Minute})
+		if err := mgr.EnsureStorageInfraSeed(bgCtx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.CommitBundle(bgCtx, "admin", "127.0.0.1", "system", "seed legacy nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath(nfsSpec.ID), Content: legacyNFS},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		baseFC.fences["other-pool"] = FenceObjectSummary{
+			PoolName:          "other-pool",
+			IsReserved:        true,
+			IsTombstone:       false,
+			UID:               "fence-uid-other",
+			Owner:             "other-instance",
+			CreationTimestamp: time.Now().Add(-10 * time.Minute),
+		}
+		headBefore, _ := eng.HeadRevision()
+		err = mgr.EnsureStorageInfraSeed(bgCtx)
+		if !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+			t.Fatalf("expected ErrHelmReleaseStateAmbiguous, got %v", err)
+		}
+		headAfter, _ := eng.HeadRevision()
+		if headBefore != headAfter || patches != 0 {
+			t.Fatalf("expected 0 commits and 0 patches, headChanged=%v patches=%d", headBefore != headAfter, patches)
+		}
+		if _, still := baseFC.fences["other-pool"]; still {
+			t.Fatal("expected expired orphan create fence other-pool to be cleaned up despite ambiguous backend")
+		}
+		errFenceList := errors.New("orphan fence list unavailable")
+		baseFC.listFencesErr = errFenceList
+		joinedErr := mgr.EnsureStorageInfraSeed(bgCtx)
+		if !errors.Is(joinedErr, ErrHelmReleaseStateAmbiguous) || !errors.Is(joinedErr, errFenceList) {
+			t.Fatalf("expected joined ErrHelmReleaseStateAmbiguous and errFenceList, got %v", joinedErr)
+		}
+	})
 }
