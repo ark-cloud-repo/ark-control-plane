@@ -3998,6 +3998,8 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 		labels := map[string]any{}
 		if managed {
 			labels[LabelManagedByArk] = "true"
+			labels["kustomize.toolkit.fluxcd.io/name"] = "ark-storage-infra"
+			labels["kustomize.toolkit.fluxcd.io/namespace"] = "flux-system"
 		}
 		obj := map[string]any{
 			"apiVersion": "helm.toolkit.fluxcd.io/v2",
@@ -4233,15 +4235,16 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
 			t.Fatal(err)
 		}
-		lhPoolYAML, _ := RenderStorageClassYAML("lh-orph", lhSpec.CSIDriver, lhSpec.ID, "Delete", "WaitForFirstConsumer", false, false, nil, nil)
-		_, convRev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "add orphan pvc pool", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
-			{Path: PoolGitPath("lh-orph"), Content: lhPoolYAML},
-		})
+		convRev, err := eng.HeadRevision()
 		if err != nil {
 			t.Fatal(err)
 		}
-		baseFC.pvcs = []PVCStatusSummary{{Namespace: "prod-core", Name: "vm-boot", StorageClassName: "lh-orph"}}
-		setFluxRevs(t, dyn, convRev.Id, convRev.Id, convRev.Id)
+		baseFC.liveSCs["fast-block"] = &StorageClassSummary{
+			Name:        "fast-block",
+			Provisioner: lhSpec.CSIDriver,
+		}
+		baseFC.pvcs = []PVCStatusSummary{{Namespace: "prod-core", Name: "vm-boot", StorageClassName: "fast-block", Phase: corev1.ClaimBound}}
+		setFluxRevs(t, dyn, convRev, convRev, convRev)
 		baseFC.fences["other-pool"] = FenceObjectSummary{
 			PoolName:          "other-pool",
 			IsReserved:        true,
@@ -4260,6 +4263,356 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 		}
 		if _, still := baseFC.fences["other-pool"]; still {
 			t.Fatal("expected expired orphan create fence other-pool cleaned up despite ambiguous backend")
+		}
+	})
+
+	t.Run("external non-Git StorageClass provisioner protects Bound and Pending PVCs across all uninstall paths", func(t *testing.T) {
+		for _, phase := range []corev1.PersistentVolumeClaimPhase{corev1.ClaimBound, corev1.ClaimPending} {
+			eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+				runtime.NewScheme(),
+				listKinds,
+				newTestHR(nfsSpec, "1", "uid-nfs-ext", deployedStatus, true),
+			)
+			muts := 0
+			dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			baseFC := newFakeFenceClient()
+			baseFC.liveSCs["nas-fast"] = &StorageClassSummary{Name: "nas-fast", Provisioner: "nfs.csi.k8s.io"}
+			baseFC.liveSCs["unrelated-lh"] = &StorageClassSummary{Name: "unrelated-lh", Provisioner: "driver.longhorn.io"}
+			baseFC.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "nas-fast", Phase: phase}}
+			fc := &realUninstallFenceClient{
+				fakeFenceClient: baseFC,
+				kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+			}
+			mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			legacyNFS, _ := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+			_, rev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+				{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setFluxRevs(t, dyn, rev.Id, rev.Id, rev.Id)
+
+			if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{BackendId: "csi-driver-nfs", Enabled: false}); !errors.Is(err, ErrBackendHasActivePVCs) {
+				t.Fatalf("phase %s: expected ErrBackendHasActivePVCs on disable, got %v", phase, err)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+				t.Fatalf("phase %s: disable must preserve Git file when external SC PVC exists", phase)
+			}
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatalf("phase %s: legacy prune EnsureStorageInfraSeed: %v", phase, err)
+			}
+			files, _ = eng.CurrentTreeFiles()
+			if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+				t.Fatalf("phase %s: legacy prune must preserve Git file when external SC PVC exists", phase)
+			}
+			_, delRev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "force remove nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+				{Path: BackendGitPath("csi-driver-nfs"), Delete: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setFluxRevs(t, dyn, delRev.Id, delRev.Id, delRev.Id)
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatalf("phase %s: post-convergence EnsureStorageInfraSeed: %v", phase, err)
+			}
+			if muts != 0 {
+				t.Fatalf("phase %s: expected 0 live mutations when external SC PVC exists, got %d", phase, muts)
+			}
+		}
+
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, newTestHR(nfsSpec, "1", "uid-nfs-unrel", nil, true))
+		var deleted []string
+		dyn.PrependReactor("delete", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			da := action.(k8stesting.DeleteAction)
+			deleted = append(deleted, da.GetNamespace()+"/"+da.GetName())
+			return false, nil, nil
+		})
+		baseFC := newFakeFenceClient()
+		baseFC.liveSCs["unrelated-lh"] = &StorageClassSummary{Name: "unrelated-lh", Provisioner: "driver.longhorn.io"}
+		baseFC.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "lh-data", StorageClassName: "unrelated-lh", Phase: corev1.ClaimBound}}
+		fc := &realUninstallFenceClient{
+			fakeFenceClient: baseFC,
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		head, _ := eng.HeadRevision()
+		setFluxRevs(t, dyn, head, head, head)
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatalf("unrelated SC cleanup: %v", err)
+		}
+		if len(deleted) != 1 || deleted[0] != "csi-nfs/csi-driver-nfs" {
+			t.Fatalf("expected unrelated Longhorn SC not to block nfs cleanup, deleted=%+v", deleted)
+		}
+	})
+
+	t.Run("StorageClass lookup failure and missing SC for Bound PVC fail closed across all uninstall paths", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			setupFC func(*fakeFenceClient)
+		}{
+			{
+				name: "live-sc-lookup-error",
+				setupFC: func(fc *fakeFenceClient) {
+					fc.liveSCGetErr["nas-fast"] = errors.New("apiserver timeout")
+					fc.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "nas-fast", Phase: corev1.ClaimBound}}
+				},
+			},
+			{
+				name: "bound-pvc-missing-sc-no-provisioner",
+				setupFC: func(fc *fakeFenceClient) {
+					fc.pvcs = []PVCStatusSummary{{Namespace: "prod", Name: "data", StorageClassName: "deleted-sc", Phase: corev1.ClaimBound}}
+				},
+			},
+		}
+		for _, tc := range cases {
+			eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, newTestHR(nfsSpec, "1", "uid-nfs-fc", nil, true))
+			muts := 0
+			dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			baseFC := newFakeFenceClient()
+			tc.setupFC(baseFC)
+			fc := &realUninstallFenceClient{
+				fakeFenceClient: baseFC,
+				kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+			}
+			mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			legacyNFS, _ := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+			_, rev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+				{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setFluxRevs(t, dyn, rev.Id, rev.Id, rev.Id)
+
+			if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{BackendId: "csi-driver-nfs", Enabled: false}); err == nil {
+				t.Fatalf("case %s: expected disable error", tc.name)
+			}
+			if err := mgr.EnsureStorageInfraSeed(ctx); err == nil {
+				t.Fatalf("case %s: expected legacy prune error", tc.name)
+			}
+			files, _ := eng.CurrentTreeFiles()
+			if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+				t.Fatalf("case %s: Git file must be preserved", tc.name)
+			}
+			_, delRev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "remove nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+				{Path: BackendGitPath("csi-driver-nfs"), Delete: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setFluxRevs(t, dyn, delRev.Id, delRev.Id, delRev.Id)
+			if err := mgr.EnsureStorageInfraSeed(ctx); err == nil {
+				t.Fatalf("case %s: expected post-convergence cleanup error", tc.name)
+			}
+			if muts != 0 {
+				t.Fatalf("case %s: expected 0 live mutations, got %d", tc.name, muts)
+			}
+		}
+	})
+
+	t.Run("external CephFS StorageClass blocks rook-ceph cleanup", func(t *testing.T) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, newTestHR(rookSpec, "1", "uid-rook-fs", nil, true))
+		muts := 0
+		dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+		baseFC := newFakeFenceClient()
+		baseFC.liveSCs["shared-fs"] = &StorageClassSummary{Name: "shared-fs", Provisioner: "rook-ceph.cephfs.csi.ceph.com"}
+		baseFC.pvcs = []PVCStatusSummary{{Namespace: "apps", Name: "media", StorageClassName: "shared-fs", Phase: corev1.ClaimBound}}
+		fc := &realUninstallFenceClient{
+			fakeFenceClient: baseFC,
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		head, _ := eng.HeadRevision()
+		setFluxRevs(t, dyn, head, head, head)
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatalf("EnsureStorageInfraSeed: %v", err)
+		}
+		if muts != 0 {
+			t.Fatalf("expected CephFS PVC to block rook-ceph cleanup, got %d mutations", muts)
+		}
+	})
+
+	t.Run("whitespace-padded prune annotation blocks disable and legacy prune", func(t *testing.T) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsHR := newTestHR(nfsSpec, "1", "uid-nfs-ws", deployedStatus, true)
+		wsHR.SetAnnotations(map[string]string{AnnotationFluxPrune: " disabled "})
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, wsHR)
+		muts := 0
+		dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+		dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+		fc := &realUninstallFenceClient{
+			fakeFenceClient: newFakeFenceClient(),
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		legacyNFS, _ := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+		if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{BackendId: "csi-driver-nfs", Enabled: false}); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+			t.Fatalf("expected ErrHelmReleaseStateAmbiguous on disable, got %v", err)
+		}
+		if err := mgr.EnsureStorageInfraSeed(ctx); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+			t.Fatalf("expected ErrHelmReleaseStateAmbiguous on legacy prune, got %v", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+			t.Fatal("expected Git file preserved when prune annotation has whitespace")
+		}
+		if muts != 0 {
+			t.Fatalf("expected 0 live mutations, got %d", muts)
+		}
+	})
+
+	t.Run("never-existed Git path requires both Flux ownership labels", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			labels  map[string]string
+			wantErr error
+			wantDel bool
+		}{
+			{
+				name:    "managed-only",
+				labels:  map[string]string{LabelManagedByArk: "true"},
+				wantErr: ErrHelmReleaseNotArkManaged,
+			},
+			{
+				name: "single-flux-label",
+				labels: map[string]string{
+					LabelManagedByArk:                  "true",
+					"kustomize.toolkit.fluxcd.io/name": "ark-storage-infra",
+				},
+				wantErr: ErrHelmReleaseNotArkManaged,
+			},
+			{
+				name: "both-flux-labels",
+				labels: map[string]string{
+					LabelManagedByArk:                       "true",
+					"kustomize.toolkit.fluxcd.io/name":      "ark-storage-infra",
+					"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+				},
+				wantDel: true,
+			},
+		} {
+			eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hr := newTestHR(nfsSpec, "1", "uid-never-"+tc.name, nil, false)
+			hr.SetLabels(tc.labels)
+			dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, hr)
+			muts := 0
+			dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			fc := &realUninstallFenceClient{
+				fakeFenceClient: newFakeFenceClient(),
+				kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+			}
+			mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+			if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+				t.Fatal(err)
+			}
+			head, _ := eng.HeadRevision()
+			setFluxRevs(t, dyn, head, head, head)
+			err = mgr.EnsureStorageInfraSeed(ctx)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("case %s: got err=%v want=%v", tc.name, err, tc.wantErr)
+				}
+				if muts != 0 {
+					t.Fatalf("case %s: expected 0 mutations, got %d", tc.name, muts)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("case %s: unexpected err=%v", tc.name, err)
+				}
+				if !tc.wantDel || muts != 1 {
+					t.Fatalf("case %s: expected 1 delete mutation, got %d", tc.name, muts)
+				}
+			}
+		}
+	})
+
+	t.Run("corrupted state.git history aborts post-convergence cleanup with 0 live mutations", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state.git")
+		eng, err := gitengine.OpenBare(dir, gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, newTestHR(nfsSpec, "1", "uid-nfs-corrupt", nil, true))
+		muts := 0
+		dyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+		dyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+		fc := &realUninstallFenceClient{
+			fakeFenceClient: newFakeFenceClient(),
+			kube:            NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{}),
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		legacyNFS, _ := renderLegacySuspendedHelmReleaseYAML(nfsSpec)
+		_, parentRev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Content: legacyNFS},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, delRev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "del nfs", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: BackendGitPath("csi-driver-nfs"), Delete: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		setFluxRevs(t, dyn, delRev.Id, delRev.Id, delRev.Id)
+		objPath := filepath.Join(dir, "objects", parentRev.Id[:2], parentRev.Id[2:])
+		if err := os.Remove(objPath); err != nil {
+			t.Fatalf("remove parent commit object %s: %v", objPath, err)
+		}
+		if err := mgr.EnsureStorageInfraSeed(ctx); err == nil {
+			t.Fatal("expected error from corrupted state.git parent history")
+		}
+		if muts != 0 {
+			t.Fatalf("expected 0 live mutations on corrupted history, got %d", muts)
 		}
 	})
 }

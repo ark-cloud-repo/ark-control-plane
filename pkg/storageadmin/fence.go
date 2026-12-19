@@ -181,6 +181,7 @@ type PVCStatusSummary struct {
 	Namespace        string
 	Name             string
 	StorageClassName string
+	Provisioner      string
 	Phase            corev1.PersistentVolumeClaimPhase
 	Terminating      bool
 }
@@ -1211,10 +1212,15 @@ func (k *KubeFenceClusterClient) UncachedListPVCs(ctx context.Context) ([]PVCSta
 		if pvc.Spec.StorageClassName != nil {
 			sc = *pvc.Spec.StorageClassName
 		}
+		prov := strings.TrimSpace(pvc.Annotations["volume.kubernetes.io/storage-provisioner"])
+		if prov == "" {
+			prov = strings.TrimSpace(pvc.Annotations["volume.beta.kubernetes.io/storage-provisioner"])
+		}
 		out = append(out, PVCStatusSummary{
 			Namespace:        pvc.Namespace,
 			Name:             pvc.Name,
 			StorageClassName: sc,
+			Provisioner:      prov,
 			Phase:            pvc.Status.Phase,
 			Terminating:      pvc.DeletionTimestamp != nil,
 		})
@@ -1708,14 +1714,14 @@ func verifyArkOwnedHelmRelease(u *unstructured.Unstructured, spec BackendSpec, e
 		expectedKSNamespace = defaultFluxNamespace
 	}
 	labels := u.GetLabels()
-	if strings.TrimSpace(labels[LabelManagedByArk]) != "true" {
+	if labels[LabelManagedByArk] != "true" {
 		return fmt.Errorf("%w: HelmRelease/%s/%s missing %s=true label", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, LabelManagedByArk)
 	}
-	if ksName := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/name"]); ksName != "" && ksName != expectedKSName {
-		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksName)
+	if ksName := labels["kustomize.toolkit.fluxcd.io/name"]; ksName != expectedKSName {
+		return fmt.Errorf("%w: HelmRelease/%s/%s kustomization label %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksName, expectedKSName)
 	}
-	if ksNS := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/namespace"]); ksNS != "" && ksNS != expectedKSNamespace {
-		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization namespace %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksNS)
+	if ksNS := labels["kustomize.toolkit.fluxcd.io/namespace"]; ksNS != expectedKSNamespace {
+		return fmt.Errorf("%w: HelmRelease/%s/%s kustomization namespace label %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksNS, expectedKSNamespace)
 	}
 	chartName, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "chart")
 	if err != nil || chartName != spec.ChartName {
@@ -1929,6 +1935,15 @@ func classifySuspendedHelmRelease(u *unstructured.Unstructured) (suspendedHelmRe
 	return suspendedHelmReleaseAmbiguous, fmt.Sprintf("ambiguous latest history status %q", latestStatus)
 }
 
+// WHY: Flux kustomize-controller v1.5.1 uses ssa/utils AnyInMetadata (strings.EqualFold without trimming); whitespace prevents prune protection.
+func isFluxPruneDisabled(anns map[string]string) (string, bool) {
+	val, ok := anns[AnnotationFluxPrune]
+	if !ok || !strings.EqualFold(val, "disabled") {
+		return "", false
+	}
+	return val, true
+}
+
 func (k *KubeFenceClusterClient) PreflightHelmReleaseUninstall(ctx context.Context, spec BackendSpec) error {
 	if k == nil || k.dyn == nil {
 		return nil
@@ -1956,8 +1971,7 @@ func (k *KubeFenceClusterClient) PreflightHelmReleaseUninstall(ctx context.Conte
 			return fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
 		}
 		if state == suspendedHelmReleaseInstalled {
-			pruneVal, hasPrune := u.GetAnnotations()[AnnotationFluxPrune]
-			if !hasPrune || !strings.EqualFold(strings.TrimSpace(pruneVal), "disabled") {
+			if _, protected := isFluxPruneDisabled(u.GetAnnotations()); !protected {
 				return fmt.Errorf("%w: HelmRelease/%s/%s is suspended with an installed release and lacks %s=disabled; Flux prune would skip helm uninstall", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, AnnotationFluxPrune)
 			}
 		}
@@ -2185,7 +2199,7 @@ func (k *KubeFenceClusterClient) CleanupOrphanedDisabledHelmRelease(ctx context.
 		{"op": "test", "path": "/spec/suspend", "value": true},
 		{"op": "replace", "path": "/spec/suspend", "value": false},
 	}
-	if prevPruneVal, hasPrune := u.GetAnnotations()[AnnotationFluxPrune]; hasPrune && strings.EqualFold(strings.TrimSpace(prevPruneVal), "disabled") {
+	if prevPruneVal, protected := isFluxPruneDisabled(u.GetAnnotations()); protected {
 		ops = append(ops,
 			map[string]any{"op": "test", "path": fluxPruneAnnotationJSONPointer, "value": prevPruneVal},
 			map[string]any{"op": "remove", "path": fluxPruneAnnotationJSONPointer},

@@ -1108,7 +1108,11 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 	}
 	scheme := runtime.NewScheme()
 	makeHR := func(spec BackendSpec, rv, uid string, suspended, pruneDisabled bool, labels map[string]any, status map[string]any) *unstructured.Unstructured {
-		metaLabels := map[string]any{LabelManagedByArk: "true"}
+		metaLabels := map[string]any{
+			LabelManagedByArk:                      "true",
+			"kustomize.toolkit.fluxcd.io/name":      "ark-storage-infra",
+			"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+		}
 		for k, v := range labels {
 			if v == nil {
 				delete(metaLabels, k)
@@ -1473,7 +1477,12 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 			obj  *unstructured.Unstructured
 		}{
 			{name: "missing-managed-label", obj: makeHR(nfsSpec, "30", "uid-ext1", true, true, map[string]any{LabelManagedByArk: nil}, deployedStatus)},
+			{name: "missing-both-flux-labels", obj: makeHR(nfsSpec, "30", "uid-ext-noflux", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": nil, "kustomize.toolkit.fluxcd.io/namespace": nil}, deployedStatus)},
+			{name: "missing-flux-name-label", obj: makeHR(nfsSpec, "30", "uid-ext-noname", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": nil}, deployedStatus)},
+			{name: "missing-flux-namespace-label", obj: makeHR(nfsSpec, "30", "uid-ext-nons", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/namespace": nil}, deployedStatus)},
 			{name: "wrong-kustomization-label", obj: makeHR(nfsSpec, "30", "uid-ext2", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": "user-apps"}, deployedStatus)},
+			{name: "wrong-kustomization-namespace", obj: makeHR(nfsSpec, "30", "uid-ext-badns", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/namespace": "other-ns"}, deployedStatus)},
+			{name: "whitespace-padded-flux-label", obj: makeHR(nfsSpec, "30", "uid-ext-ws", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": " ark-storage-infra "}, deployedStatus)},
 			{name: "wrong-chart", obj: wrongChart},
 		} {
 			extDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, tc.obj)
@@ -1481,8 +1490,11 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 			extDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
 			extDyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
 			extClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), extDyn, &rest.Config{})
+			if err := extClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseNotArkManaged) {
+				t.Fatalf("preflight case %s: got %v, want ErrHelmReleaseNotArkManaged", tc.name, err)
+			}
 			if err := extClient.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseNotArkManaged) {
-				t.Fatalf("case %s: got %v, want ErrHelmReleaseNotArkManaged", tc.name, err)
+				t.Fatalf("cleanup case %s: got %v, want ErrHelmReleaseNotArkManaged", tc.name, err)
 			}
 			if muts != 0 {
 				t.Fatalf("case %s: expected 0 mutations, got %d", tc.name, muts)
@@ -1515,6 +1527,22 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 			t.Fatalf("expected ErrHelmReleaseStateAmbiguous for installed suspended release without prune=disabled, got %v", err)
 		}
 
+		for _, wsVal := range []string{" disabled ", "disabled ", " disabled", "disabled\n"} {
+			wsHR := makeHR(nfsSpec, "63", "uid-ws-inst", true, false, nil, deployedStatus)
+			wsHR.SetAnnotations(map[string]string{AnnotationFluxPrune: wsVal})
+			wsClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, wsHR), &rest.Config{})
+			if err := wsClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+				t.Fatalf("expected ErrHelmReleaseStateAmbiguous for prune=%q, got %v", wsVal, err)
+			}
+		}
+
+		upperHR := makeHR(nfsSpec, "64", "uid-upper-inst", true, false, nil, deployedStatus)
+		upperHR.SetAnnotations(map[string]string{AnnotationFluxPrune: "DISABLED"})
+		upperClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, upperHR), &rest.Config{})
+		if err := upperClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); err != nil {
+			t.Fatalf("expected installed suspended release with prune=DISABLED to pass preflight, got %v", err)
+		}
+
 		pruneInstalled := makeHR(nfsSpec, "61", "uid-p-inst", true, true, nil, deployedStatus)
 		pruneInstalledClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, pruneInstalled), &rest.Config{})
 		if err := pruneInstalledClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); err != nil {
@@ -1525,6 +1553,48 @@ func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 		noPruneNeverClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, noPruneNever), &rest.Config{})
 		if err := noPruneNeverClient.PreflightHelmReleaseUninstall(ctx, lhSpec); err != nil {
 			t.Fatalf("expected never-installed suspended release without prune=disabled to pass preflight, got %v", err)
+		}
+	})
+
+	t.Run("UncachedListPVCs populates storage provisioner annotations", func(t *testing.T) {
+		scName := "nas-fast"
+		cs := k8sfake.NewSimpleClientset(
+			&corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "pvc-v1",
+					Namespace:   "prod",
+					Annotations: map[string]string{"volume.kubernetes.io/storage-provisioner": "nfs.csi.k8s.io"},
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			},
+			&corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "pvc-beta",
+					Namespace:   "prod",
+					Annotations: map[string]string{"volume.beta.kubernetes.io/storage-provisioner": "driver.longhorn.io"},
+				},
+				Spec:   corev1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+			},
+		)
+		client := NewKubeFenceClusterClient(cs, &rest.Config{})
+		got, err := client.UncachedListPVCs(ctx)
+		if err != nil {
+			t.Fatalf("UncachedListPVCs: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("expected 2 PVCs, got %+v", got)
+		}
+		byName := make(map[string]PVCStatusSummary, len(got))
+		for _, item := range got {
+			byName[item.Name] = item
+		}
+		if byName["pvc-v1"].Provisioner != "nfs.csi.k8s.io" {
+			t.Fatalf("expected pvc-v1 provisioner nfs.csi.k8s.io, got %+v", byName["pvc-v1"])
+		}
+		if byName["pvc-beta"].Provisioner != "driver.longhorn.io" {
+			t.Fatalf("expected pvc-beta provisioner driver.longhorn.io, got %+v", byName["pvc-beta"])
 		}
 	})
 

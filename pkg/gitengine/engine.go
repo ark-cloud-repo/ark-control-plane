@@ -391,16 +391,112 @@ func (e *Engine) WithLease(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
-func (e *Engine) IsPathDeletedAndConverged(filePath, gitRevID, ksAppliedRevID, ksAttemptedRevID string) (bool, error) {
+type PathDeletionConvergence struct {
+	Converged    bool
+	DeletedInGit bool
+}
+
+func treeHasPathLocked(c *object.Commit, cleanPath string) (bool, error) {
+	tree, err := c.Tree()
+	if err != nil {
+		return false, err
+	}
+	if _, err := tree.FindEntry(cleanPath); err != nil {
+		if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (e *Engine) resolveExactCommitLocked(revID string) (*object.Commit, error) {
+	if !plumbing.IsHash(revID) {
+		return nil, ErrRevisionNotFound
+	}
+	c, err := e.repo.CommitObject(plumbing.NewHash(revID))
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		return nil, ErrRevisionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (e *Engine) isAncestorCheckedLocked(ancestor plumbing.Hash, desc *object.Commit) (bool, error) {
+	if desc == nil {
+		return false, nil
+	}
+	queue := []*object.Commit{desc}
+	visited := map[plumbing.Hash]bool{desc.Hash: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.Hash == ancestor {
+			return true, nil
+		}
+		for _, ph := range cur.ParentHashes {
+			if visited[ph] {
+				continue
+			}
+			visited[ph] = true
+			p, err := e.repo.CommitObject(ph)
+			if err != nil {
+				return false, fmt.Errorf("read ancestor commit %s: %w", ph, err)
+			}
+			queue = append(queue, p)
+		}
+	}
+	return false, nil
+}
+
+func (e *Engine) findDeletionCommitsLocked(start *object.Commit, cleanPath string) ([]plumbing.Hash, error) {
+	if start == nil {
+		return nil, nil
+	}
+	queue := []*object.Commit{start}
+	visited := map[plumbing.Hash]bool{start.Hash: true}
+	delSet := map[plumbing.Hash]bool{}
+	var delCommits []plumbing.Hash
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, ph := range cur.ParentHashes {
+			parent, err := e.repo.CommitObject(ph)
+			if err != nil {
+				return nil, fmt.Errorf("read parent commit %s: %w", ph, err)
+			}
+			hasPath, err := treeHasPathLocked(parent, cleanPath)
+			if err != nil {
+				return nil, fmt.Errorf("inspect %q at parent commit %s: %w", cleanPath, ph, err)
+			}
+			if hasPath {
+				if !delSet[cur.Hash] {
+					delSet[cur.Hash] = true
+					delCommits = append(delCommits, cur.Hash)
+				}
+				continue
+			}
+			if !visited[ph] {
+				visited[ph] = true
+				queue = append(queue, parent)
+			}
+		}
+	}
+	return delCommits, nil
+}
+
+func (e *Engine) IsPathDeletedAndConverged(filePath, gitRevID, ksAppliedRevID, ksAttemptedRevID string) (PathDeletionConvergence, error) {
 	cleanPath := strings.TrimPrefix(path.Clean(strings.TrimSpace(filePath)), "/")
 	if cleanPath == "" || cleanPath == "." {
-		return false, nil
+		return PathDeletionConvergence{}, nil
 	}
 	gitRevID = strings.TrimSpace(gitRevID)
 	ksAppliedRevID = strings.TrimSpace(ksAppliedRevID)
 	ksAttemptedRevID = strings.TrimSpace(ksAttemptedRevID)
 	if gitRevID == "" || ksAppliedRevID == "" {
-		return false, nil
+		return PathDeletionConvergence{}, nil
 	}
 
 	e.mu.RLock()
@@ -408,79 +504,121 @@ func (e *Engine) IsPathDeletedAndConverged(filePath, gitRevID, ksAppliedRevID, k
 
 	head, err := e.repo.Head()
 	if errors.Is(err, plumbing.ErrReferenceNotFound) {
-		return false, nil
+		return PathDeletionConvergence{}, nil
 	}
 	if err != nil {
-		return false, err
+		return PathDeletionConvergence{}, err
 	}
 	headCommit, err := e.repo.CommitObject(head.Hash())
 	if err != nil {
-		return false, err
+		return PathDeletionConvergence{}, err
 	}
-	headTree, err := headCommit.Tree()
+	headHasPath, err := treeHasPathLocked(headCommit, cleanPath)
 	if err != nil {
-		return false, err
+		return PathDeletionConvergence{}, err
 	}
-	if _, err := headTree.FindEntry(cleanPath); err == nil {
-		return false, nil
+	if headHasPath {
+		return PathDeletionConvergence{}, nil
 	}
 
-	gitCommit, err := e.resolveCommitLocked(gitRevID)
+	gitCommit, err := e.resolveExactCommitLocked(gitRevID)
+	if errors.Is(err, ErrRevisionNotFound) {
+		return PathDeletionConvergence{}, nil
+	}
 	if err != nil {
-		return false, nil
+		return PathDeletionConvergence{}, err
 	}
-	ksCommit, err := e.resolveCommitLocked(ksAppliedRevID)
+	ksCommit, err := e.resolveExactCommitLocked(ksAppliedRevID)
+	if errors.Is(err, ErrRevisionNotFound) {
+		return PathDeletionConvergence{}, nil
+	}
 	if err != nil {
-		return false, nil
+		return PathDeletionConvergence{}, err
 	}
-	if !e.isAncestorLocked(gitCommit.Hash, headCommit) || !e.isAncestorLocked(ksCommit.Hash, headCommit) {
-		return false, nil
-	}
-
-	delSHA := e.lastCommitForPathFromLocked(headCommit, cleanPath)
-	var delHash plumbing.Hash
-	if delSHA != "" {
-		delHash = plumbing.NewHash(delSHA)
-		if !e.isAncestorLocked(delHash, gitCommit) || !e.isAncestorLocked(delHash, ksCommit) {
-			return false, nil
-		}
-	}
-
-	gitTree, err := gitCommit.Tree()
-	if err != nil {
-		return false, err
-	}
-	if _, err := gitTree.FindEntry(cleanPath); err == nil {
-		return false, nil
-	}
-	ksTree, err := ksCommit.Tree()
-	if err != nil {
-		return false, err
-	}
-	if _, err := ksTree.FindEntry(cleanPath); err == nil {
-		return false, nil
-	}
-
+	var attemptCommit *object.Commit
 	if ksAttemptedRevID != "" {
-		attemptCommit, err := e.resolveCommitLocked(ksAttemptedRevID)
+		attemptCommit, err = e.resolveExactCommitLocked(ksAttemptedRevID)
+		if errors.Is(err, ErrRevisionNotFound) {
+			return PathDeletionConvergence{}, nil
+		}
 		if err != nil {
-			return false, nil
-		}
-		if !e.isAncestorLocked(attemptCommit.Hash, headCommit) {
-			return false, nil
-		}
-		if delSHA != "" && !e.isAncestorLocked(delHash, attemptCommit) {
-			return false, nil
-		}
-		attemptTree, err := attemptCommit.Tree()
-		if err != nil {
-			return false, err
-		}
-		if _, err := attemptTree.FindEntry(cleanPath); err == nil {
-			return false, nil
+			return PathDeletionConvergence{}, err
 		}
 	}
-	return true, nil
+
+	gitInHead, err := e.isAncestorCheckedLocked(gitCommit.Hash, headCommit)
+	if err != nil {
+		return PathDeletionConvergence{}, err
+	}
+	ksInHead, err := e.isAncestorCheckedLocked(ksCommit.Hash, headCommit)
+	if err != nil {
+		return PathDeletionConvergence{}, err
+	}
+	if !gitInHead || !ksInHead {
+		return PathDeletionConvergence{}, nil
+	}
+	if attemptCommit != nil {
+		attemptInHead, err := e.isAncestorCheckedLocked(attemptCommit.Hash, headCommit)
+		if err != nil {
+			return PathDeletionConvergence{}, err
+		}
+		if !attemptInHead {
+			return PathDeletionConvergence{}, nil
+		}
+	}
+
+	delCommits, err := e.findDeletionCommitsLocked(headCommit, cleanPath)
+	if err != nil {
+		return PathDeletionConvergence{}, err
+	}
+	deletedInGit := len(delCommits) > 0
+	for _, delHash := range delCommits {
+		inGit, err := e.isAncestorCheckedLocked(delHash, gitCommit)
+		if err != nil {
+			return PathDeletionConvergence{}, err
+		}
+		inKS, err := e.isAncestorCheckedLocked(delHash, ksCommit)
+		if err != nil {
+			return PathDeletionConvergence{}, err
+		}
+		if !inGit || !inKS {
+			return PathDeletionConvergence{}, nil
+		}
+		if attemptCommit != nil {
+			inAttempt, err := e.isAncestorCheckedLocked(delHash, attemptCommit)
+			if err != nil {
+				return PathDeletionConvergence{}, err
+			}
+			if !inAttempt {
+				return PathDeletionConvergence{}, nil
+			}
+		}
+	}
+
+	gitHasPath, err := treeHasPathLocked(gitCommit, cleanPath)
+	if err != nil {
+		return PathDeletionConvergence{}, err
+	}
+	if gitHasPath {
+		return PathDeletionConvergence{}, nil
+	}
+	ksHasPath, err := treeHasPathLocked(ksCommit, cleanPath)
+	if err != nil {
+		return PathDeletionConvergence{}, err
+	}
+	if ksHasPath {
+		return PathDeletionConvergence{}, nil
+	}
+	if attemptCommit != nil {
+		attemptHasPath, err := treeHasPathLocked(attemptCommit, cleanPath)
+		if err != nil {
+			return PathDeletionConvergence{}, err
+		}
+		if attemptHasPath {
+			return PathDeletionConvergence{}, nil
+		}
+	}
+	return PathDeletionConvergence{Converged: true, DeletedInGit: deletedInGit}, nil
 }
 
 func (e *Engine) HeadRevision() (string, error) {

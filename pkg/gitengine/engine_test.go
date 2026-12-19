@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	"github.com/go-git/go-git/v5/plumbing"
 )
 
 func TestEngineCommitRollbackSnapshotAndHTTP(t *testing.T) {
@@ -187,42 +189,42 @@ func TestEngineWithLeaseAndPathDeletedConverged(t *testing.T) {
 	}
 
 	c0 := commitOps("seed", BundleOp{Path: target, Content: []byte("v1\n")}, BundleOp{Path: other, Content: []byte("lp\n")})
-	if ok, err := eng.IsPathDeletedAndConverged("storage/infra/backends/never.yaml", c0, c0, ""); err != nil || !ok {
-		t.Fatalf("never-existed converged = (%v, %v), want (true, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged("storage/infra/backends/never.yaml", c0, c0, ""); err != nil || !res.Converged || res.DeletedInGit {
+		t.Fatalf("never-existed converged = (%+v, %v), want ({Converged:true DeletedInGit:false}, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c0, c0, ""); err != nil || ok {
-		t.Fatalf("present in HEAD = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c0, c0, ""); err != nil || res.Converged {
+		t.Fatalf("present in HEAD = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
 
 	c1 := commitOps("del1", BundleOp{Path: target, Delete: true})
-	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, ""); err != nil || !ok {
-		t.Fatalf("deleted at c1 converged = (%v, %v), want (true, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c1, c1, ""); err != nil || !res.Converged || !res.DeletedInGit {
+		t.Fatalf("deleted at c1 converged = (%+v, %v), want ({Converged:true DeletedInGit:true}, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c0, ""); err != nil || ok {
-		t.Fatalf("ks stale at c0 = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c1, c0, ""); err != nil || res.Converged {
+		t.Fatalf("ks stale at c0 = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, c0); err != nil || ok {
-		t.Fatalf("attempted stale at c0 = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c1, c1, c0); err != nil || res.Converged {
+		t.Fatalf("attempted stale at c0 = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, "deadbeef"); err != nil || ok {
-		t.Fatalf("attempted unknown hash = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c1, c1, "deadbeef"); err != nil || res.Converged {
+		t.Fatalf("attempted unknown hash = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
 
 	c2 := commitOps("readd", BundleOp{Path: target, Content: []byte("v2\n")})
 	c3 := commitOps("del2", BundleOp{Path: target, Delete: true})
 	c4 := commitOps("desc", BundleOp{Path: other, Content: []byte("lp2\n")})
 
-	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c1, ""); err != nil || ok {
-		t.Fatalf("ks at pre-readd c1 = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c3, c1, ""); err != nil || res.Converged {
+		t.Fatalf("ks at pre-readd c1 = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c3, c2); err != nil || ok {
-		t.Fatalf("attempted at readd c2 = (%v, %v), want (false, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c3, c3, c2); err != nil || res.Converged {
+		t.Fatalf("attempted at readd c2 = (%+v, %v), want (Converged:false, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c3, ""); err != nil || !ok {
-		t.Fatalf("converged at c3 = (%v, %v), want (true, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c3, c3, ""); err != nil || !res.Converged || !res.DeletedInGit {
+		t.Fatalf("converged at c3 = (%+v, %v), want ({Converged:true DeletedInGit:true}, nil)", res, err)
 	}
-	if ok, err := eng.IsPathDeletedAndConverged(target, c4, c4, c4); err != nil || !ok {
-		t.Fatalf("converged at descendant c4 = (%v, %v), want (true, nil)", ok, err)
+	if res, err := eng.IsPathDeletedAndConverged(target, c4, c4, c4); err != nil || !res.Converged || !res.DeletedInGit {
+		t.Fatalf("converged at descendant c4 = (%+v, %v), want ({Converged:true DeletedInGit:true}, nil)", res, err)
 	}
 
 	sentinel := errors.New("boom")
@@ -238,4 +240,73 @@ func TestEngineWithLeaseAndPathDeletedConverged(t *testing.T) {
 	if err := eng.WithLease(ctx, func() error { called = true; return nil }); err == nil || called {
 		t.Fatalf("expected WithLease to fail closed without calling fn, err=%v called=%v", err, called)
 	}
+}
+
+func TestIsPathDeletedAndConvergedPropagatesHistoryErrors(t *testing.T) {
+	ctx := context.Background()
+	target := "storage/infra/backends/csi-driver-nfs.yaml"
+	other := "storage/infra/pools/local-path.yaml"
+
+	t.Run("missing parent commit object returns error", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state.git")
+		eng, err := OpenBare(dir, NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		_, rev0, err := eng.CommitBundle(ctx, "sys", "127.0.0.1", "system", "seed", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []BundleOp{
+			{Path: target, Content: []byte("v1\n")},
+		})
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		_, rev1, err := eng.CommitBundle(ctx, "sys", "127.0.0.1", "system", "delete", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []BundleOp{
+			{Path: target, Delete: true},
+			{Path: other, Content: []byte("lp\n")},
+		})
+		if err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		objPath := filepath.Join(dir, "objects", rev0.Id[:2], rev0.Id[2:])
+		if err := os.Remove(objPath); err != nil {
+			t.Fatalf("remove parent commit object %s: %v", objPath, err)
+		}
+		res, err := eng.IsPathDeletedAndConverged(target, rev1.Id, rev1.Id, rev1.Id)
+		if err == nil || res.Converged {
+			t.Fatalf("expected history error and Converged=false, got (%+v, %v)", res, err)
+		}
+	})
+
+	t.Run("missing parent tree object returns error", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state.git")
+		eng, err := OpenBare(dir, NewMutexLease())
+		if err != nil {
+			t.Fatalf("OpenBare: %v", err)
+		}
+		_, rev0, err := eng.CommitBundle(ctx, "sys", "127.0.0.1", "system", "seed", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []BundleOp{
+			{Path: target, Content: []byte("v1\n")},
+		})
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		parentCommit, err := eng.repo.CommitObject(plumbing.NewHash(rev0.Id))
+		if err != nil {
+			t.Fatalf("CommitObject: %v", err)
+		}
+		treeHash := parentCommit.TreeHash.String()
+		_, rev1, err := eng.CommitBundle(ctx, "sys", "127.0.0.1", "system", "delete", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []BundleOp{
+			{Path: target, Delete: true},
+			{Path: other, Content: []byte("lp\n")},
+		})
+		if err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		treeObjPath := filepath.Join(dir, "objects", treeHash[:2], treeHash[2:])
+		if err := os.Remove(treeObjPath); err != nil {
+			t.Fatalf("remove parent tree object %s: %v", treeObjPath, err)
+		}
+		res, err := eng.IsPathDeletedAndConverged(target, rev1.Id, rev1.Id, rev1.Id)
+		if err == nil || res.Converged {
+			t.Fatalf("expected tree error and Converged=false, got (%+v, %v)", res, err)
+		}
+	})
 }
