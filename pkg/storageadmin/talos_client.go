@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"reflect"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ const (
 	talosApplyModeNoReboot     = 2
 	maxTalosGRPCMessageBytes   = 16 * 1024 * 1024
 )
+
+var ErrTalosConfigConflict = errors.New("talos machine config conflict")
 
 type InClusterTalosClientOptions struct {
 	ConfigPath     string
@@ -535,10 +538,18 @@ func MergeTalosMachineConfigPatch(baseYAML, patchYAML []byte) ([]byte, error) {
 	}
 	for _, pdoc := range patchDocs {
 		if isPrimaryMachineConfigPatch(pdoc) {
-			baseDocs[primaryBaseIdx] = mergeTalosMap(baseDocs[primaryBaseIdx], pdoc, "")
+			merged, mErr := mergeTalosMap(baseDocs[primaryBaseIdx], pdoc, "")
+			if mErr != nil {
+				return nil, mErr
+			}
+			baseDocs[primaryBaseIdx] = merged
 			continue
 		}
-		baseDocs = upsertExtraTalosDoc(baseDocs, pdoc)
+		nextDocs, uErr := upsertExtraTalosDoc(baseDocs, pdoc)
+		if uErr != nil {
+			return nil, uErr
+		}
+		baseDocs = nextDocs
 	}
 	return encodeYAMLDocuments(baseDocs)
 }
@@ -596,25 +607,91 @@ func isPrimaryMachineConfigPatch(doc map[string]any) bool {
 	return hasMachine
 }
 
-func upsertExtraTalosDoc(docs []map[string]any, incoming map[string]any) []map[string]any {
+func upsertExtraTalosDoc(docs []map[string]any, incoming map[string]any) ([]map[string]any, error) {
 	apiVer, _ := incoming["apiVersion"].(string)
 	kind, _ := incoming["kind"].(string)
 	name, _ := incoming["name"].(string)
-	if strings.TrimSpace(kind) != "" && strings.TrimSpace(name) != "" {
-		for i, existing := range docs {
+	trimmedAPI := strings.TrimSpace(apiVer)
+	trimmedKind := strings.TrimSpace(kind)
+	trimmedName := strings.TrimSpace(name)
+	if trimmedKind != "" && trimmedName != "" {
+		for _, existing := range docs {
 			eAPI, _ := existing["apiVersion"].(string)
 			eKind, _ := existing["kind"].(string)
 			eName, _ := existing["name"].(string)
-			if eAPI == apiVer && eKind == kind && eName == name {
-				docs[i] = incoming
-				return docs
+			if !strings.EqualFold(strings.TrimSpace(eKind), trimmedKind) || strings.TrimSpace(eName) != trimmedName {
+				continue
 			}
+			if strings.TrimSpace(eAPI) != trimmedAPI {
+				return nil, fmt.Errorf("%w: document %s/%s apiVersion mismatch (%q vs %q)", ErrTalosConfigConflict, trimmedKind, trimmedName, eAPI, apiVer)
+			}
+			if strings.EqualFold(trimmedKind, "UserVolumeConfig") {
+				eSel := strings.TrimSpace(nestedMapString(existing, "provisioning", "diskSelector", "match"))
+				pSel := strings.TrimSpace(nestedMapString(incoming, "provisioning", "diskSelector", "match"))
+				if eSel == "" || pSel == "" || eSel != pSel {
+					return nil, fmt.Errorf("%w: UserVolumeConfig %s diskSelector.match mismatch", ErrTalosConfigConflict, trimmedName)
+				}
+				eFS := strings.TrimSpace(nestedMapString(existing, "provisioning", "filesystem", "type"))
+				pFS := strings.TrimSpace(nestedMapString(incoming, "provisioning", "filesystem", "type"))
+				if eFS == "" || pFS == "" || eFS != pFS {
+					return nil, fmt.Errorf("%w: UserVolumeConfig %s filesystem.type mismatch (%q vs %q)", ErrTalosConfigConflict, trimmedName, eFS, pFS)
+				}
+			}
+			if err := verifyDocCompatible(existing, incoming, trimmedKind+"/"+trimmedName); err != nil {
+				return nil, err
+			}
+			return docs, nil
 		}
 	}
-	return append(docs, incoming)
+	return append(docs, incoming), nil
 }
 
-func mergeTalosMap(base, patch map[string]any, prefix string) map[string]any {
+func nestedMapString(doc map[string]any, keys ...string) string {
+	var cur any = doc
+	for _, k := range keys {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return ""
+		}
+		cur = m[k]
+	}
+	s, _ := cur.(string)
+	return s
+}
+
+func verifyDocCompatible(existing, incoming map[string]any, prefix string) error {
+	for k, iv := range incoming {
+		ev, exists := existing[k]
+		if !exists {
+			continue
+		}
+		fullKey := k
+		if prefix != "" {
+			fullKey = prefix + "." + k
+		}
+		eMap, eIsMap := ev.(map[string]any)
+		iMap, iIsMap := iv.(map[string]any)
+		if eIsMap && iIsMap {
+			if err := verifyDocCompatible(eMap, iMap, fullKey); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasSuffix(fullKey, ".provisioning.diskSelector.match") || strings.HasSuffix(fullKey, ".provisioning.filesystem.type") {
+			eStr, eOK := ev.(string)
+			iStr, iOK := iv.(string)
+			if eOK && iOK && strings.TrimSpace(eStr) == strings.TrimSpace(iStr) {
+				continue
+			}
+		}
+		if !reflect.DeepEqual(ev, iv) {
+			return fmt.Errorf("%w: field %s conflicts with existing value", ErrTalosConfigConflict, fullKey)
+		}
+	}
+	return nil
+}
+
+func mergeTalosMap(base, patch map[string]any, prefix string) (map[string]any, error) {
 	out := make(map[string]any, len(base)+len(patch))
 	for k, v := range base {
 		out[k] = v
@@ -632,7 +709,11 @@ func mergeTalosMap(base, patch map[string]any, prefix string) map[string]any {
 		bMap, bIsMap := bv.(map[string]any)
 		pMap, pIsMap := pv.(map[string]any)
 		if bIsMap && pIsMap {
-			out[k] = mergeTalosMap(bMap, pMap, fullKey)
+			merged, err := mergeTalosMap(bMap, pMap, fullKey)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = merged
 			continue
 		}
 		bSlice, bIsSlice := bv.([]any)
@@ -640,20 +721,30 @@ func mergeTalosMap(base, patch map[string]any, prefix string) map[string]any {
 		if bIsSlice && pIsSlice {
 			switch fullKey {
 			case "machine.kernel.modules":
-				out[k] = mergeMapSliceByKey(bSlice, pSlice, "name")
+				merged, err := mergeKernelModules(bSlice, pSlice)
+				if err != nil {
+					return nil, err
+				}
+				out[k] = merged
 			case "machine.kubelet.extraMounts":
-				out[k] = mergeMapSliceByKey(bSlice, pSlice, "destination")
+				merged, err := mergeExtraMounts(bSlice, pSlice)
+				if err != nil {
+					return nil, err
+				}
+				out[k] = merged
 			default:
 				out[k] = mergeUniqueSlice(bSlice, pSlice)
 			}
 			continue
 		}
-		out[k] = pv
+		if !reflect.DeepEqual(bv, pv) {
+			return nil, fmt.Errorf("%w: field %s conflicts with existing value", ErrTalosConfigConflict, fullKey)
+		}
 	}
-	return out
+	return out, nil
 }
 
-func mergeMapSliceByKey(base, patch []any, key string) []any {
+func mergeKernelModules(base, patch []any) ([]any, error) {
 	out := append([]any(nil), base...)
 	for _, item := range patch {
 		pm, ok := item.(map[string]any)
@@ -663,26 +754,154 @@ func mergeMapSliceByKey(base, patch []any, key string) []any {
 			}
 			continue
 		}
-		pk, _ := pm[key].(string)
-		replaced := false
-		if pk != "" {
-			for i, existing := range out {
+		pName, _ := pm["name"].(string)
+		trimmedName := strings.TrimSpace(pName)
+		matched := false
+		if trimmedName != "" {
+			for _, existing := range out {
 				em, eOK := existing.(map[string]any)
 				if !eOK {
 					continue
 				}
-				if ek, _ := em[key].(string); ek == pk {
-					out[i] = pm
-					replaced = true
-					break
+				eName, _ := em["name"].(string)
+				if strings.TrimSpace(eName) != trimmedName {
+					continue
 				}
+				if err := verifyDocCompatible(em, pm, "machine.kernel.modules["+trimmedName+"]"); err != nil {
+					return nil, err
+				}
+				matched = true
+				break
 			}
 		}
-		if !replaced && !sliceContainsEqual(out, item) {
+		if !matched && !sliceContainsEqual(out, item) {
 			out = append(out, item)
 		}
 	}
-	return out
+	return out, nil
+}
+
+func normalizeCleanPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return path.Clean(trimmed)
+}
+
+func toStringSlice(raw any) ([]string, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v, true
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, elem := range v {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func extraMountOptionsCompatible(existingRaw, patchRaw any, dest string) error {
+	patchOpts, ok := toStringSlice(patchRaw)
+	if !ok {
+		return fmt.Errorf("%w: extraMount %s has invalid patch options", ErrTalosConfigConflict, dest)
+	}
+	existingOpts, ok := toStringSlice(existingRaw)
+	if !ok {
+		return fmt.Errorf("%w: extraMount %s has invalid existing options", ErrTalosConfigConflict, dest)
+	}
+	have := make(map[string]bool, len(existingOpts))
+	for _, opt := range existingOpts {
+		trimmed := strings.TrimSpace(opt)
+		if trimmed != "" {
+			have[trimmed] = true
+		}
+	}
+	for _, req := range patchOpts {
+		r := strings.TrimSpace(req)
+		if r == "" {
+			continue
+		}
+		if !have[r] {
+			return fmt.Errorf("%w: extraMount %s missing required option %q", ErrTalosConfigConflict, dest, r)
+		}
+		if r == "rw" && have["ro"] {
+			return fmt.Errorf("%w: extraMount %s has contradictory rw/ro options", ErrTalosConfigConflict, dest)
+		}
+		if r == "ro" && have["rw"] {
+			return fmt.Errorf("%w: extraMount %s has contradictory ro/rw options", ErrTalosConfigConflict, dest)
+		}
+		if r == "rshared" && (have["private"] || have["rprivate"] || have["slave"] || have["rslave"]) {
+			return fmt.Errorf("%w: extraMount %s propagation conflicts with rshared", ErrTalosConfigConflict, dest)
+		}
+	}
+	return nil
+}
+
+func mergeExtraMounts(base, patch []any) ([]any, error) {
+	out := append([]any(nil), base...)
+	for _, item := range patch {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			if !sliceContainsEqual(out, item) {
+				out = append(out, item)
+			}
+			continue
+		}
+		pDest := normalizeCleanPath(nestedMapString(pm, "destination"))
+		matched := false
+		if pDest != "" {
+			for _, existing := range out {
+				em, eOK := existing.(map[string]any)
+				if !eOK {
+					continue
+				}
+				eDest := normalizeCleanPath(nestedMapString(em, "destination"))
+				if eDest != pDest {
+					continue
+				}
+				eSrc := normalizeCleanPath(nestedMapString(em, "source"))
+				pSrc := normalizeCleanPath(nestedMapString(pm, "source"))
+				if eSrc != pSrc {
+					return nil, fmt.Errorf("%w: extraMount %s source mismatch (%q vs %q)", ErrTalosConfigConflict, pDest, eSrc, pSrc)
+				}
+				eType := strings.TrimSpace(nestedMapString(em, "type"))
+				pType := strings.TrimSpace(nestedMapString(pm, "type"))
+				if eType != pType {
+					return nil, fmt.Errorf("%w: extraMount %s type mismatch (%q vs %q)", ErrTalosConfigConflict, pDest, eType, pType)
+				}
+				if pOpts, hasOpts := pm["options"]; hasOpts {
+					if err := extraMountOptionsCompatible(em["options"], pOpts, pDest); err != nil {
+						return nil, err
+					}
+				}
+				for k, pv := range pm {
+					if k == "destination" || k == "source" || k == "type" || k == "options" {
+						continue
+					}
+					if ev, exists := em[k]; exists && !reflect.DeepEqual(ev, pv) {
+						return nil, fmt.Errorf("%w: extraMount %s field %s conflicts with existing value", ErrTalosConfigConflict, pDest, k)
+					}
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && !sliceContainsEqual(out, item) {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 func mergeUniqueSlice(base, patch []any) []any {

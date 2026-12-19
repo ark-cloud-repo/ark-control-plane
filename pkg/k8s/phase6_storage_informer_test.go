@@ -19,6 +19,7 @@ import (
 type recordedBackendState struct {
 	seq         uint64
 	status      arkv1.StorageBackendStatus
+	driverReady bool
 	detail      string
 	readyPods   uint32
 	desiredPods uint32
@@ -37,11 +38,12 @@ func newFakeStorageRuntimeObserver() *fakeStorageRuntimeObserver {
 	}
 }
 
-func (f *fakeStorageRuntimeObserver) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
+func (f *fakeStorageRuntimeObserver) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32) {
 	f.mu.Lock()
 	rec := recordedBackendState{
 		seq:         seq,
 		status:      status,
+		driverReady: driverReady,
 		detail:      detail,
 		readyPods:   readyPods,
 		desiredPods: desiredPods,
@@ -387,11 +389,11 @@ type managerStorageObserverBridge struct {
 	history []recordedBackendState
 }
 
-func (b *managerStorageObserverBridge) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
-	changed := b.mgr.UpdateBackendRuntimeStateVersioned(backendID, seq, status, detail, readyPods, desiredPods)
+func (b *managerStorageObserverBridge) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32) {
+	changed := b.mgr.UpdateBackendRuntimeStateVersioned(backendID, seq, status, driverReady, detail, readyPods, desiredPods)
 	if changed {
 		b.mu.Lock()
-		b.history = append(b.history, recordedBackendState{seq: seq, status: status, detail: detail, readyPods: readyPods, desiredPods: desiredPods})
+		b.history = append(b.history, recordedBackendState{seq: seq, status: status, driverReady: driverReady, detail: detail, readyPods: readyPods, desiredPods: desiredPods})
 		b.mu.Unlock()
 	}
 }
@@ -596,11 +598,133 @@ func TestInformerOutOfOrderDelayedReadyCannotOverwriteDegraded(t *testing.T) {
 	if snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
 		t.Fatalf("unversioned optimistic update must not consume next observer seq, got %+v", snap)
 	}
-	if mgr.UpdateBackendRuntimeStateVersioned("csi-driver-nfs", prevSeq, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, "stale", 0, 0) {
+	if mgr.UpdateBackendRuntimeStateVersioned("csi-driver-nfs", prevSeq, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, false, "stale", 0, 0) {
 		t.Fatalf("stale seq=%d should still be rejected after unversioned update", prevSeq)
 	}
 	snap, _ = mgr.GetBackendSnapshot(ctx, "csi-driver-nfs")
 	if snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
 		t.Fatalf("stale seq overwrote READY after unversioned update: %+v", snap)
+	}
+}
+
+func TestInformerRookCephOperatorVsRBDDriverDefaultSwitch(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.OpenBare(filepath.Join(t.TempDir(), "state.git"), gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+	store := cache.NewStore(true)
+	fence := &informerStubFenceClient{liveSCs: map[string]bool{"local-path": true, "ceph-pool": true}}
+	mgr := storageadmin.NewManager(storageadmin.ManagerOptions{
+		Store: store, Engine: eng, FenceClient: fence, SingleNode: true, PollTimeout: 50 * time.Millisecond,
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("EnsureStorageInfraSeed: %v", err)
+	}
+	hrYAML, err := storageadmin.RenderHelmReleaseYAML(storageadmin.BackendSpec{ID: "rook-ceph", Namespace: "rook-ceph", ChartName: "rook-ceph", ChartVer: "1.16.x", RepoName: "rook-release"}, true)
+	if err != nil {
+		t.Fatalf("RenderHelmReleaseYAML: %v", err)
+	}
+	scYAML, err := storageadmin.RenderStorageClassYAML("ceph-pool", "rook-ceph.rbd.csi.ceph.com", "rook-ceph", "Delete", "WaitForFirstConsumer", false, false, nil, nil)
+	if err != nil {
+		t.Fatalf("RenderStorageClassYAML: %v", err)
+	}
+	cephClusterYAML := []byte("apiVersion: ceph.rook.io/v1\nkind: CephCluster\nmetadata:\n  name: rook-ceph\n  namespace: rook-ceph\n")
+	if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "add rook-ceph pool", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+		{Path: storageadmin.BackendGitPath("rook-ceph"), Content: hrYAML},
+		{Path: storageadmin.PoolGitPath("ceph-pool"), Content: scYAML},
+		{Path: storageadmin.RookCephClusterGitPath, Content: cephClusterYAML},
+	}); err != nil {
+		t.Fatalf("CommitBundle rook-ceph: %v", err)
+	}
+	syncer := NewClusterSyncer(nil, store, "")
+	bridge := &managerStorageObserverBridge{mgr: mgr}
+	syncer.SetStorageRuntimeObserver(bridge)
+
+	opPod := makeTestCSIPodWithLabelsAndOwner("rook-ceph", "rook-ceph-operator-0", "Running", true, map[string]any{"app": "rook-ceph-operator"}, "ReplicaSet")
+	provPod := makeTestCSIPodWithLabelsAndOwner("rook-ceph", "csi-rbdplugin-provisioner-0", "Running", true, map[string]any{"app": "csi-rbdplugin-provisioner"}, "ReplicaSet")
+	nodePod := makeTestCSIPodWithLabelsAndOwner("rook-ceph", "csi-rbdplugin-0", "Running", true, map[string]any{"app": "csi-rbdplugin"}, "DaemonSet")
+
+	syncer.HandleHelmReleaseUpsert(makeTestHelmReleaseWithGen("rook-ceph", "rook-ceph", false, 1, 1, true, true, 1, "InstallSucceeded", ""))
+	syncer.HandlePodUpsert(opPod)
+	snap, _ := mgr.GetBackendSnapshot(ctx, "rook-ceph")
+	if snap == nil || snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY || snap.ReadyPods != 1 || snap.DesiredPods != 1 {
+		t.Fatalf("expected operator-only rook-ceph backend READY 1/1 for cluster creation, got %+v", snap)
+	}
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); !errors.Is(err, storageadmin.ErrBackendNotReady) {
+		t.Fatalf("expected SetDefaultStoragePool rejected with operator only, got %v", err)
+	}
+
+	syncer.HandlePodUpsert(provPod)
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); !errors.Is(err, storageadmin.ErrBackendNotReady) {
+		t.Fatalf("expected SetDefaultStoragePool rejected without csi-rbdplugin node pod, got %v", err)
+	}
+
+	syncer.HandlePodUpsert(nodePod)
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); err != nil {
+		t.Fatalf("expected SetDefaultStoragePool allowed with operator+provisioner+node ready, got %v", err)
+	}
+
+	syncer.HandlePodUpsert(makeTestCSIPodWithLabelsAndOwner("local-path-storage", "local-path-provisioner-0", "Running", true, map[string]any{"app": "local-path-provisioner"}, "ReplicaSet"))
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "local-path"}); err != nil {
+		t.Fatalf("expected switch back to local-path to succeed, got %v", err)
+	}
+
+	syncer.HandlePodDelete(provPod)
+	snap, _ = mgr.GetBackendSnapshot(ctx, "rook-ceph")
+	if snap == nil || snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
+		t.Fatalf("expected rook-ceph backend status to remain READY while operator runs, got %+v", snap)
+	}
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); !errors.Is(err, storageadmin.ErrBackendNotReady) {
+		t.Fatalf("expected SetDefaultStoragePool rejected after last csi-rbdplugin-provisioner deleted, got %v", err)
+	}
+
+	syncer.HandlePodUpsert(provPod)
+	syncer.HandlePodDelete(nodePod)
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); !errors.Is(err, storageadmin.ErrBackendNotReady) {
+		t.Fatalf("expected SetDefaultStoragePool rejected after last csi-rbdplugin node pod deleted, got %v", err)
+	}
+
+	syncer.HandlePodUpsert(nodePod)
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "ceph-pool"}); err != nil {
+		t.Fatalf("expected SetDefaultStoragePool allowed once both RBD pods restored, got %v", err)
+	}
+}
+
+func TestInformerTerminatingHelmReleaseDropsReady(t *testing.T) {
+	ctx := context.Background()
+	syncer, mgr, _ := setupInformerStorageManager(t)
+
+	ctrlPod := makeTestCSIPodWithLabelsAndOwner("csi-nfs", "csi-nfs-controller-0", "Running", true, map[string]any{"app": "csi-nfs-controller"}, "ReplicaSet")
+	nodePod := makeTestCSIPodWithLabelsAndOwner("csi-nfs", "csi-nfs-node-0", "Running", true, map[string]any{"app": "csi-nfs-node"}, "DaemonSet")
+	syncer.HandleHelmReleaseUpsert(makeTestHelmReleaseWithGen("csi-nfs", "csi-driver-nfs", false, 1, 1, true, true, 1, "InstallSucceeded", ""))
+	syncer.HandlePodUpsert(ctrlPod)
+	syncer.HandlePodUpsert(nodePod)
+
+	snap, _ := mgr.GetBackendSnapshot(ctx, "csi-driver-nfs")
+	if snap == nil || snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
+		t.Fatalf("expected READY before HelmRelease deletion starts, got %+v", snap)
+	}
+
+	terminatingHR := makeTestHelmReleaseWithGen("csi-nfs", "csi-driver-nfs", false, 1, 1, true, true, 1, "InstallSucceeded", "")
+	metaObj := terminatingHR.Object["metadata"].(map[string]any)
+	metaObj["deletionTimestamp"] = "2026-12-18T19:00:00Z"
+	metaObj["finalizers"] = []any{"finalizers.fluxcd.io"}
+	syncer.HandleHelmReleaseUpsert(terminatingHR)
+
+	snap, _ = mgr.GetBackendSnapshot(ctx, "csi-driver-nfs")
+	if snap == nil || snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING {
+		t.Fatalf("expected terminating HelmRelease to drop READY immediately to SUSPENDING, got %+v", snap)
+	}
+	if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "127.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-pool"}); !errors.Is(err, storageadmin.ErrBackendNotReady) {
+		t.Fatalf("expected SetDefaultStoragePool rejected while HelmRelease is terminating, got %v", err)
+	}
+
+	syncer.HandleHelmReleaseDelete(terminatingHR)
+	syncer.HandlePodDelete(ctrlPod)
+	syncer.HandlePodDelete(nodePod)
+	snap, _ = mgr.GetBackendSnapshot(ctx, "csi-driver-nfs")
+	if snap == nil || snap.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY {
+		t.Fatalf("expected STANDBY after HelmRelease and pods deleted, got %+v", snap)
 	}
 }

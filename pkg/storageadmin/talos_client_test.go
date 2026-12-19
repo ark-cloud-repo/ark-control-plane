@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -256,23 +257,29 @@ machine:
     modules:
       - name: openvswitch
       - name: iscsi_tcp
+        parameters:
+          - max_lun=512
   kubelet:
     extraMounts:
-      - destination: /var/mnt/ark-old
+      - destination: /var/mnt/ark-11112222
         type: bind
-        source: /var/mnt/ark-old
-        options: [bind, rshared, rw]
+        source: /var/mnt/ark-11112222
+        options: [bind, rshared, rw, noatime]
 cluster:
   clusterName: ark-lab
 ---
 apiVersion: v1alpha1
 kind: UserVolumeConfig
 name: ark-11112222
+encryption:
+  provider: luks2
 provisioning:
   diskSelector:
-    match: disk.wwid == "old"
+    match: disk.wwid == "same"
   filesystem:
     type: xfs
+  minSize: 10GiB
+  grow: false
 `)
 	patchYAML := []byte(`machine:
   kernel:
@@ -281,13 +288,13 @@ provisioning:
       - name: configfs
   kubelet:
     extraMounts:
-      - destination: /var/mnt/ark-old
+      - destination: /var/mnt/ark-11112222
         type: bind
-        source: /var/mnt/ark-old
+        source: /var/mnt/ark-11112222
         options: [bind, rshared, rw]
-      - destination: /var/mnt/ark-new
+      - destination: /var/mnt/ark-33334444
         type: bind
-        source: /var/mnt/ark-new
+        source: /var/mnt/ark-33334444
         options: [bind, rshared, rw]
 ---
 apiVersion: v1alpha1
@@ -295,7 +302,7 @@ kind: UserVolumeConfig
 name: ark-11112222
 provisioning:
   diskSelector:
-    match: disk.wwid == "updated"
+    match: disk.wwid == "same"
   filesystem:
     type: xfs
 ---
@@ -313,14 +320,14 @@ provisioning:
 		t.Fatalf("MergeTalosMachineConfigPatch: %v", err)
 	}
 	text := string(merged)
-	if strings.Count(text, "name: iscsi_tcp") != 1 || !strings.Contains(text, "name: configfs") || !strings.Contains(text, "name: openvswitch") {
+	if strings.Count(text, "name: iscsi_tcp") != 1 || !strings.Contains(text, "max_lun=512") || !strings.Contains(text, "name: configfs") || !strings.Contains(text, "name: openvswitch") {
 		t.Fatalf("kernel modules not deduplicated/preserved:\n%s", text)
 	}
-	if strings.Count(text, "destination: /var/mnt/ark-old") != 1 || !strings.Contains(text, "destination: /var/mnt/ark-new") {
-		t.Fatalf("extraMounts not deduplicated/appended:\n%s", text)
+	if strings.Count(text, "destination: /var/mnt/ark-11112222") != 1 || !strings.Contains(text, "noatime") || !strings.Contains(text, "destination: /var/mnt/ark-33334444") {
+		t.Fatalf("extraMounts not preserved/appended:\n%s", text)
 	}
-	if strings.Count(text, "name: ark-11112222") != 1 || !strings.Contains(text, `disk.wwid == "updated"`) || !strings.Contains(text, "name: ark-33334444") {
-		t.Fatalf("UserVolumeConfig docs not upserted cleanly:\n%s", text)
+	if strings.Count(text, "name: ark-11112222") != 1 || !strings.Contains(text, `disk.wwid == "same"`) || !strings.Contains(text, "provider: luks2") || !strings.Contains(text, "minSize: 10GiB") || !strings.Contains(text, "grow: false") || !strings.Contains(text, "name: ark-33334444") {
+		t.Fatalf("UserVolumeConfig existing fields not preserved or new doc missing:\n%s", text)
 	}
 	if !strings.Contains(text, "clusterName: ark-lab") {
 		t.Fatalf("cluster section lost during merge:\n%s", text)
@@ -413,4 +420,81 @@ func TestInClusterTalosClientGRPCAndErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInClusterTalosClientConflictRejectsBeforeApplyAndRetryPreservesConfig(t *testing.T) {
+	ctx := context.Background()
+	certs := generateTestTalosMTLS(t)
+	stableID := "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4"
+	patchYAML, _, mountPath, err := RenderTalosUserVolumePatch("ark-lab-01", stableID, 107374182400, "naa.5000c500a1b2c3d4", "SER123")
+	if err != nil {
+		t.Fatalf("RenderTalosUserVolumePatch: %v", err)
+	}
+	volName := strings.TrimPrefix(mountPath, "/var/mnt/")
+
+	conflictCases := []struct {
+		name   string
+		baseMC string
+	}{
+		{
+			name: "user_volume_selector_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && disk.wwid == \"naa.other\"'\n  filesystem:\n    type: xfs\n",
+		},
+		{
+			name: "user_volume_filesystem_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  type: controlplane\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+				"\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  filesystem:\n    type: ext4\n",
+		},
+		{
+			name: "extra_mount_source_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
+				"\n        type: bind\n        source: /var/mnt/other-disk\n        options: [bind, rshared, rw]\n",
+		},
+		{
+			name: "extra_mount_options_conflict",
+			baseMC: "version: v1alpha1\nmachine:\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
+				"\n        type: bind\n        source: " + mountPath + "\n        options: [bind, ro]\n",
+		},
+	}
+
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, paths, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(tc.baseMC), func(string, uint64) (string, string, []byte) {
+				return "0", "", encodeTestApplyResponse("", 0, "")
+			})
+			cfgPath := writeTestTalosConfig(t, t.TempDir(), []string{srv.Listener.Addr().String()}, certs)
+			cli := NewInClusterTalosClient(InClusterTalosClientOptions{ConfigPath: cfgPath})
+			err := cli.ApplyConfigurationNoReboot(ctx, "ark-lab-01", patchYAML)
+			if !errors.Is(err, ErrTalosConfigConflict) {
+				t.Fatalf("expected ErrTalosConfigConflict, got %v", err)
+			}
+			if len(*paths) != 1 || (*paths)[0] != talosCOSIGetMethod || len(*appliedYAMLs) != 0 {
+				t.Fatalf("expected 0 ApplyConfiguration calls on conflict, paths=%v applied=%d", *paths, len(*appliedYAMLs))
+			}
+		})
+	}
+
+	t.Run("idempotent_retry_preserves_existing_fields_and_options", func(t *testing.T) {
+		baseMC := "version: v1alpha1\nmachine:\n  kernel:\n    modules:\n      - name: iscsi_tcp\n        parameters:\n          - max_lun=512\n  kubelet:\n    extraMounts:\n      - destination: " + mountPath +
+			"\n        type: bind\n        source: " + mountPath + "\n        options: [bind, rshared, rw, noatime]\n---\napiVersion: v1alpha1\nkind: UserVolumeConfig\nname: " + volName +
+			"\nencryption:\n  provider: luks2\nprovisioning:\n  diskSelector:\n    match: '!system_disk && !disk.readonly && disk.wwid == \"naa.5000c500a1b2c3d4\" && disk.size == 107374182400u'\n  filesystem:\n    type: xfs\n  grow: false\n"
+		srv, paths, _, appliedYAMLs := startFakeTalosServer(t, certs, []byte(baseMC), func(string, uint64) (string, string, []byte) {
+			return "0", "", encodeTestApplyResponse("", 0, "")
+		})
+		cfgPath := writeTestTalosConfig(t, t.TempDir(), []string{srv.Listener.Addr().String()}, certs)
+		cli := NewInClusterTalosClient(InClusterTalosClientOptions{ConfigPath: cfgPath})
+		if err := cli.ApplyConfigurationNoReboot(ctx, "ark-lab-01", patchYAML); err != nil {
+			t.Fatalf("expected idempotent retry to succeed, got %v", err)
+		}
+		if len(*paths) != 2 || (*paths)[1] != talosApplyConfigMethod || len(*appliedYAMLs) != 1 {
+			t.Fatalf("expected 1 ApplyConfiguration call, paths=%v applied=%d", *paths, len(*appliedYAMLs))
+		}
+		sent := (*appliedYAMLs)[0]
+		for _, want := range []string{"max_lun=512", "noatime", "provider: luks2", "grow: false"} {
+			if !strings.Contains(sent, want) {
+				t.Fatalf("expected retry YAML to preserve %q:\n%s", want, sent)
+			}
+		}
+	})
 }

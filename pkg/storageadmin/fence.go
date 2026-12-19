@@ -1383,13 +1383,78 @@ func (k *KubeFenceClusterClient) VerifyBackendWorkloadReady(ctx context.Context,
 		if err != nil {
 			return fmt.Errorf("%w: query CephCluster/rook-ceph: %v", ErrBackendNotReady, err)
 		}
+		if obj.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("%w: CephCluster/rook-ceph is terminating", ErrBackendNotReady)
+		}
 		if !cephClusterHasDevices(obj.Object) || !cephClusterReady(obj.Object) {
 			return fmt.Errorf("%w: CephCluster/rook-ceph is not Ready with storage devices", ErrBackendNotReady)
+		}
+		if k.kube == nil {
+			return fmt.Errorf("%w: Kubernetes client unavailable to verify rook-ceph RBD CSI pods", ErrBackendNotReady)
+		}
+		pods, err := k.kube.CoreV1().Pods("rook-ceph").List(ctx, metav1.ListOptions{ResourceVersion: ""})
+		if err != nil {
+			return fmt.Errorf("%w: list rook-ceph pods: %v", ErrBackendNotReady, err)
+		}
+		var readyOperator, readyProvisioner, readyNode, unreadyMatched int
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			app := p.Labels["app"]
+			switch {
+			case app == "rook-ceph-operator" && podHasOwnerKind(p, "ReplicaSet"):
+				if podIsReady(p) {
+					readyOperator++
+				} else {
+					unreadyMatched++
+				}
+			case app == "csi-rbdplugin-provisioner" && podHasOwnerKind(p, "ReplicaSet"):
+				if podIsReady(p) {
+					readyProvisioner++
+				} else {
+					unreadyMatched++
+				}
+			case app == "csi-rbdplugin" && podHasOwnerKind(p, "DaemonSet"):
+				if podIsReady(p) {
+					readyNode++
+				} else {
+					unreadyMatched++
+				}
+			}
+		}
+		if readyOperator == 0 || readyProvisioner == 0 || readyNode == 0 || unreadyMatched > 0 {
+			return fmt.Errorf("%w: rook-ceph RBD CSI driver pods not ready (operator=%d provisioner=%d node=%d unready=%d)", ErrBackendNotReady, readyOperator, readyProvisioner, readyNode, unreadyMatched)
 		}
 		return nil
 	default:
 		return nil
 	}
+}
+
+func podHasOwnerKind(p *corev1.Pod, kind string) bool {
+	if p == nil {
+		return false
+	}
+	for _, ref := range p.OwnerReferences {
+		if ref.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func podIsReady(p *corev1.Pod) bool {
+	if p == nil || p.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func longhornDiskReady(st map[string]any) bool {

@@ -55,12 +55,13 @@ type ImageRuntimeObserver interface {
 }
 
 type StorageRuntimeObserver interface {
-	UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32)
+	UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32)
 }
 
 type helmReleaseRuntimeState struct {
 	present                 bool
 	suspended               bool
+	deleting                bool
 	generation              int64
 	observedGeneration      int64
 	readyKnown              bool
@@ -79,6 +80,7 @@ type storageRuntimeNotification struct {
 	backendID   string
 	seq         uint64
 	status      arkv1.StorageBackendStatus
+	driverReady bool
 	detail      string
 	readyPods   uint32
 	desiredPods uint32
@@ -1995,6 +1997,23 @@ func missingRequiredCSIComponents(backendID string, readyByComponent map[string]
 	return missing
 }
 
+func requiredDefaultPoolCSIComponents(backendID string) []string {
+	if backendID == "rook-ceph" {
+		return []string{"operator", "csi-provisioner", "csi-node"}
+	}
+	return requiredCSIComponents(backendID)
+}
+
+func missingRequiredDefaultPoolCSIComponents(backendID string, readyByComponent map[string]uint32) []string {
+	var missing []string
+	for _, comp := range requiredDefaultPoolCSIComponents(backendID) {
+		if readyByComponent[comp] == 0 {
+			missing = append(missing, comp)
+		}
+	}
+	return missing
+}
+
 func computeBackendRuntimeLocked(backendID string, pods map[string]csiPodRuntimeEntry, hr helmReleaseRuntimeState) storageRuntimeNotification {
 	desired := uint32(len(pods))
 	var ready uint32
@@ -2006,9 +2025,10 @@ func computeBackendRuntimeLocked(backendID string, pods map[string]csiPodRuntime
 		}
 	}
 	missing := missingRequiredCSIComponents(backendID, readyByComponent)
+	missingDefault := missingRequiredDefaultPoolCSIComponents(backendID, readyByComponent)
 	if backendID == "local-path" {
 		if len(missing) == 0 && ready > 0 && ready >= desired {
-			return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, readyPods: ready, desiredPods: desired}
+			return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, driverReady: true, readyPods: ready, desiredPods: desired}
 		}
 		if desired > 0 {
 			return storageRuntimeNotification{
@@ -2023,6 +2043,16 @@ func computeBackendRuntimeLocked(backendID string, pods map[string]csiPodRuntime
 			backendID: backendID,
 			status:    arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING,
 			detail:    "waiting for local-path-provisioner pod",
+		}
+	}
+	if hr.present && hr.deleting {
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING,
+			driverReady: false,
+			detail:      "HelmRelease is terminating",
+			readyPods:   ready,
+			desiredPods: desired,
 		}
 	}
 	if hr.present && hr.suspended {
@@ -2093,7 +2123,19 @@ func computeBackendRuntimeLocked(backendID string, pods map[string]csiPodRuntime
 		}
 	}
 	if len(missing) == 0 && ready > 0 && ready >= desired {
-		return storageRuntimeNotification{backendID: backendID, status: arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, readyPods: ready, desiredPods: desired}
+		driverReady := len(missingDefault) == 0
+		detail := ""
+		if !driverReady {
+			detail = "missing required CSI driver pod(s): " + strings.Join(missingDefault, ", ")
+		}
+		return storageRuntimeNotification{
+			backendID:   backendID,
+			status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY,
+			driverReady: driverReady,
+			detail:      detail,
+			readyPods:   ready,
+			desiredPods: desired,
+		}
 	}
 	if len(missing) > 0 {
 		return storageRuntimeNotification{
@@ -2145,7 +2187,7 @@ func (s *ClusterSyncer) emitBackendRuntimeNotification(note storageRuntimeNotifi
 	}
 	s.storageEmitMu.Lock()
 	defer s.storageEmitMu.Unlock()
-	obs.UpdateBackendRuntimeState(note.backendID, note.seq, note.status, note.detail, note.readyPods, note.desiredPods)
+	obs.UpdateBackendRuntimeState(note.backendID, note.seq, note.status, note.driverReady, note.detail, note.readyPods, note.desiredPods)
 }
 
 func (s *ClusterSyncer) recordCSIPodUpsert(u *unstructured.Unstructured) {
@@ -2225,6 +2267,7 @@ func parseHelmReleaseRuntimeState(u *unstructured.Unstructured) helmReleaseRunti
 	st := helmReleaseRuntimeState{
 		present:            true,
 		suspended:          suspended,
+		deleting:           u.GetDeletionTimestamp() != nil,
 		generation:         u.GetGeneration(),
 		observedGeneration: nestedInt64(u.Object, "status", "observedGeneration"),
 	}

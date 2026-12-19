@@ -121,6 +121,7 @@ type Manager struct {
 type backendRuntimeState struct {
 	Seq          uint64
 	Status       arkv1.StorageBackendStatus
+	DriverReady  bool
 	StatusDetail string
 	ReadyPods    uint32
 	DesiredPods  uint32
@@ -192,6 +193,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		backendStates: map[string]backendRuntimeState{
 			"local-path": {
 				Status:      arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY,
+				DriverReady: true,
 				ReadyPods:   1,
 				DesiredPods: 1,
 			},
@@ -212,10 +214,14 @@ func (m *Manager) SetDiskObserver(fn func(arkv1.WatchEventType, string, string, 
 }
 
 func (m *Manager) UpdateBackendRuntimeState(backendID string, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) bool {
-	return m.UpdateBackendRuntimeStateVersioned(backendID, 0, status, detail, readyPods, desiredPods)
+	driverReady := status == arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY
+	return m.UpdateBackendRuntimeStateVersioned(backendID, 0, status, driverReady, detail, readyPods, desiredPods)
 }
 
-func (m *Manager) UpdateBackendRuntimeStateVersioned(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) bool {
+func (m *Manager) UpdateBackendRuntimeStateVersioned(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32) bool {
+	if status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
+		driverReady = false
+	}
 	m.invMu.Lock()
 	prev, had := m.backendStates[backendID]
 	if seq > 0 && had && prev.Seq > 0 && seq <= prev.Seq {
@@ -226,10 +232,11 @@ func (m *Manager) UpdateBackendRuntimeStateVersioned(backendID string, seq uint6
 	if effSeq == 0 {
 		effSeq = prev.Seq
 	}
-	changed := !had || prev.Status != status || prev.StatusDetail != detail || prev.ReadyPods != readyPods || prev.DesiredPods != desiredPods
+	changed := !had || prev.Status != status || prev.DriverReady != driverReady || prev.StatusDetail != detail || prev.ReadyPods != readyPods || prev.DesiredPods != desiredPods
 	m.backendStates[backendID] = backendRuntimeState{
 		Seq:          effSeq,
 		Status:       status,
+		DriverReady:  driverReady,
 		StatusDetail: detail,
 		ReadyPods:    readyPods,
 		DesiredPods:  desiredPods,
@@ -1363,6 +1370,9 @@ func (m *Manager) verifyPoolReadyForDefault(ctx context.Context, cur map[string]
 	m.invMu.RUnlock()
 	if rt.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY {
 		return fmt.Errorf("%w: backend %s is %s (must be READY)", ErrBackendNotReady, target.BackendID, rt.Status.String())
+	}
+	if !rt.DriverReady {
+		return fmt.Errorf("%w: backend %s CSI driver pods are not ready for default pool", ErrBackendNotReady, target.BackendID)
 	}
 	switch target.BackendID {
 	case "longhorn":

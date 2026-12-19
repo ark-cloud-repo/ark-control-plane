@@ -814,11 +814,11 @@ func configureStorageAdminOptions(
 	return storageOpts
 }
 
-func (o *clusterStorageObserver) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, detail string, readyPods, desiredPods uint32) {
+func (o *clusterStorageObserver) UpdateBackendRuntimeState(backendID string, seq uint64, status arkv1.StorageBackendStatus, driverReady bool, detail string, readyPods, desiredPods uint32) {
 	if o == nil || o.mgr == nil {
 		return
 	}
-	if o.mgr.UpdateBackendRuntimeStateVersioned(backendID, seq, status, detail, readyPods, desiredPods) && o.srv != nil {
+	if o.mgr.UpdateBackendRuntimeStateVersioned(backendID, seq, status, driverReady, detail, readyPods, desiredPods) && o.srv != nil {
 		ctx := o.ctx
 		if ctx == nil {
 			ctx = context.Background()

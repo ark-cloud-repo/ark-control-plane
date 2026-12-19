@@ -141,7 +141,7 @@ func TestExtractProbeCAPEMAndClusterStorageObserver(t *testing.T) {
 	}
 
 	obs := &clusterStorageObserver{ctx: ctx, mgr: mgr, srv: srv}
-	obs.UpdateBackendRuntimeState("csi-driver-nfs", 1, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
+	obs.UpdateBackendRuntimeState("csi-driver-nfs", 1, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, true, "", 1, 1)
 	if !stream.Receive() {
 		t.Fatalf("expected broadcast on changed backend runtime state, err=%v", stream.Err())
 	}
@@ -149,7 +149,7 @@ func TestExtractProbeCAPEMAndClusterStorageObserver(t *testing.T) {
 		t.Fatalf("unexpected WatchStorageBackends message: %+v", stream.Msg())
 	}
 
-	obs.UpdateBackendRuntimeState("csi-driver-nfs", 2, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, "helm failed", 0, 1)
+	obs.UpdateBackendRuntimeState("csi-driver-nfs", 2, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, false, "helm failed", 0, 1)
 	if !stream.Receive() {
 		t.Fatalf("expected broadcast on DEGRADED state, err=%v", stream.Err())
 	}
@@ -157,8 +157,8 @@ func TestExtractProbeCAPEMAndClusterStorageObserver(t *testing.T) {
 		t.Fatalf("expected DEGRADED update, got %+v", stream.Msg())
 	}
 
-	obs.UpdateBackendRuntimeState("csi-driver-nfs", 1, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 1, 1)
-	obs.UpdateBackendRuntimeState("csi-driver-nfs", 2, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, "helm failed", 0, 1)
+	obs.UpdateBackendRuntimeState("csi-driver-nfs", 1, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, true, "", 1, 1)
+	obs.UpdateBackendRuntimeState("csi-driver-nfs", 2, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_DEGRADED, false, "helm failed", 0, 1)
 	dupCtx, dupCancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer dupCancel()
 	dupDone := make(chan bool, 1)
