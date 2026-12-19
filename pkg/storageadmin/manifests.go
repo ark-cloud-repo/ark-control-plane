@@ -27,6 +27,7 @@ const talosUserVolumeGPTHeadroomBytes uint64 = 16 << 20
 
 const (
 	StorageInfraPrefix      = "storage/infra/"
+	StorageDrainingPrefix   = "storage/draining/"
 	StorageClustersPrefix   = "storage/clusters/"
 	LocalPathConfigGitPath  = "storage/infra/backends/local-path-config.yaml"
 	LocalPathPoolGitPath    = "storage/infra/pools/local-path.yaml"
@@ -205,6 +206,10 @@ func BackendGitPath(id string) string {
 
 func PoolGitPath(name string) string {
 	return "storage/infra/pools/" + name + ".yaml"
+}
+
+func DrainingPoolGitPath(name string) string {
+	return StorageDrainingPrefix + name + ".yaml"
 }
 
 func TombstoneGitPath(name string) string {
@@ -706,6 +711,39 @@ func IsLegacyMalformedTombstoneYAML(poolName string, raw []byte) bool {
 		return false
 	}
 	return reflect.DeepEqual(gotDocs, wantDocs)
+}
+
+func isLegacyDrainingPoolYAML(poolName string, raw []byte) bool {
+	if ValidatePoolName(poolName) != nil {
+		return false
+	}
+	docs, ok := decodeExactYAMLDocsNoComments(raw, 1)
+	if !ok {
+		return false
+	}
+	doc := docs[0]
+	apiVer, _ := doc["apiVersion"].(string)
+	kind, _ := doc["kind"].(string)
+	if apiVer != "storage.k8s.io/v1" || kind != "StorageClass" {
+		return false
+	}
+	meta, _ := doc["metadata"].(map[string]any)
+	name, _ := meta["name"].(string)
+	if name != poolName {
+		return false
+	}
+	labels, _ := meta["labels"].(map[string]any)
+	if fmt.Sprint(labels[LabelManagedByArk]) != "true" {
+		return false
+	}
+	anns, _ := meta["annotations"].(map[string]any)
+	if fmt.Sprint(anns[AnnotationStorageDraining]) != "true" {
+		return false
+	}
+	if fmt.Sprint(anns["storageclass.kubernetes.io/is-default-class"]) == "true" {
+		return false
+	}
+	return true
 }
 
 func RenderISCSISecretData(poolName string, cfg *arkv1.IscsiPoolConfig) (string, map[string][]byte, error) {

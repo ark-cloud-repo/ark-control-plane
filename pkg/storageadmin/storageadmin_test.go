@@ -76,6 +76,7 @@ type fakeFenceClient struct {
 	cleanedUninstalls      []string
 	liveHelmReleases       map[string]bool
 	convergence            *FluxStorageInfraConvergence
+	autoConvergeEng        *gitengine.Engine
 	failPreflightUninstall error
 	failCleanupUninstall   error
 }
@@ -101,11 +102,25 @@ func (f *fakeFenceClient) HasLiveHelmRelease(_ context.Context, spec BackendSpec
 
 func (f *fakeFenceClient) ReadFluxStorageInfraConvergence(_ context.Context) (*FluxStorageInfraConvergence, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.convergence == nil {
+	eng := f.autoConvergeEng
+	conv := f.convergence
+	f.mu.Unlock()
+	if conv == nil {
+		if eng != nil {
+			if head, err := eng.HeadRevision(); err == nil && head != "" {
+				return &FluxStorageInfraConvergence{
+					Ready:                true,
+					Generation:           1,
+					ObservedGeneration:   1,
+					GitRevisionSHA:       head,
+					AppliedRevisionSHA:   head,
+					AttemptedRevisionSHA: head,
+				}, nil
+			}
+		}
 		return &FluxStorageInfraConvergence{}, nil
 	}
-	cp := *f.convergence
+	cp := *conv
 	return &cp, nil
 }
 
@@ -517,6 +532,7 @@ func TestCreateDeletePoolPreFenceTwoStepQuiescenceAndTombstone(t *testing.T) {
 	}
 	fc := newFakeFenceClient()
 	fc.autoCreateLiveSCOnList = true
+	fc.autoConvergeEng = eng
 	mgr := NewManager(ManagerOptions{
 		Store:           store,
 		Engine:          eng,
@@ -1787,8 +1803,10 @@ func newFakeAPIServerAndClient(
 
 	scheme := runtime.NewScheme()
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}:    "NodeList",
-		{Group: "ceph.rook.io", Version: "v1", Resource: "cephclusters"}: "CephClusterList",
+		{Group: "longhorn.io", Version: "v1beta2", Resource: "nodes"}:               "NodeList",
+		{Group: "ceph.rook.io", Version: "v1", Resource: "cephclusters"}:            "CephClusterList",
+		{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "gitrepositories"}: "GitRepositoryList",
+		{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}: "KustomizationList",
 	})
 	rc := &rest.Config{
 		Host:            srv.URL,
@@ -2282,10 +2300,48 @@ func TestR3Block1FenceBindingReplacementAndInPlaceMutation(t *testing.T) {
 	})
 
 	t.Run("delete rejects replaced tombstone binding and preserves replacement", func(t *testing.T) {
-		cs, _, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		cs, dyn, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
 		hl := &hookedLease{inner: gitengine.NewMutexLease()}
 		eng, _ := gitengine.NewMemory(hl)
-		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond})
+		syncFlux := func(_ context.Context, revID string, _ []string) {
+			gitObj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "source.toolkit.fluxcd.io/v1",
+				"kind":       "GitRepository",
+				"metadata":   map[string]any{"name": "ark-state-git", "namespace": "flux-system", "generation": int64(1)},
+				"spec":       map[string]any{"suspend": false},
+				"status": map[string]any{
+					"observedGeneration": int64(1),
+					"artifact":           map[string]any{"revision": "main@sha1:" + revID},
+					"conditions":         []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}},
+				},
+			}}
+			ksObj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+				"kind":       "Kustomization",
+				"metadata":   map[string]any{"name": "ark-storage-infra", "namespace": "flux-system", "generation": int64(1)},
+				"spec": map[string]any{
+					"suspend":   false,
+					"prune":     true,
+					"path":      "./storage/infra",
+					"sourceRef": map[string]any{"kind": "GitRepository", "name": "ark-state-git", "namespace": "flux-system"},
+				},
+				"status": map[string]any{
+					"observedGeneration":    int64(1),
+					"lastAppliedRevision":   "main@sha1:" + revID,
+					"lastAttemptedRevision": "main@sha1:" + revID,
+					"conditions":            []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}},
+				},
+			}}
+			_ = dyn.Tracker().Update(fluxGitRepositoryGVR, gitObj, "flux-system")
+			_ = dyn.Tracker().Update(fluxKustomizationGVR, ksObj, "flux-system")
+			if _, err := dyn.Resource(fluxGitRepositoryGVR).Namespace("flux-system").Get(ctx, "ark-state-git", metav1.GetOptions{}); err != nil {
+				_, _ = dyn.Resource(fluxGitRepositoryGVR).Namespace("flux-system").Create(ctx, gitObj, metav1.CreateOptions{})
+			}
+			if _, err := dyn.Resource(fluxKustomizationGVR).Namespace("flux-system").Get(ctx, "ark-storage-infra", metav1.GetOptions{}); err != nil {
+				_, _ = dyn.Resource(fluxKustomizationGVR).Namespace("flux-system").Create(ctx, ksObj, metav1.CreateOptions{})
+			}
+		}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: client, PostCommit: syncFlux, PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 20 * time.Millisecond})
 		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -3203,6 +3259,7 @@ func TestC2A2DeletePoolLiveStorageClassGuards(t *testing.T) {
 		}
 		fc := newFakeFenceClient()
 		fc.autoCreateLiveSCOnList = true
+		fc.autoConvergeEng = eng
 		mgr := NewManager(ManagerOptions{
 			Engine: eng, FenceClient: fc,
 			PollTimeout: 120 * time.Millisecond, LiveSCWaitLimit: 50 * time.Millisecond,
@@ -4632,6 +4689,365 @@ func TestStaleRevisionRaceConvergedUninstallAndGuards(t *testing.T) {
 		}
 		if muts != 0 {
 			t.Fatalf("expected 0 live mutations on corrupted history, got %d", muts)
+		}
+	})
+}
+
+func TestDrainPoolMovesOutOfInfraAndWaitsForFluxConvergence(t *testing.T) {
+	ctx := context.Background()
+
+	upsertFlux := func(t *testing.T, dyn *dynfake.FakeDynamicClient, revID string, suspended bool) {
+		t.Helper()
+		gitObj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "source.toolkit.fluxcd.io/v1",
+			"kind":       "GitRepository",
+			"metadata":   map[string]any{"name": "ark-state-git", "namespace": "flux-system", "generation": int64(1)},
+			"spec":       map[string]any{"suspend": false},
+			"status": map[string]any{
+				"observedGeneration": int64(1),
+				"artifact":           map[string]any{"revision": "main@sha1:" + revID},
+				"conditions":         []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}},
+			},
+		}}
+		ksObj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+			"kind":       "Kustomization",
+			"metadata":   map[string]any{"name": "ark-storage-infra", "namespace": "flux-system", "generation": int64(1)},
+			"spec": map[string]any{
+				"suspend":   suspended,
+				"prune":     true,
+				"path":      "./storage/infra",
+				"sourceRef": map[string]any{"kind": "GitRepository", "name": "ark-state-git", "namespace": "flux-system"},
+			},
+			"status": map[string]any{
+				"observedGeneration":    int64(1),
+				"lastAppliedRevision":   "main@sha1:" + revID,
+				"lastAttemptedRevision": "main@sha1:" + revID,
+				"conditions":            []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}},
+			},
+		}}
+		for _, item := range []struct {
+			gvr schema.GroupVersionResource
+			obj *unstructured.Unstructured
+		}{
+			{gvr: fluxGitRepositoryGVR, obj: gitObj},
+			{gvr: fluxKustomizationGVR, obj: ksObj},
+		} {
+			if _, err := dyn.Resource(item.gvr).Namespace("flux-system").Get(ctx, item.obj.GetName(), metav1.GetOptions{}); err != nil {
+				if _, cErr := dyn.Resource(item.gvr).Namespace("flux-system").Create(ctx, item.obj, metav1.CreateOptions{}); cErr != nil {
+					t.Fatal(cErr)
+				}
+			} else if err := dyn.Tracker().Update(item.gvr, item.obj, "flux-system"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	setupReal := func(t *testing.T, postCommit func(context.Context, string, []string), pollTimeout time.Duration) (*Manager, *gitengine.Engine, *k8sfake.Clientset, *dynfake.FakeDynamicClient, string) {
+		t.Helper()
+		cs, dyn, client, _, _, _ := newFakeAPIServerAndClient(t, flowcontrolv1.PriorityLevelEnablementLimited, "ark-pvc-create", defaultSubjects(), []string{"*"}, func(int) string { return standardHealthyMetrics() })
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(ManagerOptions{
+			Engine:          eng,
+			FenceClient:     client,
+			PostCommit:      postCommit,
+			PollTimeout:     pollTimeout,
+			LiveSCWaitLimit: 20 * time.Millisecond,
+		})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name:        "nfs-nas",
+			BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs:         &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.StorageV1().StorageClasses().Create(ctx, &storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "nfs-nas",
+				Labels:      map[string]string{LabelManagedByArk: "true"},
+				Annotations: map[string]string{AnnotationStorageBackend: "csi-driver-nfs"},
+			},
+			Provisioner: "nfs.csi.k8s.io",
+		}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.ReconcileOrphanPoolCreateFences(ctx); err != nil {
+			t.Fatal(err)
+		}
+		preDrainRev, err := eng.HeadRevision()
+		if err != nil {
+			t.Fatal(err)
+		}
+		upsertFlux(t, dyn, preDrainRev, false)
+		return mgr, eng, cs, dyn, preDrainRev
+	}
+
+	t.Run("moves draining manifest out of infra and holds live SC delete until Flux converges", func(t *testing.T) {
+		var engRef *gitengine.Engine
+		var csRef *k8sfake.Clientset
+		var dynRef *dynfake.FakeDynamicClient
+		var drainCommitChecked atomic.Bool
+		doneCh := make(chan struct{})
+		defer close(doneCh)
+
+		postCommit := func(_ context.Context, revID string, _ []string) {
+			if engRef == nil || drainCommitChecked.Load() {
+				return
+			}
+			files, err := engRef.CurrentTreeFiles()
+			if err != nil {
+				return
+			}
+			rawDrain, hasDrain := files[DrainingPoolGitPath("nfs-nas")]
+			if !hasDrain {
+				return
+			}
+			drainCommitChecked.Store(true)
+			if _, stillInfra := files[PoolGitPath("nfs-nas")]; stillInfra {
+				t.Errorf("draining pool must be deleted from %s", PoolGitPath("nfs-nas"))
+			}
+			parsed := parsePoolDoc("nfs-nas", rawDrain)
+			if !parsed.Draining || parsed.DefaultPool {
+				t.Errorf("unexpected draining doc: %+v", parsed)
+			}
+			for p, content := range files {
+				if strings.HasPrefix(p, StorageInfraPrefix) && strings.Contains(string(content), "ssa: Ignore") {
+					t.Errorf("storage/infra manifest %s must not contain ssa: Ignore", p)
+				}
+			}
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				select {
+				case <-doneCh:
+					return
+				default:
+				}
+				if _, err := csRef.StorageV1().StorageClasses().Get(context.Background(), "nfs-nas", metav1.GetOptions{}); err != nil {
+					t.Errorf("live StorageClass must not be deleted before ark-storage-infra converges: %v", err)
+				}
+				upsertFlux(t, dynRef, revID, false)
+			}()
+		}
+
+		mgr, eng, cs, dyn, _ := setupReal(t, postCommit, 400*time.Millisecond)
+		engRef, csRef, dynRef = eng, cs, dyn
+
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"}); err != nil {
+			t.Fatalf("DeleteStoragePool: %v", err)
+		}
+		if !drainCommitChecked.Load() {
+			t.Fatal("expected postCommit drain check to run")
+		}
+		if _, err := cs.StorageV1().StorageClasses().Get(ctx, "nfs-nas", metav1.GetOptions{}); err == nil {
+			t.Fatal("expected live StorageClass deleted after convergence")
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[DrainingPoolGitPath("nfs-nas")]; ok {
+			t.Fatal("expected draining manifest deleted after tombstone commit")
+		}
+		if _, ok := files[PoolGitPath("nfs-nas")]; ok {
+			t.Fatal("expected infra pool manifest deleted after tombstone commit")
+		}
+		if _, ok := files[TombstoneGitPath("nfs-nas")]; !ok {
+			t.Fatal("expected permanent tombstone manifest written")
+		}
+	})
+
+	t.Run("unconverged or suspended ark-storage-infra times out fail-closed and restores active pool", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			suspended bool
+		}{
+			{name: "stale-revision", suspended: false},
+			{name: "suspended-kustomization", suspended: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mgr, eng, cs, dyn, preDrainRev := setupReal(t, nil, 120*time.Millisecond)
+				upsertFlux(t, dyn, preDrainRev, tc.suspended)
+
+				_, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"})
+				if !errors.Is(err, ErrAPIServerFencePropagation) {
+					t.Fatalf("expected ErrAPIServerFencePropagation, got %v", err)
+				}
+				if _, gErr := cs.StorageV1().StorageClasses().Get(ctx, "nfs-nas", metav1.GetOptions{}); gErr != nil {
+					t.Fatalf("live StorageClass must remain intact on convergence failure: %v", gErr)
+				}
+				files, _ := eng.CurrentTreeFiles()
+				if _, ok := files[DrainingPoolGitPath("nfs-nas")]; ok {
+					t.Fatal("expected draining manifest removed after abort")
+				}
+				restoredRaw, ok := files[PoolGitPath("nfs-nas")]
+				if !ok {
+					t.Fatal("expected active pool manifest restored to storage/infra/pools")
+				}
+				restored := parsePoolDoc("nfs-nas", restoredRaw)
+				if restored.Draining {
+					t.Fatal("expected restored pool draining=false")
+				}
+				if !strings.Contains(string(restoredRaw), "ssa: Override") {
+					t.Fatalf("expected restored pool ssa: Override, got:\n%s", string(restoredRaw))
+				}
+				if _, fErr := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, PoolFenceName("nfs-nas"), metav1.GetOptions{}); fErr == nil {
+					t.Fatal("expected temporary fence deleted after abort")
+				}
+			})
+		}
+	})
+
+	t.Run("fence lost during Flux convergence wait aborts before live StorageClass delete", func(t *testing.T) {
+		var csRef *k8sfake.Clientset
+		var dynRef *dynfake.FakeDynamicClient
+		var engRef *gitengine.Engine
+		var injected atomic.Bool
+
+		postCommit := func(_ context.Context, revID string, _ []string) {
+			if engRef == nil || injected.Load() {
+				return
+			}
+			files, _ := engRef.CurrentTreeFiles()
+			if _, hasDrain := files[DrainingPoolGitPath("nfs-nas")]; !hasDrain {
+				return
+			}
+			injected.Store(true)
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				_ = csRef.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(context.Background(), PoolFenceName("nfs-nas"), metav1.DeleteOptions{})
+				upsertFlux(t, dynRef, revID, false)
+			}()
+		}
+
+		mgr, eng, cs, dyn, _ := setupReal(t, postCommit, 400*time.Millisecond)
+		engRef, csRef, dynRef = eng, cs, dyn
+
+		_, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-nas"})
+		if !errors.Is(err, ErrAPIServerFencePropagation) {
+			t.Fatalf("expected ErrAPIServerFencePropagation when fence lost during convergence wait, got %v", err)
+		}
+		if _, gErr := cs.StorageV1().StorageClasses().Get(ctx, "nfs-nas", metav1.GetOptions{}); gErr != nil {
+			t.Fatalf("live StorageClass must survive when fence lost: %v", gErr)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[DrainingPoolGitPath("nfs-nas")]; ok {
+			t.Fatal("expected draining manifest deleted after abort")
+		}
+		if raw, ok := files[PoolGitPath("nfs-nas")]; !ok || parsePoolDoc("nfs-nas", raw).Draining {
+			t.Fatal("expected active pool restored after abort")
+		}
+	})
+
+	t.Run("EnsureStorageInfraSeed migrates legacy draining pool and drops tombstoned duplicate", func(t *testing.T) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		legacyDrain, _ := RenderStorageClassYAML("legacy-drain", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, true, map[string]string{"server": "192.168.200.10", "share": "/d"}, nil)
+		legacyTomb, _ := RenderStorageClassYAML("legacy-tomb", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, true, map[string]string{"server": "192.168.200.10", "share": "/t"}, nil)
+		tombYAML, _ := RenderTombstoneYAML("legacy-tomb")
+		if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "seed legacy draining", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: PoolGitPath("legacy-drain"), Content: legacyDrain},
+			{Path: PoolGitPath("legacy-tomb"), Content: legacyTomb},
+			{Path: TombstoneGitPath("legacy-tomb"), Content: tombYAML},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if _, ok := files[PoolGitPath("legacy-drain")]; ok {
+			t.Fatal("expected legacy-drain removed from storage/infra/pools")
+		}
+		if _, ok := files[DrainingPoolGitPath("legacy-drain")]; !ok {
+			t.Fatal("expected legacy-drain migrated to storage/draining")
+		}
+		if _, ok := files[PoolGitPath("legacy-tomb")]; ok {
+			t.Fatal("expected legacy-tomb removed from storage/infra/pools")
+		}
+		if _, ok := files[DrainingPoolGitPath("legacy-tomb")]; ok {
+			t.Fatal("expected legacy-tomb dropped instead of migrating alongside tombstone")
+		}
+	})
+
+	t.Run("all lifecycle guards respect storage/draining path", func(t *testing.T) {
+		eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fc := newFakeFenceClient()
+		fc.tokenPodByToken["tok-n1"] = VerifiedProbePod{PodName: "probe-n1", PodUID: "pod-n1", PodIP: "10.244.0.11", NodeName: "n1"}
+		nowTS := timestamppb.New(time.Now().UTC())
+		osDisk := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/sda", StableId: "/dev/disk/by-id/scsi-0QEMU_HARDDISK_OS", Serial: "OS", SizeBytes: 32 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED, ObservedAt: nowTS}
+		freeDisk := &arkv1.NodeDisk{NodeName: "n1", DevPath: "/dev/sdb", StableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9", Wwn: "naa.5000c500a1b2c3d9", Serial: "FREE9", SizeBytes: 10 * diskprobe.MinHCIDiskBytes, Classification: arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW, ObservedAt: nowTS}
+		probe := &fakeProbeClient{disks: map[string][]*arkv1.NodeDisk{"n1": {osDisk, freeDisk}}}
+		mgr := NewManager(ManagerOptions{Engine: eng, FenceClient: fc, ProbeClient: probe, TalosClient: &fakeTalosClient{configured: true}, SingleNode: true})
+		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.ReportNodeDisks(ctx, "tok-n1", "sha", 8444, &arkv1.ReportNodeDisksRequest{
+			NodeName: "n1", ReportGeneration: 1, ObservedAt: nowTS, Disks: probe.disks["n1"],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		drainSC, _ := RenderStorageClassYAML("nfs-drain", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", false, true, map[string]string{"server": "192.168.200.10", "share": "/exports"}, nil)
+		alphaDrain, _ := RenderStorageClassYAML("aaa-drain", "nfs.csi.k8s.io", "csi-driver-nfs", "Delete", "WaitForFirstConsumer", true, true, map[string]string{"server": "192.168.200.10", "share": "/alpha"}, nil)
+		if _, _, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "system", "commit draining pool", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{
+			{Path: DrainingPoolGitPath("nfs-drain"), Content: drainSC},
+			{Path: DrainingPoolGitPath("aaa-drain"), Content: alphaDrain},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := mgr.CreateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.CreateStoragePoolRequest{
+			Name: "nfs-drain", BackendKind: arkv1.StorageBackendKind_STORAGE_BACKEND_KIND_NFS,
+			Nfs: &arkv1.NfsPoolConfig{Server: "192.168.200.10", Share: "/exports"},
+		}); !errors.Is(err, ErrPoolAlreadyExists) {
+			t.Fatalf("CreateStoragePool: got %v, want ErrPoolAlreadyExists", err)
+		}
+		if _, err := mgr.UpdateStoragePool(ctx, "admin", "10.0.0.1", &arkv1.UpdateStoragePoolRequest{
+			Name: "nfs-drain",
+			Nfs:  &arkv1.NfsPoolConfig{Server: "192.168.200.11", Share: "/exports"},
+		}); !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("UpdateStoragePool: got %v, want ErrPoolHasActivePVCs", err)
+		}
+		if _, err := mgr.SetDefaultStoragePool(ctx, "admin", "10.0.0.1", &arkv1.SetDefaultStoragePoolRequest{Name: "nfs-drain"}); !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("SetDefaultStoragePool: got %v, want ErrPoolHasActivePVCs", err)
+		}
+		if _, err := mgr.DeleteStoragePool(ctx, "admin", "10.0.0.1", &arkv1.DeleteStoragePoolRequest{Name: "nfs-drain"}); !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("DeleteStoragePool: got %v, want ErrPoolHasActivePVCs", err)
+		}
+		if _, err := mgr.ProvisionNodeDisk(ctx, "admin", "10.0.0.1", &arkv1.ProvisionNodeDiskRequest{
+			NodeName: "n1", StableId: freeDisk.StableId, ExpectedSizeBytes: freeDisk.SizeBytes,
+			Target: arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LOCAL_PATH, PoolName: "nfs-drain",
+		}); !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("ProvisionNodeDisk: got %v, want ErrPoolHasActivePVCs", err)
+		}
+		if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+			BackendId: "csi-driver-nfs", Enabled: false,
+		}); !errors.Is(err, ErrBackendHasActivePools) {
+			t.Fatalf("SetStorageBackendEnabled(false): got %v, want ErrBackendHasActivePools", err)
+		}
+		files, _ := eng.CurrentTreeFiles()
+		if found, err := ValidatePoolInGitFiles("nfs-drain", files); !found || !errors.Is(err, ErrPoolHasActivePVCs) {
+			t.Fatalf("ValidatePoolInGitFiles: found=%v err=%v", found, err)
+		}
+		delete(files, PoolGitPath("local-path"))
+		if def := DefaultPoolFromFiles(files, nil); def != "local-path" {
+			t.Fatalf("DefaultPoolFromFiles must skip draining aaa-drain, got %q", def)
+		}
+		nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+		if claimed, err := mgr.findPVCClaimingBackend(ctx, []PVCStatusSummary{{Namespace: "default", Name: "p1", StorageClassName: "nfs-drain"}}, files, nfsSpec, map[string]liveSCLookupResult{}); err != nil || claimed == nil {
+			t.Fatalf("findPVCClaimingBackend: claimed=%v err=%v", claimed, err)
 		}
 	})
 }

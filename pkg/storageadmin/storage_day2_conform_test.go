@@ -456,6 +456,7 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 		rec := newStorageDay2TraceRecorder(true)
 		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
 		fc := newFakeFenceClient()
+		fc.autoConvergeEng = eng
 		mgr := NewManager(ManagerOptions{
 			Engine:          eng,
 			FenceClient:     fc,
@@ -605,6 +606,7 @@ func TestStorageDay2ConformScenarios(t *testing.T) {
 		rec := newStorageDay2TraceRecorder(true)
 		eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
 		fc := newFakeFenceClient()
+		fc.autoConvergeEng = eng
 		mgr := NewManager(ManagerOptions{
 			Engine:          eng,
 			FenceClient:     fc,
