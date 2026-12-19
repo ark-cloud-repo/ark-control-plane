@@ -175,3 +175,157 @@ spec:
 		t.Fatalf("expected valid BuildPluginYAML rollback member to succeed, got %v", err)
 	}
 }
+
+func TestOnWorkloadObservedDegradedDeleteDoesNotRollback(t *testing.T) {
+	ctx := t.Context()
+	store := cache.NewStore(true)
+	bw := NewBatchWatchdog(store, nil, nil, nil)
+	fatalCalled := false
+	bw.SetRuntimeHooks(RuntimeBatchHooks{
+		OnFatalTrigger: func(_ PendingBatchRecord) { fatalCalled = true },
+	})
+	rec := PendingBatchRecord{
+		BatchID:     "tx-del-degraded",
+		TenantID:    "prod-core",
+		CommitRevID: "rev-del-1",
+		Phase:       "Monitoring",
+		Members: []BatchMember{{
+			OperationID: "op-del-1",
+			TenantID:    "prod-core",
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Name:        "vm-degraded",
+			OwnerID:     "vm-degraded",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+		}},
+	}
+	if err := bw.RegisterCommittedBatch(rec, nil); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+	bw.OnWorkloadObserved(ctx, WorkloadObservation{
+		TenantID:     "prod-core",
+		Name:         "vm-degraded",
+		OwnerID:      "vm-degraded",
+		Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+		StatusDetail: "ErrorUnschedulable",
+	})
+	bw.OnWorkloadObserved(ctx, WorkloadObservation{
+		TenantID:     "prod-core",
+		Name:         "vm-degraded",
+		OwnerID:      "vm-degraded",
+		Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+		StatusDetail: "Failed",
+	})
+	if fatalCalled {
+		t.Fatal("deleting a degraded VM must not trigger fatal rollback")
+	}
+	if _, phase, ok := bw.ActiveBatch("tx-del-degraded"); !ok || phase != "Monitoring" {
+		t.Fatalf("expected DELETE batch to remain Monitoring, got ok=%v phase=%q", ok, phase)
+	}
+	bw.OnWorkloadDeleted(ctx, "prod-core", "vm-degraded", "vm-degraded", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE)
+	recAfterDel, phaseAfterDel, ok := bw.ActiveBatch("tx-del-degraded")
+	if !ok || phaseAfterDel != "Monitoring" || len(recAfterDel.Members) != 1 || !recAfterDel.Members[0].ObservedCutover {
+		t.Fatalf("expected DELETE batch to mark ObservedCutover awaiting FluxApplied, got ok=%v phase=%q members=%+v", ok, phaseAfterDel, recAfterDel.Members)
+	}
+	bw.OnFluxKustomizationObserved(ctx, FluxReconcileObservation{
+		Namespace:       "flux-system",
+		Name:            "ark-tenants",
+		SourceRefKind:   "GitRepository",
+		SourceRefName:   "ark-state-git",
+		Path:            "tenants",
+		AppliedRevision: "main@sha1:rev-del-1",
+		Ready:           true,
+	})
+	if _, phaseAfterFlux, ok := bw.ActiveBatch("tx-del-degraded"); !ok || phaseAfterFlux != "Done" {
+		t.Fatalf("expected DELETE batch to settle to Done after OnWorkloadDeleted and FluxApplied, got ok=%v phase=%q", ok, phaseAfterFlux)
+	}
+
+	mixedFatal := false
+	bw.SetRuntimeHooks(RuntimeBatchHooks{
+		OnFatalTrigger: func(_ PendingBatchRecord) { mixedFatal = true },
+	})
+	vmAPrior, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-a", map[string]any{"vcpu": 1, "memory_mib": 512})
+	if err != nil {
+		t.Fatalf("BuildManifest vm-a: %v", err)
+	}
+	mixed := PendingBatchRecord{
+		BatchID:  "tx-mixed",
+		TenantID: "prod-core",
+		Phase:    "Monitoring",
+		Members: []BatchMember{
+			{
+				OperationID: "op-del-a",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-a",
+				OwnerID:     "vm-a",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+				PriorYAML:   vmAPrior,
+			},
+			{
+				OperationID: "op-create-b",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-b",
+				OwnerID:     "vm-b",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			},
+		},
+	}
+	if err := bw.RegisterCommittedBatch(mixed, nil); err != nil {
+		t.Fatalf("RegisterCommittedBatch mixed: %v", err)
+	}
+	bw.OnWorkloadObserved(ctx, WorkloadObservation{
+		TenantID:     "prod-core",
+		Name:         "vm-a",
+		OwnerID:      "vm-a",
+		Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+		StatusDetail: "Failed",
+	})
+	if mixedFatal {
+		t.Fatal("degraded DELETE member in mixed batch must not trigger rollback")
+	}
+	bw.OnWorkloadObserved(ctx, WorkloadObservation{
+		TenantID:     "prod-core",
+		Name:         "vm-b",
+		OwnerID:      "vm-b",
+		Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+		StatusDetail: "Failed",
+	})
+	if !mixedFatal {
+		t.Fatal("fatal CREATE member in mixed batch must still trigger rollback")
+	}
+
+	rb := PendingBatchRecord{
+		BatchID:  "tx-del-rb",
+		TenantID: "prod-core",
+		Phase:    "RollingBackRuntime",
+		Members: []BatchMember{{
+			OperationID: "op-del-rb",
+			TenantID:    "prod-core",
+			Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+			Name:        "vm-rb",
+			OwnerID:     "vm-rb",
+			Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+			PriorIP:     "10.20.4.10",
+		}},
+	}
+	if err := bw.RegisterCommittedBatch(rb, nil); err != nil {
+		t.Fatalf("RegisterCommittedBatch rb: %v", err)
+	}
+	bw.OnWorkloadObserved(ctx, WorkloadObservation{
+		TenantID: "prod-core",
+		Name:     "vm-rb",
+		OwnerID:  "vm-rb",
+		Kind:     arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:   arkv1.WorkloadStatus_WORKLOAD_STATUS_RUNNING,
+		LiveIPs:  []string{"10.20.4.10"},
+	})
+	rbRec, _, ok := bw.ActiveBatch("tx-del-rb")
+	if !ok || len(rbRec.Members) != 1 || !rbRec.Members[0].ObservedCutover {
+		t.Fatalf("expected RollingBackRuntime DELETE member to mark ObservedCutover after restored RUNNING observation, got ok=%v members=%+v", ok, rbRec.Members)
+	}
+}

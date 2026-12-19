@@ -488,10 +488,9 @@ func RenderHelmReleaseYAML(spec BackendSpec, enabled bool) ([]byte, error) {
 		"apiVersion": "helm.toolkit.fluxcd.io/v2",
 		"kind":       "HelmRelease",
 		"metadata": map[string]any{
-			"name":        spec.ID,
-			"namespace":   spec.Namespace,
-			"labels":      map[string]any{LabelManagedByArk: "true"},
-			"annotations": map[string]any{AnnotationFluxPrune: "disabled"},
+			"name":      spec.ID,
+			"namespace": spec.Namespace,
+			"labels":    map[string]any{LabelManagedByArk: "true"},
 		},
 		"spec": map[string]any{
 			"interval": "24h",

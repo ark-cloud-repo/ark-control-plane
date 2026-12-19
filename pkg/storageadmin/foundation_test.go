@@ -990,6 +990,88 @@ func TestKubeFenceClientStampLegacyStoragePruneDisabled(t *testing.T) {
 	}
 }
 
+func TestPrepareHelmReleaseForUninstall(t *testing.T) {
+	ctx := context.Background()
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	scheme := runtime.NewScheme()
+	makeHR := func(ns, name string, suspended, pruneDisabled, installed bool) *unstructured.Unstructured {
+		metaObj := map[string]any{
+			"name":      name,
+			"namespace": ns,
+		}
+		if pruneDisabled {
+			metaObj["annotations"] = map[string]any{AnnotationFluxPrune: "disabled"}
+		}
+		obj := map[string]any{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata":   metaObj,
+			"spec":       map[string]any{"suspend": suspended},
+		}
+		if installed {
+			obj["status"] = map[string]any{
+				"lastAppliedRevision": "4.13.0",
+				"history":             []any{map[string]any{"chartVersion": "4.13.0"}},
+			}
+		}
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+		makeHR("csi-nfs", "csi-driver-nfs", true, true, true),
+		makeHR("longhorn-system", "longhorn", true, true, false),
+		makeHR("democratic-csi", "democratic-csi", false, false, true),
+	)
+	var patchedTargets []string
+	dyn.PrependReactor("patch", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		patchedTargets = append(patchedTargets, pa.GetNamespace()+"/"+pa.GetName())
+		return false, nil, nil
+	})
+	client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{})
+
+	if err := client.PrepareHelmReleaseForUninstall(ctx, "csi-nfs", "csi-driver-nfs"); err != nil {
+		t.Fatalf("installed suspended prepare: %v", err)
+	}
+	nfs, err := dyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillPrune := nfs.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
+		t.Fatalf("expected prune=disabled cleared on csi-driver-nfs, got %+v", nfs.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(nfs.Object, "spec", "suspend"); susp {
+		t.Fatalf("expected installed csi-driver-nfs unsuspended so helm-controller runs uninstall")
+	}
+
+	if err := client.PrepareHelmReleaseForUninstall(ctx, "longhorn-system", "longhorn"); err != nil {
+		t.Fatalf("never-installed suspended prepare: %v", err)
+	}
+	lh, err := dyn.Resource(hrGVR).Namespace("longhorn-system").Get(ctx, "longhorn", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillPrune := lh.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
+		t.Fatalf("expected prune=disabled cleared on longhorn, got %+v", lh.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(lh.Object, "spec", "suspend"); !susp {
+		t.Fatalf("never-installed longhorn must stay suspended to avoid racing install")
+	}
+
+	beforeNoop := len(patchedTargets)
+	if err := client.PrepareHelmReleaseForUninstall(ctx, "democratic-csi", "democratic-csi"); err != nil {
+		t.Fatalf("clean release prepare: %v", err)
+	}
+	if len(patchedTargets) != beforeNoop {
+		t.Fatalf("expected 0 patch calls for clean release, got %+v", patchedTargets)
+	}
+	if err := client.PrepareHelmReleaseForUninstall(ctx, "rook-ceph", "rook-ceph"); err != nil {
+		t.Fatalf("expected missing HelmRelease ignored, got %v", err)
+	}
+}
+
 func TestRenderTombstoneYAMLDecodesAsValidKubernetesObjects(t *testing.T) {
 	poolName := "e2e-stage1-nfs"
 	raw, err := RenderTombstoneYAML(poolName)

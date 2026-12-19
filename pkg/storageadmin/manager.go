@@ -306,6 +306,9 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 	if err := m.repairMalformedTombstonesLocked(ctx); err != nil {
 		return err
 	}
+	if err := m.repairSuspendedBackendsLocked(ctx); err != nil {
+		return err
+	}
 	return m.reconcileOrphanCreateFencesLocked(ctx)
 }
 
@@ -328,6 +331,138 @@ func malformedTombstonePaths(files map[string][]byte) []string {
 }
 
 var errNoTombstoneRepairNeeded = errors.New("no legacy tombstone repair needed")
+var errNoSuspendedBackendRepairNeeded = errors.New("no legacy suspended backend repair needed")
+var errNoBackendChangeNeeded = errors.New("no storage backend change needed")
+
+func backendHasStateGitRefs(files map[string][]byte, id string) bool {
+	for _, p := range parseAllPoolsFromFiles(files) {
+		if p.BackendID == id {
+			return true
+		}
+	}
+	for _, c := range parseAllClaimsFromFiles(files) {
+		if (id == "longhorn" && c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN) ||
+			(id == "rook-ceph" && c.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_ROOK_CEPH) {
+			return true
+		}
+	}
+	if id == "rook-ceph" {
+		if _, hasCluster := files[RookCephClusterGitPath]; hasCluster {
+			return true
+		}
+	}
+	return false
+}
+
+func isLegacySuspendedBackendYAML(raw []byte) bool {
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	kind, _ := doc["kind"].(string)
+	if strings.TrimSpace(kind) != "HelmRelease" {
+		return false
+	}
+	spec, _ := doc["spec"].(map[string]any)
+	suspend, _ := spec["suspend"].(bool)
+	return suspend
+}
+
+func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
+	if m.engine == nil {
+		return nil
+	}
+	files, err := m.engine.CurrentTreeFiles()
+	if err != nil {
+		return err
+	}
+	var pvcs []PVCStatusSummary
+	hasPVCsLoaded := false
+	var candidates []BackendSpec
+	for _, spec := range BuiltinBackends {
+		if spec.ID == "local-path" {
+			continue
+		}
+		raw, exists := files[BackendGitPath(spec.ID)]
+		if !exists {
+			continue
+		}
+		if !isLegacySuspendedBackendYAML(raw) {
+			continue
+		}
+		if backendHasStateGitRefs(files, spec.ID) {
+			continue
+		}
+		if m.fenceClient != nil && !hasPVCsLoaded {
+			pvcs, err = m.fenceClient.UncachedListPVCs(ctx)
+			if err != nil {
+				return err
+			}
+			hasPVCsLoaded = true
+		}
+		hasPVC := false
+		for _, pvc := range pvcs {
+			if isPVCClaimingBackend(pvc, files, spec.ID) {
+				hasPVC = true
+				break
+			}
+		}
+		if hasPVC {
+			continue
+		}
+		candidates = append(candidates, spec)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok {
+		for _, spec := range candidates {
+			if err := prep.PrepareHelmReleaseForUninstall(ctx, spec.Namespace, spec.ID); err != nil {
+				return err
+			}
+		}
+	}
+	_, rev, _, err := m.engine.CommitWithLeaseCheck(
+		ctx,
+		"system",
+		"127.0.0.1",
+		"system",
+		"",
+		"Prune legacy suspended storage backend HelmReleases",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		nil,
+		nil,
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			var ops []gitengine.BundleOp
+			for _, spec := range candidates {
+				p := BackendGitPath(spec.ID)
+				raw, exists := cur[p]
+				if !exists {
+					continue
+				}
+				if !isLegacySuspendedBackendYAML(raw) || backendHasStateGitRefs(cur, spec.ID) {
+					continue
+				}
+				ops = append(ops, gitengine.BundleOp{Path: p, Delete: true})
+			}
+			if len(ops) == 0 {
+				return nil, errNoSuspendedBackendRepairNeeded
+			}
+			return &gitengine.LeaseCommitResult{Ops: ops}, nil
+		},
+	)
+	if errors.Is(err, errNoSuspendedBackendRepairNeeded) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if m.postCommit != nil && rev != nil {
+		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
+	}
+	return nil
+}
 
 func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
 	if m.engine == nil {
@@ -450,17 +585,6 @@ func buildInitialStorageSeedOps() ([]gitengine.BundleOp, error) {
 		return nil, err
 	}
 	ops = append(ops, gitengine.BundleOp{Path: LocalPathPoolGitPath, Content: lpPool})
-
-	for _, b := range BuiltinBackends {
-		if b.ID == "local-path" {
-			continue
-		}
-		hr, err := RenderHelmReleaseYAML(b, false)
-		if err != nil {
-			return nil, err
-		}
-		ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(b.ID), Content: hr})
-	}
 	ops = append(ops, gitengine.BundleOp{Path: ClustersGitKeepPath, Content: []byte("")})
 	return ops, nil
 }
@@ -650,6 +774,15 @@ func (m *Manager) ListStorageBackends(ctx context.Context) (*arkv1.ListStorageBa
 				status = arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY
 			}
 		}
+		statusDetail := rt.StatusDetail
+		if !enabled && (status == arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING || status == arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_UNSPECIFIED) && (rt.DesiredPods > 0 || rt.ReadyPods > 0) {
+			status = arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING
+			podCount := rt.DesiredPods
+			if rt.ReadyPods > podCount {
+				podCount = rt.ReadyPods
+			}
+			statusDetail = fmt.Sprintf("draining %d pod(s)", podCount)
+		}
 		var lp []*arkv1.LocalPathNodeEntry
 		if spec.ID == "local-path" {
 			lp = localPathMap
@@ -664,7 +797,7 @@ func (m *Manager) ListStorageBackends(ctx context.Context) (*arkv1.ListStorageBa
 			SystemProtected: spec.ID == "local-path",
 			SupportsRwx:     spec.SupportsRWX,
 			Status:          status,
-			StatusDetail:    rt.StatusDetail,
+			StatusDetail:    statusDetail,
 			ReadyPods:       rt.ReadyPods,
 			DesiredPods:     rt.DesiredPods,
 			PoolCount:       poolCountByBackend[spec.ID],
@@ -746,11 +879,19 @@ func (m *Manager) SetStorageBackendEnabled(
 				}
 			}
 		}
+		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok {
+			if err := prep.PrepareHelmReleaseForUninstall(ctx, spec.Namespace, spec.ID); err != nil {
+				return nil, err
+			}
+		}
 	}
 
-	hrBytes, err := RenderHelmReleaseYAML(spec, req.Enabled)
-	if err != nil {
-		return nil, err
+	var hrBytes []byte
+	if req.Enabled {
+		hrBytes, err = RenderHelmReleaseYAML(spec, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	actionType := arkv1.ActionType_ACTION_TYPE_ENABLE_STORAGE_BACKEND
 	summary := fmt.Sprintf("Enable storage backend %s", spec.ID)
@@ -779,6 +920,18 @@ func (m *Manager) SetStorageBackendEnabled(
 						return nil, fmt.Errorf("%w: CephCluster still exists in state.git", ErrBackendHasClaimedDisks)
 					}
 				}
+				if _, exists := cur[BackendGitPath(spec.ID)]; !exists {
+					return nil, errNoBackendChangeNeeded
+				}
+				return &gitengine.LeaseCommitResult{
+					Ops: []gitengine.BundleOp{{Path: BackendGitPath(spec.ID), Delete: true}},
+					Actions: []*arkv1.ActionItem{{
+						ActionType: actionType,
+						TargetKind: "StorageBackend",
+						TargetName: spec.ID,
+						Summary:    summary,
+					}},
+				}, nil
 			}
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{{Path: BackendGitPath(spec.ID), Content: hrBytes}},
@@ -791,6 +944,20 @@ func (m *Manager) SetStorageBackendEnabled(
 			}, nil
 		},
 	)
+	if errors.Is(err, errNoBackendChangeNeeded) {
+		listResp, listErr := m.ListStorageBackends(ctx)
+		if listErr != nil {
+			return nil, listErr
+		}
+		var outBackend *arkv1.StorageBackend
+		for _, b := range listResp.Backends {
+			if b.Id == spec.ID {
+				outBackend = b
+				break
+			}
+		}
+		return &arkv1.SetStorageBackendEnabledResponse{Backend: outBackend}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -800,7 +967,14 @@ func (m *Manager) SetStorageBackendEnabled(
 			m.trace.OnEnableBackend(spec.ID)
 		}
 	} else {
-		m.UpdateBackendRuntimeState(spec.ID, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY, "", 0, 0)
+		m.invMu.RLock()
+		rt := m.backendStates[spec.ID]
+		m.invMu.RUnlock()
+		if rt.DesiredPods > 0 || rt.ReadyPods > 0 {
+			m.UpdateBackendRuntimeState(spec.ID, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING, "Uninstalling HelmRelease", rt.ReadyPods, rt.DesiredPods)
+		} else {
+			m.UpdateBackendRuntimeState(spec.ID, arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY, "", 0, 0)
+		}
 		if m.trace != nil {
 			m.trace.OnDisableBackend(spec.ID)
 		}

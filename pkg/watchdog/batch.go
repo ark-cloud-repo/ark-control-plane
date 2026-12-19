@@ -1572,6 +1572,9 @@ func (b *BatchWatchdog) OnWorkloadObserved(ctx context.Context, obs WorkloadObse
 			}
 			switch st.Phase {
 			case "Monitoring", "Degraded":
+				if m.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
+					continue
+				}
 				if obs.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
 					if isFatalWorkloadStatus(obs.StatusDetail) {
 						fatalIDs = append(fatalIDs, batchID)

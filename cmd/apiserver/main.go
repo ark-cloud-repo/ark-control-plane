@@ -506,6 +506,7 @@ func main() {
 				}
 			}()
 		}
+		wireWatchdogRollbackNotify(bw, postCommitHook)
 	}
 
 	storageOpts := configureStorageAdminOptions(
@@ -587,6 +588,34 @@ func applyEnvFallback(target *string, envKey string) {
 			*target = val
 		}
 	}
+}
+
+func wireWatchdogRollbackNotify(bw *watchdog.BatchWatchdog, hook server.PostCommitHook) {
+	if bw == nil || hook == nil {
+		return
+	}
+	bw.SetRuntimeHooks(watchdog.RuntimeBatchHooks{
+		OnRollbackComplete: func(rec watchdog.PendingBatchRecord, rollbackRev string, _ string) {
+			rev := strings.TrimSpace(rollbackRev)
+			if rev == "" {
+				return
+			}
+			seen := make(map[string]struct{}, len(rec.Members))
+			paths := make([]string, 0, len(rec.Members))
+			for _, m := range rec.Members {
+				p, err := adapters.ManifestPath(m.TenantID, m.Kind, m.Name)
+				if err != nil || p == "" {
+					continue
+				}
+				if _, dup := seen[p]; dup {
+					continue
+				}
+				seen[p] = struct{}{}
+				paths = append(paths, p)
+			}
+			hook(context.Background(), rev, rec.TenantID, paths)
+		},
+	})
 }
 
 func applyEnvFallbackIfUnset(explicit map[string]bool, flagName string, target *string, envKey string) {

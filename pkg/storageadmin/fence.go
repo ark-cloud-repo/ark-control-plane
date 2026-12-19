@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -241,6 +242,10 @@ type FenceClusterClient interface {
 	DeleteCurrentPoolManagedSecret(ctx context.Context, namespace, name, poolName string) error
 	VerifyProbeTokenAndPod(ctx context.Context, bearerToken, reqNodeName string) (*VerifiedProbePod, error)
 	VerifyBackendWorkloadReady(ctx context.Context, backendID string) error
+}
+
+type HelmReleaseUninstallPreparer interface {
+	PrepareHelmReleaseForUninstall(ctx context.Context, namespace, name string) error
 }
 
 type QuiescenceCallbacks struct {
@@ -1589,6 +1594,57 @@ func (k *KubeFenceClusterClient) StampLegacyStoragePruneDisabled(ctx context.Con
 				return fmt.Errorf("stamp prune=disabled on HelmRelease/%s/%s: %w", t.ns, t.name, pErr)
 			}
 		}
+	}
+	return nil
+}
+
+func (k *KubeFenceClusterClient) PrepareHelmReleaseForUninstall(ctx context.Context, namespace, name string) error {
+	if k == nil || k.dyn == nil {
+		return nil
+	}
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	u, err := k.dyn.Resource(hrGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("get HelmRelease/%s/%s: %w", namespace, name, err)
+	}
+	if u.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	hasPruneDisabled := strings.EqualFold(strings.TrimSpace(u.GetAnnotations()[AnnotationFluxPrune]), "disabled")
+	suspended, _, _ := unstructured.NestedBool(u.Object, "spec", "suspend")
+	history, _, _ := unstructured.NestedSlice(u.Object, "status", "history")
+	lastApplied, _, _ := unstructured.NestedString(u.Object, "status", "lastAppliedRevision")
+	storageNS, _, _ := unstructured.NestedString(u.Object, "status", "storageNamespace")
+	hasInstalledRelease := len(history) > 0 || strings.TrimSpace(lastApplied) != "" || strings.TrimSpace(storageNS) != ""
+
+	patchObj := make(map[string]any)
+	if hasPruneDisabled {
+		patchObj["metadata"] = map[string]any{
+			"annotations": map[string]any{
+				AnnotationFluxPrune: nil,
+			},
+		}
+	}
+	// WHY: Flux helm-controller skips helm uninstall when spec.suspend is true, so only unsuspend installed releases to avoid racing a fresh install.
+	if suspended && hasInstalledRelease {
+		patchObj["spec"] = map[string]any{
+			"suspend": false,
+		}
+	}
+	if len(patchObj) == 0 {
+		return nil
+	}
+	patchPayload, err := json.Marshal(patchObj)
+	if err != nil {
+		return err
+	}
+	if _, pErr := k.dyn.Resource(hrGVR).Namespace(namespace).Patch(
+		ctx, name, types.MergePatchType, patchPayload, metav1.PatchOptions{},
+	); pErr != nil && !apierrors.IsNotFound(pErr) && !meta.IsNoMatchError(pErr) {
+		return fmt.Errorf("prepare HelmRelease/%s/%s for uninstall: %w", namespace, name, pErr)
 	}
 	return nil
 }

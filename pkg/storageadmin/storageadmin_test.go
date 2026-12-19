@@ -71,6 +71,18 @@ type fakeFenceClient struct {
 	failDeleteFence        bool
 	autoCreateLiveSCOnList bool
 	onAfterInstallFence    func(poolName string, ref PoolFenceRef)
+	preparedUninstalls     []string
+	failPrepareUninstall   error
+}
+
+func (f *fakeFenceClient) PrepareHelmReleaseForUninstall(_ context.Context, namespace, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failPrepareUninstall != nil {
+		return f.failPrepareUninstall
+	}
+	f.preparedUninstalls = append(f.preparedUninstalls, namespace+"/"+name)
+	return nil
 }
 
 func newFakeFenceClient() *fakeFenceClient {
@@ -3621,5 +3633,142 @@ func TestRepairMalformedTombstonesSkipsCommitWhenAlreadyRepairedUnderLease(t *te
 	}
 	if finalHead != competitorHead || len(notified) != 0 {
 		t.Fatalf("expected no empty commit or postCommit after peer repair, head=%s want=%s notified=%+v", finalHead, competitorHead, notified)
+	}
+}
+
+func TestBackendUninstallSeedRepairAndDrainingState(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeFenceClient()
+	var notified [][]string
+	mgr := NewManager(ManagerOptions{
+		Engine:      eng,
+		FenceClient: fc,
+		SingleNode:  true,
+		PostCommit: func(_ context.Context, _ string, paths []string) {
+			notified = append(notified, append([]string(nil), paths...))
+		},
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("EnsureStorageInfraSeed: %v", err)
+	}
+	files, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range BuiltinBackends {
+		if spec.ID == "local-path" {
+			continue
+		}
+		if _, exists := files[BackendGitPath(spec.ID)]; exists {
+			t.Fatalf("fresh seed must not create disabled HelmRelease %s", BackendGitPath(spec.ID))
+		}
+	}
+	nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+	hrYAML, err := RenderHelmReleaseYAML(nfsSpec, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(hrYAML), AnnotationFluxPrune) {
+		t.Fatalf("RenderHelmReleaseYAML must omit prune=disabled:\n%s", string(hrYAML))
+	}
+
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatalf("enable csi-driver-nfs: %v", err)
+	}
+	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_READY, "", 2, 2)
+
+	fc.failPrepareUninstall = errors.New("patch denied")
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   false,
+	}); err == nil {
+		t.Fatal("expected disable to fail closed when PrepareHelmReleaseForUninstall fails")
+	}
+	files, _ = eng.CurrentTreeFiles()
+	if _, still := files[BackendGitPath("csi-driver-nfs")]; !still {
+		t.Fatal("failed prepare must not delete HelmRelease from state.git")
+	}
+
+	fc.failPrepareUninstall = nil
+	disResp, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   false,
+	})
+	if err != nil {
+		t.Fatalf("disable csi-driver-nfs: %v", err)
+	}
+	if disResp.Backend.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING {
+		t.Fatalf("expected SUSPENDING while pods still present, got %v", disResp.Backend.Status)
+	}
+	files, _ = eng.CurrentTreeFiles()
+	if _, still := files[BackendGitPath("csi-driver-nfs")]; still {
+		t.Fatal("expected disable to delete csi-driver-nfs HelmRelease YAML")
+	}
+	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_ACTIVATING, "terminating", 0, 1)
+	listResp, err := mgr.ListStorageBackends(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range listResp.Backends {
+		if b.Id == "csi-driver-nfs" && b.Status != arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_SUSPENDING {
+			t.Fatalf("expected disabled backend with terminating pod to report SUSPENDING, got %v", b.Status)
+		}
+	}
+	mgr.UpdateBackendRuntimeState("csi-driver-nfs", arkv1.StorageBackendStatus_STORAGE_BACKEND_STATUS_STANDBY, "", 0, 0)
+	headBeforeIdemp, _ := eng.HeadRevision()
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "10.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   false,
+	}); err != nil {
+		t.Fatalf("idempotent disable: %v", err)
+	}
+	headAfterIdemp, _ := eng.HeadRevision()
+	if headBeforeIdemp != headAfterIdemp {
+		t.Fatalf("idempotent disable must not create an empty commit")
+	}
+
+	suspendedNFS, _ := RenderHelmReleaseYAML(nfsSpec, false)
+	lhSpec, _ := BackendSpecByID("longhorn")
+	suspendedLH, _ := RenderHelmReleaseYAML(lhSpec, false)
+	activePool, _ := RenderStorageClassYAML("lh-keep", lhSpec.CSIDriver, lhSpec.ID, "Delete", "WaitForFirstConsumer", false, false, nil, nil)
+	malformedRook := []byte("kind: HelmRelease\nspec: [unclosed\n")
+	if _, _, _, err := eng.CommitWithLeaseCheck(ctx, "system", "127.0.0.1", "system", "", "seed legacy suspended backends",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{
+					{Path: BackendGitPath("csi-driver-nfs"), Content: suspendedNFS},
+					{Path: BackendGitPath("longhorn"), Content: suspendedLH},
+					{Path: PoolGitPath("lh-keep"), Content: activePool},
+					{Path: BackendGitPath("rook-ceph"), Content: malformedRook},
+				},
+			}, nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	fc.preparedUninstalls = nil
+	notified = nil
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("repair EnsureStorageInfraSeed: %v", err)
+	}
+	files, _ = eng.CurrentTreeFiles()
+	if _, still := files[BackendGitPath("csi-driver-nfs")]; still {
+		t.Fatal("expected legacy suspended csi-driver-nfs pruned on startup")
+	}
+	if _, still := files[BackendGitPath("longhorn")]; !still {
+		t.Fatal("expected suspended longhorn with active pool lh-keep preserved")
+	}
+	if _, still := files[BackendGitPath("rook-ceph")]; !still {
+		t.Fatal("expected malformed YAML in storage/infra/backends/rook-ceph.yaml preserved")
+	}
+	if len(fc.preparedUninstalls) != 1 || fc.preparedUninstalls[0] != "csi-nfs/csi-driver-nfs" || len(notified) != 1 {
+		t.Fatalf("unexpected prepare=%+v notified=%+v", fc.preparedUninstalls, notified)
 	}
 }
