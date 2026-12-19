@@ -240,6 +240,39 @@ func validateTargetIPAndPort(ip net.IP, port string, policy SSRFPolicy) (IPClass
 	}
 }
 
+type verifiedIPCandidate struct {
+	ip    net.IP
+	class IPClass
+}
+
+func validateAndOrderIPAddrs(addrs []net.IPAddr, port string, policy SSRFPolicy) ([]verifiedIPCandidate, IPClass, error) {
+	var v4Candidates []verifiedIPCandidate
+	var v6Candidates []verifiedIPCandidate
+	seen := make(map[string]struct{}, len(addrs))
+	for _, item := range addrs {
+		cls, vErr := validateTargetIPAndPort(item.IP, port, policy)
+		if vErr != nil {
+			return nil, cls, vErr
+		}
+		key := item.IP.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cand := verifiedIPCandidate{ip: item.IP, class: cls}
+		if item.IP.To4() != nil {
+			v4Candidates = append(v4Candidates, cand)
+		} else {
+			v6Candidates = append(v6Candidates, cand)
+		}
+	}
+	candidates := append(v4Candidates, v6Candidates...)
+	if len(candidates) == 0 {
+		return nil, IPClassBlocked, fmt.Errorf("%w: DNS lookup returned zero usable addresses", ErrSSRFBlockedTarget)
+	}
+	return candidates, candidates[0].class, nil
+}
+
 func ResolveAndSelectPinnedIP(ctx context.Context, rawURL string, policy SSRFPolicy) (net.IP, string, IPClass, error) {
 	u, port, err := ValidateURLSyntaxAndScheme(rawURL, policy)
 	if err != nil {
@@ -261,19 +294,11 @@ func ResolveAndSelectPinnedIP(ctx context.Context, rawURL string, policy SSRFPol
 	if err != nil || len(addrs) == 0 {
 		return nil, "", IPClassBlocked, fmt.Errorf("%w: DNS resolution failed for %s", ErrSSRFBlockedTarget, host)
 	}
-	var selected net.IP
-	var selectedClass IPClass
-	for i, item := range addrs {
-		cls, vErr := validateTargetIPAndPort(item.IP, port, policy)
-		if vErr != nil {
-			return nil, "", cls, vErr
-		}
-		if i == 0 {
-			selected = item.IP
-			selectedClass = cls
-		}
+	candidates, firstClass, err := validateAndOrderIPAddrs(addrs, port, policy)
+	if err != nil {
+		return nil, "", firstClass, err
 	}
-	return selected, port, selectedClass, nil
+	return candidates[0].ip, port, firstClass, nil
 }
 
 func NewPinnedHTTPClient(policy SSRFPolicy, timeout time.Duration, onHop func(IPClass)) *http.Client {
@@ -290,8 +315,7 @@ func NewPinnedHTTPClient(policy SSRFPolicy, timeout time.Duration, onHop func(IP
 			if isForbiddenHostName(host) {
 				return nil, fmt.Errorf("%w: host %q is forbidden", ErrSSRFBlockedTarget, host)
 			}
-			var selected net.IP
-			var selectedClass IPClass
+			var candidates []verifiedIPCandidate
 			if parsedIP := net.ParseIP(host); parsedIP != nil {
 				cls, vErr := validateTargetIPAndPort(parsedIP, port, policy)
 				if vErr != nil {
@@ -300,8 +324,7 @@ func NewPinnedHTTPClient(policy SSRFPolicy, timeout time.Duration, onHop func(IP
 					}
 					return nil, vErr
 				}
-				selected = parsedIP
-				selectedClass = cls
+				candidates = []verifiedIPCandidate{{ip: parsedIP, class: cls}}
 			} else {
 				lookup := policy.LookupIPAddr
 				if lookup == nil {
@@ -311,29 +334,39 @@ func NewPinnedHTTPClient(policy SSRFPolicy, timeout time.Duration, onHop func(IP
 				if lErr != nil || len(addrs) == 0 {
 					return nil, fmt.Errorf("%w: DNS lookup failed for %s", ErrSSRFBlockedTarget, host)
 				}
-				for i, item := range addrs {
-					cls, vErr := validateTargetIPAndPort(item.IP, port, policy)
-					if vErr != nil {
-						if onHop != nil {
-							onHop(cls)
-						}
-						return nil, vErr
+				var firstClass IPClass
+				var vErr error
+				candidates, firstClass, vErr = validateAndOrderIPAddrs(addrs, port, policy)
+				if vErr != nil {
+					if onHop != nil {
+						onHop(firstClass)
 					}
-					if i == 0 {
-						selected = item.IP
-						selectedClass = cls
-					}
+					return nil, vErr
 				}
 			}
 			if onHop != nil {
-				onHop(selectedClass)
+				onHop(candidates[0].class)
 			}
 			// SAFETY: Dial the verified IP literal directly so DNS rebinding cannot occur between check and connect.
-			targetAddr := net.JoinHostPort(selected.String(), port)
-			if policy.DialContext != nil {
-				return policy.DialContext(ctx, network, targetAddr)
+			var lastErr error
+			for _, cand := range candidates {
+				targetAddr := net.JoinHostPort(cand.ip.String(), port)
+				var conn net.Conn
+				var dErr error
+				if policy.DialContext != nil {
+					conn, dErr = policy.DialContext(ctx, network, targetAddr)
+				} else {
+					conn, dErr = dialer.DialContext(ctx, network, targetAddr)
+				}
+				if dErr == nil {
+					return conn, nil
+				}
+				lastErr = dErr
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 			}
-			return dialer.DialContext(ctx, network, targetAddr)
+			return nil, lastErr
 		},
 	}
 

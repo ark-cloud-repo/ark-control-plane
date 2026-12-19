@@ -69,6 +69,8 @@ func sanitizeURLImportError(err error) error {
 		return fmt.Errorf("URL_IMPORT_CANCELED: URL import cancelled: %w", context.Canceled)
 	case errors.Is(err, context.DeadlineExceeded):
 		return fmt.Errorf("URL_IMPORT_TIMEOUT: URL import timed out: %w", context.DeadlineExceeded)
+	case errors.Is(err, ErrCDIUploadFailed):
+		return fmt.Errorf("%w: internal CDI upload proxy transfer failed", ErrCDIUploadFailed)
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {

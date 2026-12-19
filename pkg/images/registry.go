@@ -879,16 +879,24 @@ func (r *Registry) RegisterOciImage(ctx context.Context, req *arkv1.RegisterOciI
 		ProgressPct: 100,
 		CreatedAt:   timestamppb.New(r.now()),
 	}
-	if err := r.backend.CreateOciConfigMap(ctx, img); err != nil {
-		return nil, err
-	}
 	r.mu.Lock()
-	if _, dup := r.images[id]; dup {
+	if _, dup := r.images[id]; dup || r.creatingImages[id] {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("%w: image %s already exists", ErrImageExists, id)
 	}
-	delete(r.abortedImages, id)
+	r.creatingImages[id] = true
 	r.localManaged[id] = true
+	r.mu.Unlock()
+	if err := r.backend.CreateOciConfigMap(ctx, img); err != nil {
+		r.mu.Lock()
+		delete(r.creatingImages, id)
+		delete(r.localManaged, id)
+		r.mu.Unlock()
+		return nil, err
+	}
+	r.mu.Lock()
+	delete(r.creatingImages, id)
+	delete(r.abortedImages, id)
 	r.images[id] = proto.Clone(img).(*arkv1.CatalogImage)
 	r.publishWatchLocked(arkv1.WatchEventType_WATCH_EVENT_TYPE_UPSERT, img, "")
 	obs := r.observer

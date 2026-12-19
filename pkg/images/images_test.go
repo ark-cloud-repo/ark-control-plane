@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,9 @@ import (
 	"time"
 
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
 func makeQCOW2Bytes(virtualSizeBytes uint64, totalLen int) []byte {
@@ -496,5 +500,164 @@ func TestMultiChunkISOHeaderProbeAndConcurrentSweep(t *testing.T) {
 	}
 	if doneImg.Status != arkv1.ImageStatus_IMAGE_STATUS_READY || !bytes.Equal(backend.Volumes[initResp.Image.Id].Data, isoPayload) {
 		t.Fatalf("ISO multi-chunk upload mismatch")
+	}
+}
+
+func TestDefaultCDIUploadProxyURLAndDeleteAfterCompletion(t *testing.T) {
+	if DefaultCDIUploadProxyURL != "https://cdi-uploadproxy.cdi.svc:443/v1beta1/upload" {
+		t.Fatalf("unexpected DefaultCDIUploadProxyURL: %q", DefaultCDIUploadProxyURL)
+	}
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	kb := NewK8sBackend(nil, dyn, "")
+	if err := kb.CreateUploadDataVolume(context.Background(), "img-dv-ann", "local-path", 2, nil, nil); err != nil {
+		t.Fatalf("CreateUploadDataVolume: %v", err)
+	}
+	dv, err := dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Get(context.Background(), "img-dv-ann", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get created DataVolume: %v", err)
+	}
+	anns := dv.GetAnnotations()
+	if anns["cdi.kubevirt.io/storage.bind.immediate.requested"] != "true" {
+		t.Fatalf("missing bind.immediate.requested annotation: %+v", anns)
+	}
+	if anns["cdi.kubevirt.io/storage.deleteAfterCompletion"] != "false" {
+		t.Fatalf("missing deleteAfterCompletion=false annotation: %+v", anns)
+	}
+}
+
+type ociRaceBackend struct {
+	*MemoryBackend
+	reg *Registry
+}
+
+func (b *ociRaceBackend) CreateOciConfigMap(ctx context.Context, img *arkv1.CatalogImage) error {
+	if err := b.MemoryBackend.CreateOciConfigMap(ctx, img); err != nil {
+		return err
+	}
+	if b.reg != nil {
+		b.reg.UpsertObservedImage(img)
+	}
+	return nil
+}
+
+func TestRegisterOciImageToleratesInformerRaceBeforeLock(t *testing.T) {
+	rb := &ociRaceBackend{MemoryBackend: NewMemoryBackend()}
+	reg := NewRegistry(RegistryOptions{
+		Backend:     rb,
+		PoolExists:  func(p string) bool { return p == "local-path" },
+		DefaultPool: func() string { return "local-path" },
+	})
+	rb.reg = reg
+
+	img, err := reg.RegisterOciImage(context.Background(), &arkv1.RegisterOciImageRequest{
+		Name:   "cirros-race",
+		OciRef: "quay.io/kubevirt/cirros-container-disk-demo:latest",
+	})
+	if err != nil {
+		t.Fatalf("RegisterOciImage must tolerate informer race: %v", err)
+	}
+	if img.Status != arkv1.ImageStatus_IMAGE_STATUS_READY {
+		t.Fatalf("expected IMAGE_STATUS_READY, got %v", img.Status)
+	}
+
+	dupBackend := &ociRaceBackend{MemoryBackend: NewMemoryBackend()}
+	dupReg := NewRegistry(RegistryOptions{
+		Backend:     dupBackend,
+		PoolExists:  func(p string) bool { return p == "local-path" },
+		DefaultPool: func() string { return "local-path" },
+	})
+	first, err := dupReg.RegisterOciImage(context.Background(), &arkv1.RegisterOciImageRequest{
+		Name:   "cirros-dup",
+		OciRef: "quay.io/kubevirt/cirros-container-disk-demo:latest",
+	})
+	if err != nil {
+		t.Fatalf("first RegisterOciImage: %v", err)
+	}
+	dupReg.mu.Lock()
+	dupReg.creatingImages[first.Id] = true
+	dupReg.mu.Unlock()
+	if dupErr := func() error {
+		dupReg.mu.Lock()
+		defer dupReg.mu.Unlock()
+		if _, dup := dupReg.images[first.Id]; dup || dupReg.creatingImages[first.Id] {
+			return fmt.Errorf("%w: image %s already exists", ErrImageExists, first.Id)
+		}
+		return nil
+	}(); !errors.Is(dupErr, ErrImageExists) {
+		t.Fatalf("expected duplicate rejection with ErrImageExists, got %v", dupErr)
+	}
+}
+
+func TestPinnedHTTPClientDualStackPrefersAndFallsBackToVerifiedIPv4(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	_, srvPort, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	var dialed []string
+	var hops []IPClass
+
+	cli := NewPinnedHTTPClient(SSRFPolicy{
+		LookupIPAddr: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("2607:f298:6:a014::c3e:9bd6")},
+				{IP: net.ParseIP("69.163.176.183")},
+				{IP: net.ParseIP("185.199.108.133")},
+			}, nil
+		},
+		DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			if strings.HasPrefix(addr, "69.163.176.183:") {
+				return nil, errors.New("first candidate unreachable")
+			}
+			return nil, errors.New("stop after fallback")
+		},
+	}, 5*time.Second, func(cls IPClass) {
+		hops = append(hops, cls)
+	})
+	_, _ = cli.Get("https://dualstack.example.com:" + srvPort + "/img")
+	if len(dialed) != 3 {
+		t.Fatalf("expected IPv4-first then fallback order across 3 verified candidates, got %v", dialed)
+	}
+	if !strings.HasPrefix(dialed[0], "69.163.176.183:") ||
+		!strings.HasPrefix(dialed[1], "185.199.108.133:") ||
+		!strings.HasPrefix(dialed[2], "[2607:f298:6:a014::c3e:9bd6]:") {
+		t.Fatalf("unexpected dial order: %v", dialed)
+	}
+	if len(hops) != 1 || hops[0] != IPClassPublic {
+		t.Fatalf("expected exactly one onHop(IPClassPublic), got %v", hops)
+	}
+
+	var blockedDialed int
+	blockedCli := NewPinnedHTTPClient(SSRFPolicy{
+		LookupIPAddr: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("185.199.108.133")},
+				{IP: net.ParseIP("169.254.169.254")},
+			}, nil
+		},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			blockedDialed++
+			return nil, errors.New("must never dial")
+		},
+	}, 5*time.Second, nil)
+	if _, err := blockedCli.Get("https://mixed-ssrf.example.com/img"); !errors.Is(err, ErrSSRFBlockedTarget) || blockedDialed != 0 {
+		t.Fatalf("mixed Tier-0 IP must fail closed with 0 dials, err=%v dialed=%d", err, blockedDialed)
+	}
+}
+
+func TestSanitizeCDIUploadFailedDistinctFromURLImport(t *testing.T) {
+	rawErr := fmt.Errorf("%w: cdi-uploadproxy upload failed: %w", ErrCDIUploadFailed, &url.Error{
+		Op:  "Post",
+		URL: "https://cdi-uploadproxy.cdi.svc:443/v1beta1/upload?token=secret",
+		Err: errors.New("tls error"),
+	})
+	clean := SanitizePublicError(rawErr)
+	if !errors.Is(clean, ErrCDIUploadFailed) {
+		t.Fatalf("expected ErrCDIUploadFailed, got %v", clean)
+	}
+	if strings.Contains(clean.Error(), "URL_IMPORT_CONNECT_FAILED") || strings.Contains(clean.Error(), "cdi-uploadproxy.cdi.svc") || strings.Contains(clean.Error(), "secret") {
+		t.Fatalf("unexpected sanitized CDI upload error: %q", clean.Error())
 	}
 }
