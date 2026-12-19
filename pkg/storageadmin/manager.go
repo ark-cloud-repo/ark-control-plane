@@ -311,6 +311,9 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 	if err := m.repairSuspendedBackendsLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
+	if err := m.reconcileDisabledBackendHelmReleasesLocked(ctx); err != nil {
+		repairErrs = append(repairErrs, err)
+	}
 	if err := m.reconcileOrphanCreateFencesLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
@@ -359,28 +362,6 @@ func backendHasStateGitRefs(files map[string][]byte, id string) bool {
 	return false
 }
 
-const helmReleaseRollbackTimeout = 5 * time.Second
-
-func restorePreparedHelmReleases(ctx context.Context, prep HelmReleaseUninstallPreparer, receipts []*HelmReleaseUninstallReceipt) []error {
-	baseCtx := context.Background()
-	if ctx != nil {
-		baseCtx = context.WithoutCancel(ctx)
-	}
-	var errs []error
-	for i := len(receipts) - 1; i >= 0; i-- {
-		if receipts[i] == nil {
-			continue
-		}
-		rbCtx, rbCancel := context.WithTimeout(baseCtx, helmReleaseRollbackTimeout)
-		rbErr := prep.RestoreHelmReleaseAfterCommitFailure(rbCtx, receipts[i])
-		rbCancel()
-		if rbErr != nil {
-			errs = append(errs, rbErr)
-		}
-	}
-	return errs
-}
-
 func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 	if m.engine == nil {
 		return nil
@@ -410,7 +391,6 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 	if len(origByPath) == 0 {
 		return nil
 	}
-	var preparedReceipts []*HelmReleaseUninstallReceipt
 	_, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx,
 		"system",
@@ -425,6 +405,7 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			var pvcs []PVCStatusSummary
 			hasPVCsLoaded := false
+			scCache := make(map[string]liveSCLookupResult)
 			var leaseCandidates []BackendSpec
 			for _, spec := range BuiltinBackends {
 				if spec.ID == "local-path" {
@@ -450,14 +431,11 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 					}
 					hasPVCsLoaded = true
 				}
-				hasPVC := false
-				for _, pvc := range pvcs {
-					if isPVCClaimingBackend(pvc, cur, spec.ID) {
-						hasPVC = true
-						break
-					}
+				claiming, cErr := m.findPVCClaimingBackend(ctx, pvcs, cur, spec, scCache)
+				if cErr != nil {
+					return nil, cErr
 				}
-				if hasPVC {
+				if claiming != nil {
 					continue
 				}
 				leaseCandidates = append(leaseCandidates, spec)
@@ -465,16 +443,12 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 			if len(leaseCandidates) == 0 {
 				return nil, errNoSuspendedBackendRepairNeeded
 			}
-			prep, hasPrep := m.fenceClient.(HelmReleaseUninstallPreparer)
+			mgr, hasMgr := m.fenceClient.(HelmReleaseUninstallManager)
 			ops := make([]gitengine.BundleOp, 0, len(leaseCandidates))
 			for _, spec := range leaseCandidates {
-				if hasPrep {
-					receipt, pErr := prep.PrepareHelmReleaseForUninstall(ctx, spec)
-					if pErr != nil {
+				if hasMgr {
+					if pErr := mgr.PreflightHelmReleaseUninstall(ctx, spec); pErr != nil {
 						return nil, pErr
-					}
-					if receipt != nil {
-						preparedReceipts = append(preparedReceipts, receipt)
 					}
 				}
 				ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(spec.ID), Delete: true})
@@ -486,16 +460,102 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 		return nil
 	}
 	if err != nil {
-		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && len(preparedReceipts) > 0 {
-			errs := append([]error{err}, restorePreparedHelmReleases(ctx, prep, preparedReceipts)...)
-			return errors.Join(errs...)
-		}
 		return err
 	}
 	if m.postCommit != nil && rev != nil {
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
 	}
 	return nil
+}
+
+func (m *Manager) reconcileDisabledBackendHelmReleasesLocked(ctx context.Context) error {
+	if m.engine == nil || m.fenceClient == nil {
+		return nil
+	}
+	mgr, ok := m.fenceClient.(HelmReleaseUninstallManager)
+	if !ok {
+		return nil
+	}
+	files, err := m.engine.CurrentTreeFiles()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	var liveSpecs []BackendSpec
+	for _, spec := range BuiltinBackends {
+		if spec.ID == "local-path" {
+			continue
+		}
+		if _, exists := files[BackendGitPath(spec.ID)]; exists {
+			continue
+		}
+		if backendHasStateGitRefs(files, spec.ID) {
+			continue
+		}
+		live, hErr := mgr.HasLiveHelmRelease(ctx, spec)
+		if hErr != nil {
+			errs = append(errs, hErr)
+			continue
+		}
+		if live {
+			liveSpecs = append(liveSpecs, spec)
+		}
+	}
+	if len(liveSpecs) == 0 {
+		return errors.Join(errs...)
+	}
+	leaseErr := m.engine.WithLease(ctx, func() error {
+		cur, cErr := m.engine.CurrentTreeFiles()
+		if cErr != nil {
+			return cErr
+		}
+		conv, rErr := mgr.ReadFluxStorageInfraConvergence(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		if conv == nil || !conv.Ready || conv.Suspended || conv.Generation <= 0 || conv.ObservedGeneration != conv.Generation || conv.GitRevisionSHA == "" || conv.AppliedRevisionSHA == "" {
+			return nil
+		}
+		pvcs, pErr := m.fenceClient.UncachedListPVCs(ctx)
+		if pErr != nil {
+			return pErr
+		}
+		scCache := make(map[string]liveSCLookupResult)
+		var innerErrs []error
+		for _, spec := range liveSpecs {
+			p := BackendGitPath(spec.ID)
+			if _, exists := cur[p]; exists {
+				continue
+			}
+			if backendHasStateGitRefs(cur, spec.ID) {
+				continue
+			}
+			claiming, cErr := m.findPVCClaimingBackend(ctx, pvcs, cur, spec, scCache)
+			if cErr != nil {
+				innerErrs = append(innerErrs, cErr)
+				continue
+			}
+			if claiming != nil {
+				continue
+			}
+			pathConv, gErr := m.engine.IsPathDeletedAndConverged(p, conv.GitRevisionSHA, conv.AppliedRevisionSHA, conv.AttemptedRevisionSHA)
+			if gErr != nil {
+				innerErrs = append(innerErrs, gErr)
+				continue
+			}
+			if !pathConv.Converged {
+				continue
+			}
+			if clErr := mgr.CleanupOrphanedDisabledHelmRelease(ctx, spec); clErr != nil {
+				innerErrs = append(innerErrs, clErr)
+			}
+		}
+		return errors.Join(innerErrs...)
+	})
+	if leaseErr != nil {
+		errs = append(errs, leaseErr)
+	}
+	return errors.Join(errs...)
 }
 
 func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
@@ -904,7 +964,6 @@ func (m *Manager) SetStorageBackendEnabled(
 		actionType = arkv1.ActionType_ACTION_TYPE_DISABLE_STORAGE_BACKEND
 		summary = fmt.Sprintf("Disable storage backend %s", spec.ID)
 	}
-	var preparedReceipt *HelmReleaseUninstallReceipt
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
@@ -934,18 +993,19 @@ func (m *Manager) SetStorageBackendEnabled(
 					if pErr != nil {
 						return nil, pErr
 					}
-					for _, pvc := range pvcs {
-						if isPVCClaimingBackend(pvc, cur, spec.ID) {
-							return nil, fmt.Errorf("%w: active PVC %s/%s references backend %s", ErrBackendHasActivePVCs, pvc.Namespace, pvc.Name, spec.ID)
-						}
+					scCache := make(map[string]liveSCLookupResult)
+					claiming, cErr := m.findPVCClaimingBackend(ctx, pvcs, cur, spec, scCache)
+					if cErr != nil {
+						return nil, cErr
+					}
+					if claiming != nil {
+						return nil, fmt.Errorf("%w: active PVC %s/%s references backend %s", ErrBackendHasActivePVCs, claiming.Namespace, claiming.Name, spec.ID)
 					}
 				}
-				if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok {
-					receipt, pErr := prep.PrepareHelmReleaseForUninstall(ctx, spec)
-					if pErr != nil {
+				if mgr, ok := m.fenceClient.(HelmReleaseUninstallManager); ok {
+					if pErr := mgr.PreflightHelmReleaseUninstall(ctx, spec); pErr != nil {
 						return nil, pErr
 					}
-					preparedReceipt = receipt
 				}
 				return &gitengine.LeaseCommitResult{
 					Ops: []gitengine.BundleOp{{Path: BackendGitPath(spec.ID), Delete: true}},
@@ -983,11 +1043,6 @@ func (m *Manager) SetStorageBackendEnabled(
 		return &arkv1.SetStorageBackendEnabledResponse{Backend: outBackend}, nil
 	}
 	if err != nil {
-		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && preparedReceipt != nil {
-			if rbErrs := restorePreparedHelmReleases(ctx, prep, []*HelmReleaseUninstallReceipt{preparedReceipt}); len(rbErrs) > 0 {
-				return nil, errors.Join(append([]error{err}, rbErrs...)...)
-			}
-		}
 		return nil, err
 	}
 	if req.Enabled {
@@ -3141,17 +3196,98 @@ func countPVCsForPool(pvcs []PVCStatusSummary, poolName string) int {
 	return n
 }
 
-func isPVCClaimingBackend(pvc PVCStatusSummary, files map[string][]byte, backendID string) bool {
-	if pvc.StorageClassName == "" {
+type liveSCLookupResult struct {
+	exists bool
+	sc     *StorageClassSummary
+	err    error
+}
+
+func backendMatchesProvisioner(spec BackendSpec, provisioner string) bool {
+	p := strings.TrimSpace(provisioner)
+	if p == "" {
 		return false
 	}
-	if pvc.StorageClassName == "local-path" && backendID == "local-path" {
+	if spec.CSIDriver != "" && p == spec.CSIDriver {
 		return true
 	}
-	if raw, ok := files[PoolGitPath(pvc.StorageClassName)]; ok {
-		return parsePoolDoc(pvc.StorageClassName, raw).BackendID == backendID
+	return spec.ID == "rook-ceph" && p == "rook-ceph.cephfs.csi.ceph.com"
+}
+
+func parseAuthoritativeGitPool(raw []byte) (backendID, provisioner string, ok bool) {
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return "", "", false
 	}
-	return pvc.Phase == corev1.ClaimBound && strings.Contains(pvc.StorageClassName, backendID)
+	meta, _ := doc["metadata"].(map[string]any)
+	anns, _ := meta["annotations"].(map[string]any)
+	backendID = strings.TrimSpace(fmt.Sprint(anns[AnnotationStorageBackend]))
+	if anns[AnnotationStorageBackend] == nil {
+		backendID = ""
+	}
+	provisioner, _ = doc["provisioner"].(string)
+	provisioner = strings.TrimSpace(provisioner)
+	if backendID == "" && provisioner == "" {
+		return "", "", false
+	}
+	return backendID, provisioner, true
+}
+
+func (m *Manager) findPVCClaimingBackend(
+	ctx context.Context,
+	pvcs []PVCStatusSummary,
+	files map[string][]byte,
+	spec BackendSpec,
+	scCache map[string]liveSCLookupResult,
+) (*PVCStatusSummary, error) {
+	for i := range pvcs {
+		pvc := &pvcs[i]
+		if backendMatchesProvisioner(spec, pvc.Provisioner) {
+			return pvc, nil
+		}
+		scName := strings.TrimSpace(pvc.StorageClassName)
+		if scName == "" {
+			continue
+		}
+		if scName == "local-path" && spec.ID == "local-path" {
+			return pvc, nil
+		}
+		if raw, exists := files[PoolGitPath(scName)]; exists {
+			if gitBackend, gitProv, ok := parseAuthoritativeGitPool(raw); ok {
+				if gitBackend == spec.ID || backendMatchesProvisioner(spec, gitProv) {
+					return pvc, nil
+				}
+				continue
+			}
+		}
+		if m.fenceClient == nil {
+			return nil, fmt.Errorf("verify live StorageClass %q for PVC %s/%s: cluster client unavailable", scName, pvc.Namespace, pvc.Name)
+		}
+		res, cached := scCache[scName]
+		if !cached {
+			exists, sc, err := m.fenceClient.LiveStorageClassExists(ctx, scName)
+			res = liveSCLookupResult{exists: exists, sc: sc, err: err}
+			scCache[scName] = res
+		}
+		if res.err != nil {
+			return nil, fmt.Errorf("verify live StorageClass %q for PVC %s/%s: %w", scName, pvc.Namespace, pvc.Name, res.err)
+		}
+		if res.exists && res.sc != nil {
+			if backendMatchesProvisioner(spec, res.sc.Provisioner) || strings.TrimSpace(res.sc.Annotations[AnnotationStorageBackend]) == spec.ID {
+				return pvc, nil
+			}
+			if strings.TrimSpace(res.sc.Provisioner) == "" && strings.TrimSpace(res.sc.Annotations[AnnotationStorageBackend]) == "" {
+				return nil, fmt.Errorf("live StorageClass %q for PVC %s/%s missing provisioner", scName, pvc.Namespace, pvc.Name)
+			}
+			continue
+		}
+		if pvc.Phase == corev1.ClaimBound || pvc.Phase == corev1.ClaimLost || pvc.Terminating {
+			return nil, fmt.Errorf("cannot verify provisioner for active PVC %s/%s referencing missing StorageClass %q", pvc.Namespace, pvc.Name, scName)
+		}
+		if strings.Contains(scName, spec.ID) {
+			return pvc, nil
+		}
+	}
+	return nil, nil
 }
 
 func verifyLiveStorageClassForDelete(

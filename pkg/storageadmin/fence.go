@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -180,6 +181,7 @@ type PVCStatusSummary struct {
 	Namespace        string
 	Name             string
 	StorageClassName string
+	Provisioner      string
 	Phase            corev1.PersistentVolumeClaimPhase
 	Terminating      bool
 }
@@ -244,17 +246,21 @@ type FenceClusterClient interface {
 	VerifyBackendWorkloadReady(ctx context.Context, backendID string) error
 }
 
-type HelmReleaseUninstallReceipt struct {
-	Spec                   BackendSpec
-	UID                    types.UID
-	ClearedPruneAnnotation bool
-	PrevPruneValue         string
-	Unsuspended            bool
+type FluxStorageInfraConvergence struct {
+	Ready                bool
+	Suspended            bool
+	Generation           int64
+	ObservedGeneration   int64
+	GitRevisionSHA       string
+	AppliedRevisionSHA   string
+	AttemptedRevisionSHA string
 }
 
-type HelmReleaseUninstallPreparer interface {
-	PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error)
-	RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error
+type HelmReleaseUninstallManager interface {
+	PreflightHelmReleaseUninstall(ctx context.Context, spec BackendSpec) error
+	HasLiveHelmRelease(ctx context.Context, spec BackendSpec) (bool, error)
+	ReadFluxStorageInfraConvergence(ctx context.Context) (*FluxStorageInfraConvergence, error)
+	CleanupOrphanedDisabledHelmRelease(ctx context.Context, spec BackendSpec) error
 }
 
 type QuiescenceCallbacks struct {
@@ -417,10 +423,50 @@ func verifyFenceQuiesced(
 }
 
 type KubeFenceClusterClient struct {
-	kube       kubernetes.Interface
-	dyn        dynamic.Interface
-	restConfig *rest.Config
-	propWindow time.Duration
+	kube               kubernetes.Interface
+	dyn                dynamic.Interface
+	restConfig         *rest.Config
+	propWindow         time.Duration
+	fluxNamespace      string
+	fluxSourceName     string
+	storageInfraKSName string
+}
+
+func (k *KubeFenceClusterClient) WithFluxConvergenceTarget(fluxNamespace, sourceName, storageInfraKSName string) *KubeFenceClusterClient {
+	if k == nil {
+		return nil
+	}
+	if v := strings.TrimSpace(fluxNamespace); v != "" {
+		k.fluxNamespace = v
+	}
+	if v := strings.TrimSpace(sourceName); v != "" {
+		k.fluxSourceName = v
+	}
+	if v := strings.TrimSpace(storageInfraKSName); v != "" {
+		k.storageInfraKSName = v
+	}
+	return k
+}
+
+func (k *KubeFenceClusterClient) fluxNamespaceOrDefault() string {
+	if k != nil && strings.TrimSpace(k.fluxNamespace) != "" {
+		return strings.TrimSpace(k.fluxNamespace)
+	}
+	return defaultFluxNamespace
+}
+
+func (k *KubeFenceClusterClient) fluxSourceNameOrDefault() string {
+	if k != nil && strings.TrimSpace(k.fluxSourceName) != "" {
+		return strings.TrimSpace(k.fluxSourceName)
+	}
+	return defaultFluxSourceName
+}
+
+func (k *KubeFenceClusterClient) storageInfraKSNameOrDefault() string {
+	if k != nil && strings.TrimSpace(k.storageInfraKSName) != "" {
+		return strings.TrimSpace(k.storageInfraKSName)
+	}
+	return defaultFluxStorageInfraKSName
 }
 
 func NewKubeFenceClusterClient(kube kubernetes.Interface, restConfig *rest.Config) *KubeFenceClusterClient {
@@ -1166,10 +1212,15 @@ func (k *KubeFenceClusterClient) UncachedListPVCs(ctx context.Context) ([]PVCSta
 		if pvc.Spec.StorageClassName != nil {
 			sc = *pvc.Spec.StorageClassName
 		}
+		prov := strings.TrimSpace(pvc.Annotations["volume.kubernetes.io/storage-provisioner"])
+		if prov == "" {
+			prov = strings.TrimSpace(pvc.Annotations["volume.beta.kubernetes.io/storage-provisioner"])
+		}
 		out = append(out, PVCStatusSummary{
 			Namespace:        pvc.Namespace,
 			Name:             pvc.Name,
 			StorageClassName: sc,
+			Provisioner:      prov,
 			Phase:            pvc.Status.Phase,
 			Terminating:      pvc.DeletionTimestamp != nil,
 		})
@@ -1615,23 +1666,62 @@ const (
 	suspendedHelmReleaseInstalled
 )
 
-const fluxPruneAnnotationJSONPointer = "/metadata/annotations/kustomize.toolkit.fluxcd.io~1prune"
+const (
+	fluxPruneAnnotationJSONPointer = "/metadata/annotations/kustomize.toolkit.fluxcd.io~1prune"
+	defaultFluxNamespace           = "flux-system"
+	defaultFluxSourceName          = "ark-state-git"
+	defaultFluxStorageInfraKSName  = "ark-storage-infra"
+)
 
-var helmReleaseGVR = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+var (
+	helmReleaseGVR       = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	fluxGitRepositoryGVR = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "gitrepositories"}
+	fluxKustomizationGVR = schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+)
 
-func verifyArkOwnedHelmRelease(u *unstructured.Unstructured, spec BackendSpec) error {
+func parseFluxGitRevisionSHA(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	candidate := trimmed
+	if idx := strings.LastIndex(trimmed, "@sha1:"); idx >= 0 {
+		candidate = trimmed[idx+len("@sha1:"):]
+	} else if strings.Contains(trimmed, "@") {
+		return "", false
+	}
+	if len(candidate) != 40 {
+		return "", false
+	}
+	for i := 0; i < len(candidate); i++ {
+		c := candidate[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return "", false
+		}
+	}
+	return strings.ToLower(candidate), true
+}
+
+func verifyArkOwnedHelmRelease(u *unstructured.Unstructured, spec BackendSpec, expectedKSName, expectedKSNamespace string) error {
 	if spec.ID == "" || spec.ID == "local-path" || spec.ChartName == "" {
 		return fmt.Errorf("%w: invalid backend spec %q", ErrHelmReleaseNotArkManaged, spec.ID)
 	}
+	if strings.TrimSpace(expectedKSName) == "" {
+		expectedKSName = defaultFluxStorageInfraKSName
+	}
+	if strings.TrimSpace(expectedKSNamespace) == "" {
+		expectedKSNamespace = defaultFluxNamespace
+	}
 	labels := u.GetLabels()
-	if strings.TrimSpace(labels[LabelManagedByArk]) != "true" {
+	if labels[LabelManagedByArk] != "true" {
 		return fmt.Errorf("%w: HelmRelease/%s/%s missing %s=true label", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, LabelManagedByArk)
 	}
-	if ksName := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/name"]); ksName != "" && ksName != "ark-storage-infra" {
-		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksName)
+	if ksName := labels["kustomize.toolkit.fluxcd.io/name"]; ksName != expectedKSName {
+		return fmt.Errorf("%w: HelmRelease/%s/%s kustomization label %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksName, expectedKSName)
 	}
-	if ksNS := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/namespace"]); ksNS != "" && ksNS != "flux-system" {
-		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization namespace %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksNS)
+	if ksNS := labels["kustomize.toolkit.fluxcd.io/namespace"]; ksNS != expectedKSNamespace {
+		return fmt.Errorf("%w: HelmRelease/%s/%s kustomization namespace label %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksNS, expectedKSNamespace)
 	}
 	chartName, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "chart")
 	if err != nil || chartName != spec.ChartName {
@@ -1646,8 +1736,8 @@ func verifyArkOwnedHelmRelease(u *unstructured.Unstructured, spec BackendSpec) e
 		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.name %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcName, spec.RepoName)
 	}
 	srcNS, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "sourceRef", "namespace")
-	if err != nil || srcNS != "flux-system" {
-		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.namespace %q does not match flux-system", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcNS)
+	if err != nil || srcNS != defaultFluxNamespace {
+		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.namespace %q does not match %s", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcNS, defaultFluxNamespace)
 	}
 	return nil
 }
@@ -1845,180 +1935,397 @@ func classifySuspendedHelmRelease(u *unstructured.Unstructured) (suspendedHelmRe
 	return suspendedHelmReleaseAmbiguous, fmt.Sprintf("ambiguous latest history status %q", latestStatus)
 }
 
-func (k *KubeFenceClusterClient) PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+// WHY: Flux kustomize-controller v1.5.1 uses ssa/utils AnyInMetadata (strings.EqualFold without trimming); whitespace prevents prune protection.
+func isFluxPruneDisabled(anns map[string]string) (string, bool) {
+	val, ok := anns[AnnotationFluxPrune]
+	if !ok || !strings.EqualFold(val, "disabled") {
+		return "", false
+	}
+	return val, true
+}
+
+func (k *KubeFenceClusterClient) PreflightHelmReleaseUninstall(ctx context.Context, spec BackendSpec) error {
 	if k == nil || k.dyn == nil {
-		return nil, nil
+		return nil
 	}
 	u, err := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return nil, nil
+			return nil
 		}
-		return nil, fmt.Errorf("get HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, err)
+		return fmt.Errorf("get HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, err)
 	}
 	if u.GetDeletionTimestamp() != nil {
-		return nil, nil
+		return nil
 	}
-	if err := verifyArkOwnedHelmRelease(u, spec); err != nil {
-		return nil, err
+	if err := verifyArkOwnedHelmRelease(u, spec, k.storageInfraKSNameOrDefault(), k.fluxNamespaceOrDefault()); err != nil {
+		return err
 	}
-	prevPruneVal, hasPrune := u.GetAnnotations()[AnnotationFluxPrune]
-	clearPrune := hasPrune && strings.EqualFold(strings.TrimSpace(prevPruneVal), "disabled")
 	suspended, _, err := unstructured.NestedBool(u.Object, "spec", "suspend")
 	if err != nil {
-		return nil, fmt.Errorf("%w: HelmRelease/%s/%s invalid spec.suspend: %v", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, err)
+		return fmt.Errorf("%w: HelmRelease/%s/%s invalid spec.suspend: %v", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, err)
 	}
-	unsuspend := false
 	if suspended {
 		state, reason := classifySuspendedHelmRelease(u)
 		if state == suspendedHelmReleaseAmbiguous {
-			return nil, fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
+			return fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
 		}
-		// WHY: Flux helm-controller skips helm uninstall when spec.suspend is true, so only unsuspend releases proven deployed.
-		unsuspend = state == suspendedHelmReleaseInstalled
+		if state == suspendedHelmReleaseInstalled {
+			if _, protected := isFluxPruneDisabled(u.GetAnnotations()); !protected {
+				return fmt.Errorf("%w: HelmRelease/%s/%s is suspended with an installed release and lacks %s=disabled; Flux prune would skip helm uninstall", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, AnnotationFluxPrune)
+			}
+		}
 	}
-	if !clearPrune && !unsuspend {
-		return nil, nil
+	return nil
+}
+
+func (k *KubeFenceClusterClient) HasLiveHelmRelease(ctx context.Context, spec BackendSpec) (bool, error) {
+	if k == nil || k.dyn == nil {
+		return false, nil
+	}
+	u, err := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, err)
+	}
+	if u.GetDeletionTimestamp() != nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+func conditionStatusAndObsGen(obj map[string]any, condType string) (found bool, status string, obsGen int64, ok bool) {
+	raw, hasConds, err := unstructured.NestedFieldNoCopy(obj, "status", "conditions")
+	if err != nil {
+		return false, "", 0, false
+	}
+	if !hasConds || raw == nil {
+		return false, "", 0, true
+	}
+	conds, isList := raw.([]any)
+	if !isList {
+		return false, "", 0, false
+	}
+	for _, item := range conds {
+		c, isMap := item.(map[string]any)
+		if !isMap {
+			return false, "", 0, false
+		}
+		ct, _, err := unstructured.NestedString(c, "type")
+		if err != nil {
+			return false, "", 0, false
+		}
+		if ct != condType {
+			continue
+		}
+		cs, _, err := unstructured.NestedString(c, "status")
+		if err != nil {
+			return false, "", 0, false
+		}
+		cg, _, err := nestedInt64Flexible(c, "observedGeneration")
+		if err != nil {
+			return false, "", 0, false
+		}
+		return true, cs, cg, true
+	}
+	return false, "", 0, true
+}
+
+func (k *KubeFenceClusterClient) ReadFluxStorageInfraConvergence(ctx context.Context) (*FluxStorageInfraConvergence, error) {
+	if k == nil || k.dyn == nil {
+		return &FluxStorageInfraConvergence{}, nil
+	}
+	fluxNS := k.fluxNamespaceOrDefault()
+	sourceName := k.fluxSourceNameOrDefault()
+	ksName := k.storageInfraKSNameOrDefault()
+
+	gitObj, err := k.dyn.Resource(fluxGitRepositoryGVR).Namespace(fluxNS).Get(ctx, sourceName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return &FluxStorageInfraConvergence{}, nil
+		}
+		return nil, fmt.Errorf("get GitRepository/%s/%s: %w", fluxNS, sourceName, err)
+	}
+	ksObj, err := k.dyn.Resource(fluxKustomizationGVR).Namespace(fluxNS).Get(ctx, ksName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return &FluxStorageInfraConvergence{}, nil
+		}
+		return nil, fmt.Errorf("get Kustomization/%s/%s: %w", fluxNS, ksName, err)
+	}
+	if gitObj.GetDeletionTimestamp() != nil || ksObj.GetDeletionTimestamp() != nil {
+		return &FluxStorageInfraConvergence{}, nil
+	}
+
+	ksSuspended, _, ksSuspErr := unstructured.NestedBool(ksObj.Object, "spec", "suspend")
+	ksGen := ksObj.GetGeneration()
+	ksObsGen, _, ksObsErr := nestedInt64Flexible(ksObj.Object, "status", "observedGeneration")
+	out := &FluxStorageInfraConvergence{
+		Suspended:          ksSuspended,
+		Generation:         ksGen,
+		ObservedGeneration: ksObsGen,
+	}
+	if ksSuspErr != nil || ksObsErr != nil || ksSuspended || ksGen <= 0 || ksObsGen != ksGen {
+		return out, nil
+	}
+
+	gitSuspended, _, gitSuspErr := unstructured.NestedBool(gitObj.Object, "spec", "suspend")
+	gitGen := gitObj.GetGeneration()
+	gitObsGen, _, gitObsErr := nestedInt64Flexible(gitObj.Object, "status", "observedGeneration")
+	if gitSuspErr != nil || gitObsErr != nil || gitSuspended || gitGen <= 0 || gitObsGen != gitGen {
+		return out, nil
+	}
+	gitReadyFound, gitReadyStatus, gitReadyObsGen, gitCondOK := conditionStatusAndObsGen(gitObj.Object, "Ready")
+	gitStalledFound, gitStalledStatus, _, gitStalledOK := conditionStatusAndObsGen(gitObj.Object, "Stalled")
+	gitRecFound, gitRecStatus, _, gitRecOK := conditionStatusAndObsGen(gitObj.Object, "Reconciling")
+	if !gitCondOK || !gitStalledOK || !gitRecOK || !gitReadyFound || gitReadyStatus != "True" || (gitReadyObsGen != 0 && gitReadyObsGen != gitGen) {
+		return out, nil
+	}
+	if (gitStalledFound && gitStalledStatus == "True") || (gitRecFound && gitRecStatus == "True") {
+		return out, nil
+	}
+	rawGitRev, _, revErr := unstructured.NestedString(gitObj.Object, "status", "artifact", "revision")
+	if revErr != nil {
+		return out, nil
+	}
+	gitSHA, gitSHAOK := parseFluxGitRevisionSHA(rawGitRev)
+	if !gitSHAOK {
+		return out, nil
+	}
+	out.GitRevisionSHA = gitSHA
+
+	srcKind, _, srcKindErr := unstructured.NestedString(ksObj.Object, "spec", "sourceRef", "kind")
+	srcName, _, srcNameErr := unstructured.NestedString(ksObj.Object, "spec", "sourceRef", "name")
+	srcNS, _, srcNSErr := unstructured.NestedString(ksObj.Object, "spec", "sourceRef", "namespace")
+	specPath, _, pathErr := unstructured.NestedString(ksObj.Object, "spec", "path")
+	if srcKindErr != nil || srcNameErr != nil || srcNSErr != nil || pathErr != nil {
+		return out, nil
+	}
+	if srcKind != "GitRepository" || srcName != sourceName || (srcNS != "" && srcNS != fluxNS) {
+		return out, nil
+	}
+	ksPrune, hasPrune, pruneErr := unstructured.NestedBool(ksObj.Object, "spec", "prune")
+	if pruneErr != nil || !hasPrune || !ksPrune {
+		return out, nil
+	}
+	cleanSpecPath := strings.TrimPrefix(path.Clean(strings.TrimSpace(specPath)), "/")
+	if cleanSpecPath != "storage/infra" {
+		return out, nil
+	}
+
+	ksReadyFound, ksReadyStatus, ksReadyObsGen, ksReadyOK := conditionStatusAndObsGen(ksObj.Object, "Ready")
+	stalledFound, stalledStatus, _, stalledOK := conditionStatusAndObsGen(ksObj.Object, "Stalled")
+	ksRecFound, ksRecStatus, _, ksRecOK := conditionStatusAndObsGen(ksObj.Object, "Reconciling")
+	if !ksReadyOK || !stalledOK || !ksRecOK || !ksReadyFound || ksReadyStatus != "True" || (ksReadyObsGen != 0 && ksReadyObsGen != ksGen) {
+		return out, nil
+	}
+	if (stalledFound && stalledStatus == "True") || (ksRecFound && ksRecStatus == "True") {
+		return out, nil
+	}
+
+	rawApplied, _, appliedErr := unstructured.NestedString(ksObj.Object, "status", "lastAppliedRevision")
+	if appliedErr != nil {
+		return out, nil
+	}
+	appliedSHA, appliedOK := parseFluxGitRevisionSHA(rawApplied)
+	if !appliedOK {
+		return out, nil
+	}
+	out.AppliedRevisionSHA = appliedSHA
+
+	rawAttempted, _, attemptedErr := unstructured.NestedString(ksObj.Object, "status", "lastAttemptedRevision")
+	if attemptedErr != nil {
+		return out, nil
+	}
+	if strings.TrimSpace(rawAttempted) != "" {
+		attemptedSHA, attemptedOK := parseFluxGitRevisionSHA(rawAttempted)
+		if !attemptedOK {
+			return out, nil
+		}
+		out.AttemptedRevisionSHA = attemptedSHA
+	}
+
+	out.Ready = true
+	return out, nil
+}
+
+func (k *KubeFenceClusterClient) CleanupOrphanedDisabledHelmRelease(ctx context.Context, spec BackendSpec) error {
+	if k == nil || k.dyn == nil {
+		return nil
+	}
+	expectedKS := k.storageInfraKSNameOrDefault()
+	expectedNS := k.fluxNamespaceOrDefault()
+	u, err := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("get HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, err)
+	}
+	if u.GetDeletionTimestamp() != nil {
+		return nil
+	}
+	if err := verifyArkOwnedHelmRelease(u, spec, expectedKS, expectedNS); err != nil {
+		return err
 	}
 	rv := strings.TrimSpace(u.GetResourceVersion())
-	if rv == "" {
-		return nil, fmt.Errorf("HelmRelease/%s/%s missing resourceVersion for conditional patch", spec.Namespace, spec.ID)
+	uid := u.GetUID()
+	if rv == "" || uid == "" {
+		return fmt.Errorf("HelmRelease/%s/%s missing uid or resourceVersion for conditional cleanup", spec.Namespace, spec.ID)
 	}
-	// WHY: ark-*-migrator Roles grant only get and patch on helmreleases, so enforce optimistic concurrency with RFC 6902 test ops.
+	suspended, _, err := unstructured.NestedBool(u.Object, "spec", "suspend")
+	if err != nil {
+		return fmt.Errorf("%w: HelmRelease/%s/%s invalid spec.suspend: %v", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, err)
+	}
+	if !suspended {
+		return k.deleteHelmReleaseConditional(ctx, spec, uid, rv, false)
+	}
+
+	state, reason := classifySuspendedHelmRelease(u)
+	if state == suspendedHelmReleaseAmbiguous {
+		return fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
+	}
+	if state == suspendedHelmReleaseNeverInstalled {
+		// WHY: helm-controller v1.2.0 reconcileDelete skips helm uninstall when spec.suspend is true and removes finalizers.fluxcd.io, preventing accidental chart install before deletion.
+		return k.deleteHelmReleaseConditional(ctx, spec, uid, rv, true)
+	}
+
+	// WHY: ark-*-migrator Roles grant get, patch, delete on exact resourceNames; enforce optimistic concurrency via RFC 6902 test ops before unsuspending installed releases for uninstall.
 	ops := []map[string]any{
 		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
+		{"op": "test", "path": "/spec/suspend", "value": true},
+		{"op": "replace", "path": "/spec/suspend", "value": false},
 	}
-	if uid := strings.TrimSpace(string(u.GetUID())); uid != "" {
-		ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": uid})
-	}
-	if clearPrune {
+	if prevPruneVal, protected := isFluxPruneDisabled(u.GetAnnotations()); protected {
 		ops = append(ops,
 			map[string]any{"op": "test", "path": fluxPruneAnnotationJSONPointer, "value": prevPruneVal},
 			map[string]any{"op": "remove", "path": fluxPruneAnnotationJSONPointer},
 		)
 	}
-	if unsuspend {
-		ops = append(ops,
-			map[string]any{"op": "test", "path": "/spec/suspend", "value": true},
-			map[string]any{"op": "replace", "path": "/spec/suspend", "value": false},
-		)
-	}
 	patchPayload, err := json.Marshal(ops)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if _, pErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Patch(
+	patchedObj, pErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Patch(
 		ctx, spec.ID, types.JSONPatchType, patchPayload, metav1.PatchOptions{},
-	); pErr != nil {
+	)
+	if pErr != nil {
 		if apierrors.IsNotFound(pErr) || meta.IsNoMatchError(pErr) {
-			return nil, nil
+			return nil
 		}
-		return nil, fmt.Errorf("prepare HelmRelease/%s/%s for uninstall: %w", spec.Namespace, spec.ID, pErr)
+		return fmt.Errorf("unsuspend HelmRelease/%s/%s for uninstall: %w", spec.Namespace, spec.ID, pErr)
 	}
-	return &HelmReleaseUninstallReceipt{
-		Spec:                   spec,
-		UID:                    u.GetUID(),
-		ClearedPruneAnnotation: clearPrune,
-		PrevPruneValue:         prevPruneVal,
-		Unsuspended:            unsuspend,
-	}, nil
+	patchedRV := ""
+	if patchedObj != nil {
+		if patchedObj.GetUID() != "" && patchedObj.GetUID() != uid {
+			return fmt.Errorf("HelmRelease/%s/%s UID changed during unsuspend", spec.Namespace, spec.ID)
+		}
+		patchedRV = strings.TrimSpace(patchedObj.GetResourceVersion())
+	}
+	if patchedRV == "" {
+		fresh, gErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
+		if gErr != nil {
+			if apierrors.IsNotFound(gErr) || meta.IsNoMatchError(gErr) {
+				return nil
+			}
+			return fmt.Errorf("re-fetch HelmRelease/%s/%s after unsuspend: %w", spec.Namespace, spec.ID, gErr)
+		}
+		if fresh.GetDeletionTimestamp() != nil {
+			return nil
+		}
+		if fresh.GetUID() != uid {
+			return fmt.Errorf("HelmRelease/%s/%s UID changed after unsuspend", spec.Namespace, spec.ID)
+		}
+		if err := verifyArkOwnedHelmRelease(fresh, spec, expectedKS, expectedNS); err != nil {
+			return err
+		}
+		curSusp, _, sErr := unstructured.NestedBool(fresh.Object, "spec", "suspend")
+		if sErr != nil || curSusp {
+			return fmt.Errorf("HelmRelease/%s/%s re-suspended after unsuspend", spec.Namespace, spec.ID)
+		}
+		patchedRV = strings.TrimSpace(fresh.GetResourceVersion())
+		if patchedRV == "" {
+			return fmt.Errorf("HelmRelease/%s/%s missing resourceVersion after unsuspend", spec.Namespace, spec.ID)
+		}
+	}
+	return k.deleteHelmReleaseConditional(ctx, spec, uid, patchedRV, false)
 }
 
-func (k *KubeFenceClusterClient) RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
-	if k == nil || k.dyn == nil || receipt == nil {
-		return nil
-	}
+func (k *KubeFenceClusterClient) deleteHelmReleaseConditional(
+	ctx context.Context,
+	spec BackendSpec,
+	expectedUID types.UID,
+	initialRV string,
+	expectSuspended bool,
+) error {
+	expectedKS := k.storageInfraKSNameOrDefault()
+	expectedNS := k.fluxNamespaceOrDefault()
+	curRV := strings.TrimSpace(initialRV)
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("restore HelmRelease/%s/%s aborted: %w", receipt.Spec.Namespace, receipt.Spec.ID, err)
+			return fmt.Errorf("delete HelmRelease/%s/%s aborted: %w", spec.Namespace, spec.ID, err)
 		}
-		u, err := k.dyn.Resource(helmReleaseGVR).Namespace(receipt.Spec.Namespace).Get(ctx, receipt.Spec.ID, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		if attempt > 0 {
+			u, gErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
+			if gErr != nil {
+				if apierrors.IsNotFound(gErr) || meta.IsNoMatchError(gErr) {
+					return nil
+				}
+				return fmt.Errorf("re-fetch HelmRelease/%s/%s for conditional delete: %w", spec.Namespace, spec.ID, gErr)
+			}
+			if u.GetDeletionTimestamp() != nil {
 				return nil
 			}
-			return fmt.Errorf("get HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, err)
-		}
-		if u.GetDeletionTimestamp() != nil {
-			return nil
-		}
-		if receipt.UID != "" && u.GetUID() != receipt.UID {
-			return nil
-		}
-		if err := verifyArkOwnedHelmRelease(u, receipt.Spec); err != nil {
-			return err
-		}
-		rv := strings.TrimSpace(u.GetResourceVersion())
-		if rv == "" {
-			return fmt.Errorf("HelmRelease/%s/%s missing resourceVersion for rollback patch", receipt.Spec.Namespace, receipt.Spec.ID)
-		}
-		ops := []map[string]any{
-			{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
-		}
-		if uid := strings.TrimSpace(string(u.GetUID())); uid != "" {
-			ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": uid})
-		}
-		needPatch := false
-		if receipt.ClearedPruneAnnotation {
-			anns, hasAnns, aErr := unstructured.NestedMap(u.Object, "metadata", "annotations")
-			if aErr != nil {
-				return fmt.Errorf("read annotations on HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, aErr)
+			if u.GetUID() != expectedUID {
+				return fmt.Errorf("HelmRelease/%s/%s UID changed during conditional delete", spec.Namespace, spec.ID)
 			}
-			if !hasAnns || anns == nil {
-				ops = append(ops, map[string]any{
-					"op":    "add",
-					"path":  "/metadata/annotations",
-					"value": map[string]any{AnnotationFluxPrune: receipt.PrevPruneValue},
-				})
-				needPatch = true
-			} else {
-				curVal, curExists := anns[AnnotationFluxPrune].(string)
-				if !curExists || curVal != receipt.PrevPruneValue {
-					ops = append(ops, map[string]any{
-						"op":    "add",
-						"path":  fluxPruneAnnotationJSONPointer,
-						"value": receipt.PrevPruneValue,
-					})
-					needPatch = true
+			if err := verifyArkOwnedHelmRelease(u, spec, expectedKS, expectedNS); err != nil {
+				return err
+			}
+			curSusp, _, sErr := unstructured.NestedBool(u.Object, "spec", "suspend")
+			if sErr != nil {
+				return fmt.Errorf("%w: HelmRelease/%s/%s invalid spec.suspend: %v", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, sErr)
+			}
+			if !expectSuspended && curSusp {
+				return fmt.Errorf("HelmRelease/%s/%s re-suspended before delete", spec.Namespace, spec.ID)
+			}
+			if expectSuspended {
+				if !curSusp {
+					return fmt.Errorf("HelmRelease/%s/%s unexpectedly unsuspended before delete", spec.Namespace, spec.ID)
+				}
+				if state, reason := classifySuspendedHelmRelease(u); state != suspendedHelmReleaseNeverInstalled {
+					return fmt.Errorf("%w: HelmRelease/%s/%s changed state before delete (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
 				}
 			}
-		}
-		if receipt.Unsuspended {
-			curSusp, hasSusp, sErr := unstructured.NestedBool(u.Object, "spec", "suspend")
-			if sErr != nil {
-				return fmt.Errorf("read spec.suspend on HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, sErr)
-			}
-			if !hasSusp {
-				ops = append(ops, map[string]any{"op": "add", "path": "/spec/suspend", "value": true})
-				needPatch = true
-			} else if !curSusp {
-				ops = append(ops, map[string]any{"op": "replace", "path": "/spec/suspend", "value": true})
-				needPatch = true
+			curRV = strings.TrimSpace(u.GetResourceVersion())
+			if curRV == "" {
+				return fmt.Errorf("HelmRelease/%s/%s missing resourceVersion for conditional delete", spec.Namespace, spec.ID)
 			}
 		}
-		if !needPatch {
+		uidCopy := expectedUID
+		rvCopy := curRV
+		delErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Delete(
+			ctx, spec.ID, metav1.DeleteOptions{
+				Preconditions: &metav1.Preconditions{
+					UID:             &uidCopy,
+					ResourceVersion: &rvCopy,
+				},
+			},
+		)
+		if delErr == nil || apierrors.IsNotFound(delErr) || meta.IsNoMatchError(delErr) {
 			return nil
 		}
-		patchPayload, err := json.Marshal(ops)
-		if err != nil {
-			return err
+		if apierrors.IsConflict(delErr) {
+			lastErr = delErr
+			continue
 		}
-		if _, pErr := k.dyn.Resource(helmReleaseGVR).Namespace(receipt.Spec.Namespace).Patch(
-			ctx, receipt.Spec.ID, types.JSONPatchType, patchPayload, metav1.PatchOptions{},
-		); pErr != nil {
-			if apierrors.IsNotFound(pErr) || meta.IsNoMatchError(pErr) {
-				return nil
-			}
-			if apierrors.IsConflict(pErr) || apierrors.IsInvalid(pErr) {
-				lastErr = pErr
-				continue
-			}
-			return fmt.Errorf("restore HelmRelease/%s/%s after commit failure: %w", receipt.Spec.Namespace, receipt.Spec.ID, pErr)
-		}
-		return nil
+		return fmt.Errorf("delete HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, delErr)
 	}
-	return fmt.Errorf("restore HelmRelease/%s/%s exhausted retries: %w", receipt.Spec.Namespace, receipt.Spec.ID, lastErr)
+	return fmt.Errorf("delete HelmRelease/%s/%s exhausted retries: %w", spec.Namespace, spec.ID, lastErr)
 }
 
 func isNodeReady(n *corev1.Node) bool {
