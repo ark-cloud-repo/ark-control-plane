@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/adapters"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/cache"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/consoleproxy"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
@@ -34,6 +35,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"github.com/ark-cloud-os/ark-proto/gen/go/ark/v1/arkv1connect"
 	"golang.org/x/net/http2"
@@ -128,6 +130,12 @@ func TestExtractProbeCAPEMAndClusterStorageObserver(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
+	if _, err := mgr.SetStorageBackendEnabled(ctx, "admin", "127.0.0.1", &arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   true,
+	}); err != nil {
+		t.Fatalf("enable csi-driver-nfs: %v", err)
+	}
 	cli := arkv1connect.NewStorageAdminServiceClient(ts.Client(), ts.URL)
 	stream, err := cli.WatchStorageBackends(ctx, connect.NewRequest(&arkv1.WatchStorageBackendsRequest{}))
 	if err != nil {
@@ -417,4 +425,78 @@ func TestConfigureStorageAdminOptionsTalosAutoAndGuidedPaths(t *testing.T) {
 			t.Fatalf("expected failed Talos claim marked DEGRADED, got %+v", disks.Disks)
 		}
 	})
+}
+
+func TestWireWatchdogRollbackNotify(t *testing.T) {
+	ctx := context.Background()
+	store := cache.NewStore(true)
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatalf("NewMemory: %v", err)
+	}
+	bw := watchdog.NewBatchWatchdog(store, eng, nil, nil)
+	var mu sync.Mutex
+	var gotRev, gotTenant string
+	var gotPaths []string
+	calls := 0
+	wireWatchdogRollbackNotify(bw, func(_ context.Context, revID, tenantID string, paths []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		gotRev = revID
+		gotTenant = tenantID
+		gotPaths = append([]string(nil), paths...)
+	})
+	vmPath, err := adapters.ManifestPath("prod-core", arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "vm-notify")
+	if err != nil {
+		t.Fatalf("ManifestPath: %v", err)
+	}
+	vmYAML, err := adapters.BuildManifest(arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE, "prod-core", "vm-notify", map[string]any{"vcpu": 1, "memory_mib": 512})
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	_, rev, err := eng.CommitBundle(ctx, "admin", "127.0.0.1", "prod-core", "seed vm-notify", arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, []gitengine.BundleOp{{Path: vmPath, Content: vmYAML}})
+	if err != nil {
+		t.Fatalf("CommitBundle: %v", err)
+	}
+	rec := watchdog.PendingBatchRecord{
+		BatchID:     "tx-rb-notify",
+		TenantID:    "prod-core",
+		CommitRevID: rev.Id,
+		Phase:       "Monitoring",
+		Members: []watchdog.BatchMember{
+			{
+				OperationID: "op-1",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-notify",
+				OwnerID:     "vm-notify",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			},
+			{
+				OperationID: "op-dup",
+				TenantID:    "prod-core",
+				Kind:        arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+				Name:        "vm-notify",
+				OwnerID:     "vm-notify",
+				Action:      arkv1.OperationAction_OPERATION_ACTION_CREATE,
+			},
+		},
+	}
+	if err := bw.RegisterCommittedBatch(rec, nil); err != nil {
+		t.Fatalf("RegisterCommittedBatch: %v", err)
+	}
+	bw.OnWorkloadObserved(ctx, watchdog.WorkloadObservation{
+		TenantID:     "prod-core",
+		Name:         "vm-notify",
+		OwnerID:      "vm-notify",
+		Kind:         arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE,
+		Status:       arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED,
+		StatusDetail: "Failed",
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 || gotRev == "" || gotTenant != "prod-core" || len(gotPaths) != 1 || !strings.HasPrefix(gotPaths[0], "tenants/prod-core/") {
+		t.Fatalf("unexpected rollback notify calls=%d rev=%q tenant=%q paths=%+v", calls, gotRev, gotTenant, gotPaths)
+	}
 }

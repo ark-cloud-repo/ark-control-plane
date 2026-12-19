@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -241,6 +242,19 @@ type FenceClusterClient interface {
 	DeleteCurrentPoolManagedSecret(ctx context.Context, namespace, name, poolName string) error
 	VerifyProbeTokenAndPod(ctx context.Context, bearerToken, reqNodeName string) (*VerifiedProbePod, error)
 	VerifyBackendWorkloadReady(ctx context.Context, backendID string) error
+}
+
+type HelmReleaseUninstallReceipt struct {
+	Spec                   BackendSpec
+	UID                    types.UID
+	ClearedPruneAnnotation bool
+	PrevPruneValue         string
+	Unsuspended            bool
+}
+
+type HelmReleaseUninstallPreparer interface {
+	PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error)
+	RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error
 }
 
 type QuiescenceCallbacks struct {
@@ -1591,6 +1605,420 @@ func (k *KubeFenceClusterClient) StampLegacyStoragePruneDisabled(ctx context.Con
 		}
 	}
 	return nil
+}
+
+type suspendedHelmReleaseState int
+
+const (
+	suspendedHelmReleaseAmbiguous suspendedHelmReleaseState = iota
+	suspendedHelmReleaseNeverInstalled
+	suspendedHelmReleaseInstalled
+)
+
+const fluxPruneAnnotationJSONPointer = "/metadata/annotations/kustomize.toolkit.fluxcd.io~1prune"
+
+var helmReleaseGVR = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+
+func verifyArkOwnedHelmRelease(u *unstructured.Unstructured, spec BackendSpec) error {
+	if spec.ID == "" || spec.ID == "local-path" || spec.ChartName == "" {
+		return fmt.Errorf("%w: invalid backend spec %q", ErrHelmReleaseNotArkManaged, spec.ID)
+	}
+	labels := u.GetLabels()
+	if strings.TrimSpace(labels[LabelManagedByArk]) != "true" {
+		return fmt.Errorf("%w: HelmRelease/%s/%s missing %s=true label", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, LabelManagedByArk)
+	}
+	if ksName := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/name"]); ksName != "" && ksName != "ark-storage-infra" {
+		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksName)
+	}
+	if ksNS := strings.TrimSpace(labels["kustomize.toolkit.fluxcd.io/namespace"]); ksNS != "" && ksNS != "flux-system" {
+		return fmt.Errorf("%w: HelmRelease/%s/%s managed by Kustomization namespace %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, ksNS)
+	}
+	chartName, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "chart")
+	if err != nil || chartName != spec.ChartName {
+		return fmt.Errorf("%w: HelmRelease/%s/%s chart %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, chartName, spec.ChartName)
+	}
+	srcKind, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "sourceRef", "kind")
+	if err != nil || srcKind != "HelmRepository" {
+		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.kind %q does not match HelmRepository", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcKind)
+	}
+	srcName, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "sourceRef", "name")
+	if err != nil || srcName != spec.RepoName {
+		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.name %q does not match %q", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcName, spec.RepoName)
+	}
+	srcNS, _, err := unstructured.NestedString(u.Object, "spec", "chart", "spec", "sourceRef", "namespace")
+	if err != nil || srcNS != "flux-system" {
+		return fmt.Errorf("%w: HelmRelease/%s/%s sourceRef.namespace %q does not match flux-system", ErrHelmReleaseNotArkManaged, spec.Namespace, spec.ID, srcNS)
+	}
+	return nil
+}
+
+func nestedInt64Flexible(obj map[string]any, fields ...string) (int64, bool, error) {
+	val, found, err := unstructured.NestedFieldNoCopy(obj, fields...)
+	if err != nil || !found || val == nil {
+		return 0, false, err
+	}
+	switch v := val.(type) {
+	case int64:
+		return v, true, nil
+	case int:
+		return int64(v), true, nil
+	case int32:
+		return int64(v), true, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < math.MinInt64 || v > math.MaxInt64 {
+			return 0, true, fmt.Errorf("non-integer float64 %v at %s", v, strings.Join(fields, "."))
+		}
+		return int64(v), true, nil
+	default:
+		return 0, true, fmt.Errorf("unexpected type %T at %s", val, strings.Join(fields, "."))
+	}
+}
+
+func classifySuspendedHelmRelease(u *unstructured.Unstructured) (suspendedHelmReleaseState, string) {
+	historyRaw, hasHistory, err := unstructured.NestedFieldNoCopy(u.Object, "status", "history")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.history"
+	}
+	var history []any
+	if hasHistory && historyRaw != nil {
+		list, ok := historyRaw.([]any)
+		if !ok {
+			return suspendedHelmReleaseAmbiguous, "status.history is not a list"
+		}
+		history = list
+	}
+	storageNS, _, err := unstructured.NestedString(u.Object, "status", "storageNamespace")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.storageNamespace"
+	}
+	helmChart, _, err := unstructured.NestedString(u.Object, "status", "helmChart")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.helmChart"
+	}
+	lastApplied, _, err := unstructured.NestedString(u.Object, "status", "lastAppliedRevision")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.lastAppliedRevision"
+	}
+	lastRelRev, _, err := nestedInt64Flexible(u.Object, "status", "lastReleaseRevision")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.lastReleaseRevision"
+	}
+	lastAttemptedRev, _, err := unstructured.NestedString(u.Object, "status", "lastAttemptedRevision")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.lastAttemptedRevision"
+	}
+	lastAttemptedAction, _, err := unstructured.NestedString(u.Object, "status", "lastAttemptedReleaseAction")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.lastAttemptedReleaseAction"
+	}
+	lastAttemptedGen, _, err := nestedInt64Flexible(u.Object, "status", "lastAttemptedGeneration")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.lastAttemptedGeneration"
+	}
+	failures, _, err := nestedInt64Flexible(u.Object, "status", "failures")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.failures"
+	}
+	installFailures, _, err := nestedInt64Flexible(u.Object, "status", "installFailures")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.installFailures"
+	}
+	upgradeFailures, _, err := nestedInt64Flexible(u.Object, "status", "upgradeFailures")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.upgradeFailures"
+	}
+	condsRaw, hasConds, err := unstructured.NestedFieldNoCopy(u.Object, "status", "conditions")
+	if err != nil {
+		return suspendedHelmReleaseAmbiguous, "invalid status.conditions"
+	}
+	var hasReleased, hasReady bool
+	var releasedStatus, releasedReason, readyStatus, readyReason string
+	if hasConds && condsRaw != nil {
+		conds, ok := condsRaw.([]any)
+		if !ok {
+			return suspendedHelmReleaseAmbiguous, "status.conditions is not a list"
+		}
+		for _, item := range conds {
+			c, ok := item.(map[string]any)
+			if !ok {
+				return suspendedHelmReleaseAmbiguous, "malformed status.conditions entry"
+			}
+			ct, _, err := unstructured.NestedString(c, "type")
+			if err != nil {
+				return suspendedHelmReleaseAmbiguous, "invalid condition type"
+			}
+			cs, _, err := unstructured.NestedString(c, "status")
+			if err != nil {
+				return suspendedHelmReleaseAmbiguous, "invalid condition status"
+			}
+			cr, _, err := unstructured.NestedString(c, "reason")
+			if err != nil {
+				return suspendedHelmReleaseAmbiguous, "invalid condition reason"
+			}
+			switch ct {
+			case "Released":
+				hasReleased = true
+				releasedStatus = cs
+				releasedReason = cr
+			case "Ready":
+				hasReady = true
+				readyStatus = cs
+				readyReason = cr
+			}
+		}
+	}
+
+	if len(history) == 0 {
+		// WHY: Flux helm-controller v1.2.0 sets status.storageNamespace before NewConfigFactory and Helm actions, so storageNamespace alone cannot prove a release was installed.
+		if strings.TrimSpace(storageNS) == "" &&
+			strings.TrimSpace(helmChart) == "" &&
+			strings.TrimSpace(lastApplied) == "" &&
+			lastRelRev == 0 &&
+			strings.TrimSpace(lastAttemptedRev) == "" &&
+			strings.TrimSpace(lastAttemptedAction) == "" &&
+			lastAttemptedGen == 0 &&
+			failures == 0 &&
+			installFailures == 0 &&
+			upgradeFailures == 0 &&
+			!hasReleased &&
+			(!hasReady || strings.EqualFold(strings.TrimSpace(readyReason), "Suspended")) {
+			return suspendedHelmReleaseNeverInstalled, ""
+		}
+		return suspendedHelmReleaseAmbiguous, "empty history with partial reconciliation or failure state"
+	}
+
+	var maxVersion int64
+	var latestStatus, latestDeleted string
+	for _, entry := range history {
+		snap, ok := entry.(map[string]any)
+		if !ok {
+			return suspendedHelmReleaseAmbiguous, "malformed status.history entry"
+		}
+		ver, found, err := nestedInt64Flexible(snap, "version")
+		if err != nil || !found || ver <= 0 {
+			return suspendedHelmReleaseAmbiguous, "status.history entry missing positive integer version"
+		}
+		st, _, err := unstructured.NestedString(snap, "status")
+		if err != nil {
+			return suspendedHelmReleaseAmbiguous, "invalid status.history entry status"
+		}
+		del, _, err := unstructured.NestedString(snap, "deleted")
+		if err != nil {
+			return suspendedHelmReleaseAmbiguous, "invalid status.history entry deleted timestamp"
+		}
+		if ver == maxVersion {
+			return suspendedHelmReleaseAmbiguous, fmt.Sprintf("duplicate status.history version %d", ver)
+		}
+		if ver > maxVersion {
+			maxVersion = ver
+			latestStatus = st
+			latestDeleted = del
+		}
+	}
+
+	lowerStatus := strings.ToLower(strings.TrimSpace(latestStatus))
+	hasDeletedTimestamp := strings.TrimSpace(latestDeleted) != ""
+	if lowerStatus == "uninstalled" {
+		if failures == 0 &&
+			installFailures == 0 &&
+			upgradeFailures == 0 &&
+			releasedStatus != "True" &&
+			readyStatus != "True" &&
+			(releasedStatus != "False" || strings.EqualFold(strings.TrimSpace(releasedReason), "UninstallSucceeded")) {
+			return suspendedHelmReleaseNeverInstalled, ""
+		}
+		return suspendedHelmReleaseAmbiguous, "uninstalled history conflicts with failure or active conditions"
+	}
+	if hasDeletedTimestamp {
+		return suspendedHelmReleaseAmbiguous, fmt.Sprintf("non-uninstalled history status %q has deleted timestamp", latestStatus)
+	}
+	if lowerStatus == "deployed" || lowerStatus == "superseded" {
+		if strings.TrimSpace(storageNS) != "" &&
+			failures == 0 &&
+			installFailures == 0 &&
+			upgradeFailures == 0 &&
+			releasedStatus != "False" {
+			return suspendedHelmReleaseInstalled, ""
+		}
+		return suspendedHelmReleaseAmbiguous, "deployed history conflicts with storageNamespace, failure count, or Released condition"
+	}
+	return suspendedHelmReleaseAmbiguous, fmt.Sprintf("ambiguous latest history status %q", latestStatus)
+}
+
+func (k *KubeFenceClusterClient) PrepareHelmReleaseForUninstall(ctx context.Context, spec BackendSpec) (*HelmReleaseUninstallReceipt, error) {
+	if k == nil || k.dyn == nil {
+		return nil, nil
+	}
+	u, err := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Get(ctx, spec.ID, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get HelmRelease/%s/%s: %w", spec.Namespace, spec.ID, err)
+	}
+	if u.GetDeletionTimestamp() != nil {
+		return nil, nil
+	}
+	if err := verifyArkOwnedHelmRelease(u, spec); err != nil {
+		return nil, err
+	}
+	prevPruneVal, hasPrune := u.GetAnnotations()[AnnotationFluxPrune]
+	clearPrune := hasPrune && strings.EqualFold(strings.TrimSpace(prevPruneVal), "disabled")
+	suspended, _, err := unstructured.NestedBool(u.Object, "spec", "suspend")
+	if err != nil {
+		return nil, fmt.Errorf("%w: HelmRelease/%s/%s invalid spec.suspend: %v", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, err)
+	}
+	unsuspend := false
+	if suspended {
+		state, reason := classifySuspendedHelmRelease(u)
+		if state == suspendedHelmReleaseAmbiguous {
+			return nil, fmt.Errorf("%w: HelmRelease/%s/%s (%s)", ErrHelmReleaseStateAmbiguous, spec.Namespace, spec.ID, reason)
+		}
+		// WHY: Flux helm-controller skips helm uninstall when spec.suspend is true, so only unsuspend releases proven deployed.
+		unsuspend = state == suspendedHelmReleaseInstalled
+	}
+	if !clearPrune && !unsuspend {
+		return nil, nil
+	}
+	rv := strings.TrimSpace(u.GetResourceVersion())
+	if rv == "" {
+		return nil, fmt.Errorf("HelmRelease/%s/%s missing resourceVersion for conditional patch", spec.Namespace, spec.ID)
+	}
+	// WHY: ark-*-migrator Roles grant only get and patch on helmreleases, so enforce optimistic concurrency with RFC 6902 test ops.
+	ops := []map[string]any{
+		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+	}
+	if uid := strings.TrimSpace(string(u.GetUID())); uid != "" {
+		ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": uid})
+	}
+	if clearPrune {
+		ops = append(ops,
+			map[string]any{"op": "test", "path": fluxPruneAnnotationJSONPointer, "value": prevPruneVal},
+			map[string]any{"op": "remove", "path": fluxPruneAnnotationJSONPointer},
+		)
+	}
+	if unsuspend {
+		ops = append(ops,
+			map[string]any{"op": "test", "path": "/spec/suspend", "value": true},
+			map[string]any{"op": "replace", "path": "/spec/suspend", "value": false},
+		)
+	}
+	patchPayload, err := json.Marshal(ops)
+	if err != nil {
+		return nil, err
+	}
+	if _, pErr := k.dyn.Resource(helmReleaseGVR).Namespace(spec.Namespace).Patch(
+		ctx, spec.ID, types.JSONPatchType, patchPayload, metav1.PatchOptions{},
+	); pErr != nil {
+		if apierrors.IsNotFound(pErr) || meta.IsNoMatchError(pErr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("prepare HelmRelease/%s/%s for uninstall: %w", spec.Namespace, spec.ID, pErr)
+	}
+	return &HelmReleaseUninstallReceipt{
+		Spec:                   spec,
+		UID:                    u.GetUID(),
+		ClearedPruneAnnotation: clearPrune,
+		PrevPruneValue:         prevPruneVal,
+		Unsuspended:            unsuspend,
+	}, nil
+}
+
+func (k *KubeFenceClusterClient) RestoreHelmReleaseAfterCommitFailure(ctx context.Context, receipt *HelmReleaseUninstallReceipt) error {
+	if k == nil || k.dyn == nil || receipt == nil {
+		return nil
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("restore HelmRelease/%s/%s aborted: %w", receipt.Spec.Namespace, receipt.Spec.ID, err)
+		}
+		u, err := k.dyn.Resource(helmReleaseGVR).Namespace(receipt.Spec.Namespace).Get(ctx, receipt.Spec.ID, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				return nil
+			}
+			return fmt.Errorf("get HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, err)
+		}
+		if u.GetDeletionTimestamp() != nil {
+			return nil
+		}
+		if receipt.UID != "" && u.GetUID() != receipt.UID {
+			return nil
+		}
+		if err := verifyArkOwnedHelmRelease(u, receipt.Spec); err != nil {
+			return err
+		}
+		rv := strings.TrimSpace(u.GetResourceVersion())
+		if rv == "" {
+			return fmt.Errorf("HelmRelease/%s/%s missing resourceVersion for rollback patch", receipt.Spec.Namespace, receipt.Spec.ID)
+		}
+		ops := []map[string]any{
+			{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+		}
+		if uid := strings.TrimSpace(string(u.GetUID())); uid != "" {
+			ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": uid})
+		}
+		needPatch := false
+		if receipt.ClearedPruneAnnotation {
+			anns, hasAnns, aErr := unstructured.NestedMap(u.Object, "metadata", "annotations")
+			if aErr != nil {
+				return fmt.Errorf("read annotations on HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, aErr)
+			}
+			if !hasAnns || anns == nil {
+				ops = append(ops, map[string]any{
+					"op":    "add",
+					"path":  "/metadata/annotations",
+					"value": map[string]any{AnnotationFluxPrune: receipt.PrevPruneValue},
+				})
+				needPatch = true
+			} else {
+				curVal, curExists := anns[AnnotationFluxPrune].(string)
+				if !curExists || curVal != receipt.PrevPruneValue {
+					ops = append(ops, map[string]any{
+						"op":    "add",
+						"path":  fluxPruneAnnotationJSONPointer,
+						"value": receipt.PrevPruneValue,
+					})
+					needPatch = true
+				}
+			}
+		}
+		if receipt.Unsuspended {
+			curSusp, hasSusp, sErr := unstructured.NestedBool(u.Object, "spec", "suspend")
+			if sErr != nil {
+				return fmt.Errorf("read spec.suspend on HelmRelease/%s/%s for rollback: %w", receipt.Spec.Namespace, receipt.Spec.ID, sErr)
+			}
+			if !hasSusp {
+				ops = append(ops, map[string]any{"op": "add", "path": "/spec/suspend", "value": true})
+				needPatch = true
+			} else if !curSusp {
+				ops = append(ops, map[string]any{"op": "replace", "path": "/spec/suspend", "value": true})
+				needPatch = true
+			}
+		}
+		if !needPatch {
+			return nil
+		}
+		patchPayload, err := json.Marshal(ops)
+		if err != nil {
+			return err
+		}
+		if _, pErr := k.dyn.Resource(helmReleaseGVR).Namespace(receipt.Spec.Namespace).Patch(
+			ctx, receipt.Spec.ID, types.JSONPatchType, patchPayload, metav1.PatchOptions{},
+		); pErr != nil {
+			if apierrors.IsNotFound(pErr) || meta.IsNoMatchError(pErr) {
+				return nil
+			}
+			if apierrors.IsConflict(pErr) || apierrors.IsInvalid(pErr) {
+				lastErr = pErr
+				continue
+			}
+			return fmt.Errorf("restore HelmRelease/%s/%s after commit failure: %w", receipt.Spec.Namespace, receipt.Spec.ID, pErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("restore HelmRelease/%s/%s exhausted retries: %w", receipt.Spec.Namespace, receipt.Spec.ID, lastErr)
 }
 
 func isNodeReady(n *corev1.Node) bool {

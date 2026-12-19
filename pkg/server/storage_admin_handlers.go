@@ -387,6 +387,8 @@ func storageAdminConnectError(err error) error {
 		errors.Is(err, storageadmin.ErrBackendHasActivePools),
 		errors.Is(err, storageadmin.ErrBackendHasActivePVCs),
 		errors.Is(err, storageadmin.ErrBackendHasClaimedDisks),
+		errors.Is(err, storageadmin.ErrHelmReleaseNotArkManaged),
+		errors.Is(err, storageadmin.ErrHelmReleaseStateAmbiguous),
 		errors.Is(err, storageadmin.ErrDiskOSProtected),
 		errors.Is(err, storageadmin.ErrPoolQuiescenceUnsupported),
 		errors.Is(err, storageadmin.ErrAPIServerPVCWriteIndeterminate),

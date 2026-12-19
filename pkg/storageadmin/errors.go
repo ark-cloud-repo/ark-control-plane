@@ -15,6 +15,8 @@ var (
 	ErrBackendHasActivePools       = errors.New("BACKEND_HAS_ACTIVE_POOLS")
 	ErrBackendHasActivePVCs        = errors.New("BACKEND_HAS_ACTIVE_PVCS")
 	ErrBackendHasClaimedDisks      = errors.New("BACKEND_HAS_CLAIMED_DISKS")
+	ErrHelmReleaseNotArkManaged    = errors.New("HELM_RELEASE_NOT_ARK_MANAGED")
+	ErrHelmReleaseStateAmbiguous   = errors.New("HELM_RELEASE_STATE_AMBIGUOUS")
 	ErrDiskOSProtected             = errors.New("DISK_OS_PROTECTED")
 	ErrDiskAlreadyClaimed          = errors.New("DISK_ALREADY_CLAIMED")
 	ErrDiskVerificationUnavailable = errors.New("DISK_VERIFICATION_UNAVAILABLE")

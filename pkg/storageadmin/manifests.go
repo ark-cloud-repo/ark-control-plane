@@ -488,10 +488,9 @@ func RenderHelmReleaseYAML(spec BackendSpec, enabled bool) ([]byte, error) {
 		"apiVersion": "helm.toolkit.fluxcd.io/v2",
 		"kind":       "HelmRelease",
 		"metadata": map[string]any{
-			"name":        spec.ID,
-			"namespace":   spec.Namespace,
-			"labels":      map[string]any{LabelManagedByArk: "true"},
-			"annotations": map[string]any{AnnotationFluxPrune: "disabled"},
+			"name":      spec.ID,
+			"namespace": spec.Namespace,
+			"labels":    map[string]any{LabelManagedByArk: "true"},
 		},
 		"spec": map[string]any{
 			"interval": "24h",
@@ -607,12 +606,13 @@ func renderLegacyMalformedTombstoneYAML(poolName string) ([]byte, error) {
 	return append(append(b1, []byte("---\n")...), b2...), nil
 }
 
-func decodeLegacyTombstoneDocs(raw []byte) ([]map[string]any, bool) {
-	if len(bytes.TrimSpace(raw)) == 0 || bytes.IndexByte(raw, '#') >= 0 {
+func decodeExactYAMLDocsNoComments(raw []byte, expectedCount int) ([]map[string]any, bool) {
+	if expectedCount <= 0 || len(bytes.TrimSpace(raw)) == 0 || bytes.IndexByte(raw, '#') >= 0 {
 		return nil, false
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var docs []map[string]any
+	docCount := 0
 	for {
 		var node yaml.Node
 		err := dec.Decode(&node)
@@ -622,23 +622,78 @@ func decodeLegacyTombstoneDocs(raw []byte) ([]map[string]any, bool) {
 		if err != nil {
 			return nil, false
 		}
+		docCount++
 		var doc map[string]any
 		if err := node.Decode(&doc); err != nil || doc == nil {
 			return nil, false
 		}
 		docs = append(docs, doc)
 	}
-	if len(docs) != 2 {
+	if docCount != expectedCount {
 		return nil, false
 	}
 	return docs, true
+}
+
+func renderLegacySuspendedHelmReleaseYAML(spec BackendSpec) ([]byte, error) {
+	if spec.ID == "" || spec.ID == "local-path" || spec.ChartName == "" {
+		return nil, fmt.Errorf("invalid legacy backend spec %q", spec.ID)
+	}
+	doc := map[string]any{
+		"apiVersion": "helm.toolkit.fluxcd.io/v2",
+		"kind":       "HelmRelease",
+		"metadata": map[string]any{
+			"name":        spec.ID,
+			"namespace":   spec.Namespace,
+			"labels":      map[string]any{LabelManagedByArk: "true"},
+			"annotations": map[string]any{AnnotationFluxPrune: "disabled"},
+		},
+		"spec": map[string]any{
+			"interval": "24h",
+			"suspend":  true,
+			"chart": map[string]any{
+				"spec": map[string]any{
+					"chart":   spec.ChartName,
+					"version": spec.ChartVer,
+					"sourceRef": map[string]any{
+						"kind":      "HelmRepository",
+						"name":      spec.RepoName,
+						"namespace": "flux-system",
+					},
+				},
+			},
+		},
+	}
+	if len(spec.Values) > 0 {
+		doc["spec"].(map[string]any)["values"] = spec.Values
+	}
+	return yaml.Marshal(doc)
+}
+
+func IsLegacySuspendedBackendYAML(spec BackendSpec, raw []byte) bool {
+	if spec.ID == "" || spec.ID == "local-path" || spec.ChartName == "" {
+		return false
+	}
+	gotDocs, ok := decodeExactYAMLDocsNoComments(raw, 1)
+	if !ok {
+		return false
+	}
+	expectedRaw, err := renderLegacySuspendedHelmReleaseYAML(spec)
+	if err != nil {
+		return false
+	}
+	wantDocs, ok := decodeExactYAMLDocsNoComments(expectedRaw, 1)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(gotDocs[0], wantDocs[0])
 }
 
 func IsLegacyMalformedTombstoneYAML(poolName string, raw []byte) bool {
 	if ValidatePoolName(poolName) != nil {
 		return false
 	}
-	gotDocs, ok := decodeLegacyTombstoneDocs(raw)
+	gotDocs, ok := decodeExactYAMLDocsNoComments(raw, 2)
 	if !ok {
 		return false
 	}
@@ -646,7 +701,7 @@ func IsLegacyMalformedTombstoneYAML(poolName string, raw []byte) bool {
 	if err != nil {
 		return false
 	}
-	wantDocs, ok := decodeLegacyTombstoneDocs(expectedRaw)
+	wantDocs, ok := decodeExactYAMLDocsNoComments(expectedRaw, 2)
 	if !ok {
 		return false
 	}

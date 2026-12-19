@@ -404,6 +404,12 @@ func TestWatchStorageBackendsAndNodeDisksSentinelLiveAndOverflow(t *testing.T) {
 	}
 	cancelDiskWatch()
 
+	if _, err := adminCli.SetStorageBackendEnabled(ctx, connect.NewRequest(&arkv1.SetStorageBackendEnabledRequest{
+		BackendId: "csi-driver-nfs",
+		Enabled:   true,
+	})); err != nil {
+		t.Fatalf("enable csi-driver-nfs: %v", err)
+	}
 	watchBackCtx, cancelBackWatch := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelBackWatch()
 	backStream, err := adminCli.WatchStorageBackends(watchBackCtx, connect.NewRequest(&arkv1.WatchStorageBackendsRequest{}))

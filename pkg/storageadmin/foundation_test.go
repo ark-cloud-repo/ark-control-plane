@@ -990,6 +990,339 @@ func TestKubeFenceClientStampLegacyStoragePruneDisabled(t *testing.T) {
 	}
 }
 
+func TestPrepareHelmReleaseForUninstall(t *testing.T) {
+	ctx := context.Background()
+	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	scheme := runtime.NewScheme()
+	makeHR := func(spec BackendSpec, rv, uid string, suspended, pruneDisabled bool, labels map[string]any, status map[string]any) *unstructured.Unstructured {
+		metaLabels := map[string]any{LabelManagedByArk: "true"}
+		for k, v := range labels {
+			if v == nil {
+				delete(metaLabels, k)
+			} else {
+				metaLabels[k] = v
+			}
+		}
+		metaObj := map[string]any{
+			"name":      spec.ID,
+			"namespace": spec.Namespace,
+			"labels":    metaLabels,
+		}
+		if rv != "" {
+			metaObj["resourceVersion"] = rv
+		}
+		if uid != "" {
+			metaObj["uid"] = uid
+		}
+		if pruneDisabled {
+			metaObj["annotations"] = map[string]any{AnnotationFluxPrune: "disabled"}
+		}
+		obj := map[string]any{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata":   metaObj,
+			"spec": map[string]any{
+				"suspend": suspended,
+				"chart": map[string]any{
+					"spec": map[string]any{
+						"chart":   spec.ChartName,
+						"version": spec.ChartVer,
+						"sourceRef": map[string]any{
+							"kind":      "HelmRepository",
+							"name":      spec.RepoName,
+							"namespace": "flux-system",
+						},
+					},
+				},
+			},
+		}
+		if status != nil {
+			obj["status"] = status
+		}
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	nfsSpec, _ := BackendSpecByID("csi-driver-nfs")
+	lhSpec, _ := BackendSpecByID("longhorn")
+	iscsiSpec, _ := BackendSpecByID("democratic-csi")
+	rookSpec, _ := BackendSpecByID("rook-ceph")
+
+	deployedStatus := map[string]any{
+		"storageNamespace": "csi-nfs",
+		"history": []any{
+			map[string]any{"version": int64(1), "status": "deployed", "chartVersion": "4.13.0"},
+		},
+		"conditions": []any{
+			map[string]any{"type": "Released", "status": "True", "reason": "InstallSucceeded"},
+			map[string]any{"type": "Ready", "status": "True", "reason": "InstallSucceeded"},
+		},
+	}
+	uninstalledStatus := map[string]any{
+		"history": []any{
+			map[string]any{"version": int64(1), "status": "uninstalled", "deleted": "2026-12-19T10:00:00Z"},
+		},
+		"conditions": []any{
+			map[string]any{"type": "Released", "status": "False", "reason": "UninstallSucceeded"},
+			map[string]any{"type": "Ready", "status": "False", "reason": "Suspended"},
+		},
+	}
+	storageNSOnlyStatus := map[string]any{
+		"storageNamespace": "csi-nfs",
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "FactoryError"},
+		},
+	}
+
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+		makeHR(nfsSpec, "10", "uid-nfs", true, true, nil, deployedStatus),
+		makeHR(lhSpec, "11", "uid-lh", true, true, nil, nil),
+		makeHR(iscsiSpec, "12", "uid-iscsi", false, false, nil, deployedStatus),
+		makeHR(rookSpec, "13", "uid-rook", true, true, nil, uninstalledStatus),
+	)
+	var patchedTargets []string
+	dyn.PrependReactor("patch", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		patchedTargets = append(patchedTargets, pa.GetNamespace()+"/"+pa.GetName())
+		return false, nil, nil
+	})
+	client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{})
+
+	nfsReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, nfsSpec)
+	if err != nil {
+		t.Fatalf("installed suspended prepare: %v", err)
+	}
+	if nfsReceipt == nil || !nfsReceipt.ClearedPruneAnnotation || !nfsReceipt.Unsuspended || nfsReceipt.UID != "uid-nfs" {
+		t.Fatalf("unexpected nfs receipt: %+v", nfsReceipt)
+	}
+	nfs, err := dyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillPrune := nfs.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
+		t.Fatalf("expected prune=disabled cleared on csi-driver-nfs, got %+v", nfs.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(nfs.Object, "spec", "suspend"); susp {
+		t.Fatalf("expected installed csi-driver-nfs unsuspended so helm-controller runs uninstall")
+	}
+
+	nfs.SetResourceVersion("14")
+	delete(nfs.Object["metadata"].(map[string]any), "annotations")
+	if err := dyn.Tracker().Update(hrGVR, nfs, "csi-nfs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RestoreHelmReleaseAfterCommitFailure(ctx, nfsReceipt); err != nil {
+		t.Fatalf("RestoreHelmReleaseAfterCommitFailure: %v", err)
+	}
+	nfsRestored, err := dyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nfsRestored.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+		t.Fatalf("expected prune=disabled restored even when annotations map absent, got %+v", nfsRestored.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(nfsRestored.Object, "spec", "suspend"); !susp {
+		t.Fatalf("expected spec.suspend=true restored after commit failure")
+	}
+
+	lhReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, lhSpec)
+	if err != nil {
+		t.Fatalf("never-installed suspended prepare: %v", err)
+	}
+	if lhReceipt == nil || !lhReceipt.ClearedPruneAnnotation || lhReceipt.Unsuspended {
+		t.Fatalf("unexpected lh receipt: %+v", lhReceipt)
+	}
+	lh, err := dyn.Resource(hrGVR).Namespace("longhorn-system").Get(ctx, "longhorn", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillPrune := lh.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
+		t.Fatalf("expected prune=disabled cleared on longhorn, got %+v", lh.GetAnnotations())
+	}
+	if susp, _, _ := unstructured.NestedBool(lh.Object, "spec", "suspend"); !susp {
+		t.Fatalf("never-installed longhorn must stay suspended to avoid racing install")
+	}
+
+	rookReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, rookSpec)
+	if err != nil {
+		t.Fatalf("uninstalled suspended prepare: %v", err)
+	}
+	if rookReceipt == nil || !rookReceipt.ClearedPruneAnnotation || rookReceipt.Unsuspended {
+		t.Fatalf("unexpected rook receipt: %+v", rookReceipt)
+	}
+	rookObj, err := dyn.Resource(hrGVR).Namespace("rook-ceph").Get(ctx, "rook-ceph", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if susp, _, _ := unstructured.NestedBool(rookObj.Object, "spec", "suspend"); !susp {
+		t.Fatalf("already-uninstalled rook-ceph must stay suspended")
+	}
+
+	beforeNoop := len(patchedTargets)
+	if rec, err := client.PrepareHelmReleaseForUninstall(ctx, iscsiSpec); err != nil || rec != nil {
+		t.Fatalf("clean release prepare: rec=%+v err=%v", rec, err)
+	}
+	if len(patchedTargets) != beforeNoop {
+		t.Fatalf("expected 0 patch calls for clean release, got %+v", patchedTargets)
+	}
+	if err := dyn.Tracker().Delete(hrGVR, "rook-ceph", "rook-ceph"); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := client.PrepareHelmReleaseForUninstall(ctx, rookSpec); err != nil || rec != nil {
+		t.Fatalf("expected missing HelmRelease ignored, rec=%+v err=%v", rec, err)
+	}
+
+	ambiguousCases := []struct {
+		name   string
+		status map[string]any
+	}{
+		{name: "storageNamespace-only", status: storageNSOnlyStatus},
+		{
+			name: "failed-history",
+			status: map[string]any{
+				"storageNamespace": "csi-nfs",
+				"history":          []any{map[string]any{"version": int64(1), "status": "failed"}},
+			},
+		},
+		{
+			name: "pending-install-history",
+			status: map[string]any{
+				"storageNamespace": "csi-nfs",
+				"history":          []any{map[string]any{"version": int64(1), "status": "pending-install"}},
+			},
+		},
+		{
+			name: "deployed-missing-storageNamespace",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "deployed"}},
+			},
+		},
+		{
+			name: "deployed-with-failures",
+			status: map[string]any{
+				"storageNamespace": "csi-nfs",
+				"failures":         float64(2),
+				"history":          []any{map[string]any{"version": float64(1), "status": "deployed"}},
+			},
+		},
+		{
+			name: "uninstalling-with-deleted-timestamp",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
+		{
+			name: "deployed-with-deleted-timestamp",
+			status: map[string]any{
+				"storageNamespace": "csi-nfs",
+				"history":          []any{map[string]any{"version": int64(1), "status": "deployed", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
+		{
+			name: "empty-status-with-deleted-timestamp",
+			status: map[string]any{
+				"history": []any{map[string]any{"version": int64(1), "status": "", "deleted": "2026-12-19T10:00:00Z"}},
+			},
+		},
+	}
+	for _, tc := range ambiguousCases {
+		ambDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			makeHR(nfsSpec, "20", "uid-amb", true, true, nil, tc.status),
+		)
+		patches := 0
+		ambDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		ambClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), ambDyn, &rest.Config{})
+		if _, err := ambClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+			t.Fatalf("case %s: expected ErrHelmReleaseStateAmbiguous, got %v", tc.name, err)
+		}
+		if patches != 0 {
+			t.Fatalf("case %s: expected 0 patches, got %d", tc.name, patches)
+		}
+		got, _ := ambDyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
+		if got.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+			t.Fatalf("case %s: prune annotation mutated on ambiguous release", tc.name)
+		}
+	}
+
+	wrongChart := makeHR(nfsSpec, "30", "uid-wc", true, true, nil, deployedStatus)
+	_ = unstructured.SetNestedField(wrongChart.Object, "other-chart", "spec", "chart", "spec", "chart")
+	externalCases := []struct {
+		name string
+		obj  *unstructured.Unstructured
+	}{
+		{name: "missing-managed-label", obj: makeHR(nfsSpec, "30", "uid-ext1", true, true, map[string]any{LabelManagedByArk: nil}, deployedStatus)},
+		{name: "wrong-kustomization-label", obj: makeHR(nfsSpec, "30", "uid-ext2", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": "user-apps"}, deployedStatus)},
+		{name: "wrong-chart", obj: wrongChart},
+	}
+	for _, tc := range externalCases {
+		extDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+			tc.obj,
+		)
+		patches := 0
+		extDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		extClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), extDyn, &rest.Config{})
+		if _, err := extClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseNotArkManaged) {
+			t.Fatalf("case %s: expected ErrHelmReleaseNotArkManaged, got %v", tc.name, err)
+		}
+		if patches != 0 {
+			t.Fatalf("case %s: expected 0 patches, got %d", tc.name, patches)
+		}
+	}
+
+	noRVDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+		makeHR(nfsSpec, "", "uid-norv", true, true, nil, deployedStatus),
+	)
+	noRVClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), noRVDyn, &rest.Config{})
+	if _, err := noRVClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); err == nil {
+		t.Fatal("expected missing resourceVersion to fail closed")
+	}
+
+	staleDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
+		makeHR(nfsSpec, "40", "uid-stale", true, true, nil, deployedStatus),
+	)
+	staleDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		cur, gErr := staleDyn.Tracker().Get(hrGVR, "csi-nfs", "csi-driver-nfs")
+		if gErr == nil {
+			u := cur.(*unstructured.Unstructured).DeepCopy()
+			u.SetResourceVersion("41")
+			_ = staleDyn.Tracker().Update(hrGVR, u, "csi-nfs")
+		}
+		return false, nil, nil
+	})
+	staleClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), staleDyn, &rest.Config{})
+	if _, err := staleClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); err == nil {
+		t.Fatal("expected stale resourceVersion RFC 6902 test precondition to fail")
+	}
+	staleObj, _ := staleDyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
+	if staleObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
+		t.Fatal("stale RV failure must leave prune=disabled intact")
+	}
+	if susp, _, _ := unstructured.NestedBool(staleObj.Object, "spec", "suspend"); !susp {
+		t.Fatal("stale RV failure must leave spec.suspend=true intact")
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := client.RestoreHelmReleaseAfterCommitFailure(canceledCtx, nfsReceipt); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on cancelled rollback ctx, got %v", err)
+	}
+}
+
 func TestRenderTombstoneYAMLDecodesAsValidKubernetesObjects(t *testing.T) {
 	poolName := "e2e-stage1-nfs"
 	raw, err := RenderTombstoneYAML(poolName)
