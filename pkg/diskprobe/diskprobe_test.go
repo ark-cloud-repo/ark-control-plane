@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -669,4 +670,101 @@ func TestHostScannerHoldersClassification(t *testing.T) {
 			t.Fatalf("expected IN_USE and empty stable_id when holders read fails, got %+v", sdb)
 		}
 	})
+}
+
+func TestHostScannerStandaloneHostMountinfoDynamicDetection(t *testing.T) {
+	hostRoot := filepath.Join(t.TempDir(), "host")
+	for _, dir := range []string{
+		filepath.Join(hostRoot, "sys", "block", "sda", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "holders"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "sda1"),
+		filepath.Join(hostRoot, "sys", "block", "sda", "sda2"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "device"),
+		filepath.Join(hostRoot, "sys", "block", "sdb", "holders"),
+		filepath.Join(hostRoot, "udev"),
+		filepath.Join(hostRoot, "dev-disk", "by-id"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(hostRoot, "var")); !os.IsNotExist(err) {
+		t.Fatalf("expected no host/var directory, got err=%v", err)
+	}
+	writeF := func(p, content string) {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "dev"), "8:0\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "size"), "67108864\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "ro"), "0\n")
+	writeF(filepath.Join(hostRoot, "udev", "b8:0"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3d1\nE:ID_SERIAL_SHORT=SN-SDA-OS\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "partition"), "1\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda1", "dev"), "8:1\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda2", "partition"), "2\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sda", "sda2", "dev"), "8:2\n")
+
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "dev"), "8:16\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "size"), "209715200\n")
+	writeF(filepath.Join(hostRoot, "sys", "block", "sdb", "ro"), "0\n")
+	writeF(filepath.Join(hostRoot, "udev", "b8:16"), "E:ID_WWN_WITH_EXTENSION=naa.5000c500a1b2c3d9\nE:ID_SERIAL_SHORT=SN-SDB-DATA\n")
+	if err := os.Symlink("../../sdb", filepath.Join(hostRoot, "dev-disk", "by-id", "wwn-0x5000c500a1b2c3d9")); err != nil {
+		t.Fatal(err)
+	}
+
+	mountinfoPath := filepath.Join(hostRoot, "mountinfo")
+	longOverlay := "90 22 0:99 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/pod/rootfs rw,relatime shared:40 - overlay overlay rw,lowerdir=" + strings.Repeat("layer/", 12000) + "base\n"
+	if len(longOverlay) <= 64*1024 {
+		t.Fatalf("expected synthetic overlay mount line > 64 KiB, got %d bytes", len(longOverlay))
+	}
+	initialMountinfo := "22 1 8:1 / /var rw,relatime shared:10 - ext4 /dev/sda1 rw\n" +
+		"23 1 8:2 / /system/state rw,relatime shared:11 - xfs /dev/sda2 rw\n" +
+		longOverlay
+	writeF(mountinfoPath, initialMountinfo)
+
+	scanner := &HostScanner{
+		HostRoot:      hostRoot,
+		MountinfoPath: mountinfoPath,
+		NodeName:      "ark-lab-01",
+	}
+
+	findDisk := func(t *testing.T, disks []*arkv1.NodeDisk, devPath string) *arkv1.NodeDisk {
+		t.Helper()
+		for _, d := range disks {
+			if d.DevPath == devPath {
+				return d
+			}
+		}
+		t.Fatalf("disk %s missing from scan", devPath)
+		return nil
+	}
+
+	disksBefore, _, _, err := scanner.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("initial Scan: %v", err)
+	}
+	sdaBefore := findDisk(t, disksBefore, "/dev/sda")
+	if sdaBefore.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_OS_PROTECTED {
+		t.Fatalf("expected /dev/sda OS_PROTECTED, got %+v", sdaBefore)
+	}
+	sdbBefore := findDisk(t, disksBefore, "/dev/sdb")
+	if sdbBefore.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_FREE_RAW ||
+		sdbBefore.StableId != "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9" {
+		t.Fatalf("expected /dev/sdb FREE_RAW before mount, got %+v", sdbBefore)
+	}
+
+	liveMount := "95 22 8:16 / /var/mnt/ark-59f851b2 rw,relatime shared:45 - xfs /dev/sdb rw\n"
+	writeF(mountinfoPath, initialMountinfo+liveMount)
+
+	disksAfter, _, _, err := scanner.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("post-mount Scan: %v", err)
+	}
+	sdbAfter := findDisk(t, disksAfter, "/dev/sdb")
+	if sdbAfter.Classification != arkv1.DiskClassification_DISK_CLASSIFICATION_MOUNTED_ARK ||
+		sdbAfter.Mountpoint != "/var/mnt/ark-59f851b2" {
+		t.Fatalf("expected /dev/sdb MOUNTED_ARK at /var/mnt/ark-59f851b2, got %+v", sdbAfter)
+	}
 }

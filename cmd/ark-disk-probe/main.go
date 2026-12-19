@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -18,40 +19,78 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/diskprobe"
 )
 
-func main() {
-	nodeName := flag.String("node-name", strings.TrimSpace(os.Getenv("ARK_NODE_NAME")), "Kubernetes node name")
-	controlPlaneURL := flag.String("control-plane-url", "https://ark-control-plane.ark-system.svc.cluster.local:8443", "control-plane base URL")
-	tokenFile := flag.String("token-file", "/var/run/secrets/ark-disk-probe/token", "projected ServiceAccount token path")
-	caFile := flag.String("ca-file", "/etc/ark/ca/ca.crt", "cluster CA PEM path")
-	listenAddr := flag.String("listen-addr", ":8444", "probe HTTPS listen address")
-	hostRoot := flag.String("host-root", "/host", "read-only host root mount prefix")
-	interval := flag.Duration("interval", 15*time.Second, "disk report push interval")
-	flag.Parse()
+type probeConfig struct {
+	nodeName        string
+	controlPlaneURL string
+	tokenFile       string
+	caFile          string
+	listenAddr      string
+	hostRoot        string
+	mountinfoPath   string
+	interval        time.Duration
+}
 
-	if strings.TrimSpace(*nodeName) == "" {
-		log.Fatal("ark-disk-probe: --node-name or ARK_NODE_NAME is required")
+func parseProbeConfig(args []string, envNodeName string) (probeConfig, error) {
+	fs := flag.NewFlagSet("ark-disk-probe", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	nodeName := fs.String("node-name", strings.TrimSpace(envNodeName), "Kubernetes node name")
+	controlPlaneURL := fs.String("control-plane-url", "https://ark-control-plane.ark-system.svc.cluster.local:8443", "control-plane base URL")
+	tokenFile := fs.String("token-file", "/var/run/secrets/ark-disk-probe/token", "projected ServiceAccount token path")
+	caFile := fs.String("ca-file", "/etc/ark/ca/ca.crt", "cluster CA PEM path")
+	listenAddr := fs.String("listen-addr", ":8444", "probe HTTPS listen address")
+	hostRoot := fs.String("host-root", "/host", "read-only host root mount prefix")
+	mountinfoPath := fs.String("mountinfo-path", "/proc/self/mountinfo", "read-only host mountinfo file path")
+	interval := fs.Duration("interval", 15*time.Second, "disk report push interval")
+	if err := fs.Parse(args); err != nil {
+		return probeConfig{}, err
+	}
+	cfg := probeConfig{
+		nodeName:        strings.TrimSpace(*nodeName),
+		controlPlaneURL: strings.TrimSpace(*controlPlaneURL),
+		tokenFile:       strings.TrimSpace(*tokenFile),
+		caFile:          strings.TrimSpace(*caFile),
+		listenAddr:      strings.TrimSpace(*listenAddr),
+		hostRoot:        strings.TrimSpace(*hostRoot),
+		mountinfoPath:   strings.TrimSpace(*mountinfoPath),
+		interval:        *interval,
+	}
+	if cfg.nodeName == "" {
+		return probeConfig{}, errors.New("--node-name or ARK_NODE_NAME is required")
+	}
+	return cfg, nil
+}
+
+func buildHostScanner(cfg probeConfig) *diskprobe.HostScanner {
+	return &diskprobe.HostScanner{
+		HostRoot:      strings.TrimSpace(cfg.hostRoot),
+		MountinfoPath: strings.TrimSpace(cfg.mountinfoPath),
+		NodeName:      strings.TrimSpace(cfg.nodeName),
+	}
+}
+
+func main() {
+	cfg, err := parseProbeConfig(os.Args[1:], os.Getenv("ARK_NODE_NAME"))
+	if err != nil {
+		log.Fatalf("ark-disk-probe: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	caPEM, err := diskprobe.WaitForCAPEM(ctx, *caFile, time.Second)
+	caPEM, err := diskprobe.WaitForCAPEM(ctx, cfg.caFile, time.Second)
 	if err != nil {
-		log.Fatalf("ark-disk-probe: wait ca-file %s: %v", *caFile, err)
+		log.Fatalf("ark-disk-probe: wait ca-file %s: %v", cfg.caFile, err)
 	}
 
-	scanner := &diskprobe.HostScanner{
-		HostRoot: *hostRoot,
-		NodeName: strings.TrimSpace(*nodeName),
-	}
-	srv, err := diskprobe.NewProbeServer(scanner, strings.TrimSpace(*nodeName), caPEM, diskprobe.DefaultAllowedControlPlaneDNS)
+	scanner := buildHostScanner(cfg)
+	srv, err := diskprobe.NewProbeServer(scanner, cfg.nodeName, caPEM, diskprobe.DefaultAllowedControlPlaneDNS)
 	if err != nil {
 		log.Fatalf("ark-disk-probe: init server: %v", err)
 	}
 
-	ln, err := net.Listen("tcp", *listenAddr)
+	ln, err := net.Listen("tcp", cfg.listenAddr)
 	if err != nil {
-		log.Fatalf("ark-disk-probe: listen %s: %v", *listenAddr, err)
+		log.Fatalf("ark-disk-probe: listen %s: %v", cfg.listenAddr, err)
 	}
 	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	portNum, _ := strconv.Atoi(portStr)
@@ -59,7 +98,7 @@ func main() {
 		portNum = 8444
 	}
 
-	reporter, err := diskprobe.NewReporter(*controlPlaneURL, caPEM, strings.TrimSpace(*nodeName), *tokenFile, srv.CertSHA256(), portNum)
+	reporter, err := diskprobe.NewReporter(cfg.controlPlaneURL, caPEM, cfg.nodeName, cfg.tokenFile, srv.CertSHA256(), portNum)
 	if err != nil {
 		log.Fatalf("ark-disk-probe: init reporter: %v", err)
 	}
@@ -79,7 +118,7 @@ func main() {
 	}()
 
 	go func() {
-		_ = reporter.RunLoop(ctx, scanner, *interval, func(wErr error) {
+		_ = reporter.RunLoop(ctx, scanner, cfg.interval, func(wErr error) {
 			log.Printf("ark-disk-probe report warning: %v", wErr)
 		})
 	}()
