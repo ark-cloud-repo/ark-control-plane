@@ -311,6 +311,9 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 	if err := m.repairSuspendedBackendsLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
+	if err := m.reconcileDisabledBackendHelmReleasesLocked(ctx); err != nil {
+		repairErrs = append(repairErrs, err)
+	}
 	if err := m.reconcileOrphanCreateFencesLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
@@ -359,28 +362,6 @@ func backendHasStateGitRefs(files map[string][]byte, id string) bool {
 	return false
 }
 
-const helmReleaseRollbackTimeout = 5 * time.Second
-
-func restorePreparedHelmReleases(ctx context.Context, prep HelmReleaseUninstallPreparer, receipts []*HelmReleaseUninstallReceipt) []error {
-	baseCtx := context.Background()
-	if ctx != nil {
-		baseCtx = context.WithoutCancel(ctx)
-	}
-	var errs []error
-	for i := len(receipts) - 1; i >= 0; i-- {
-		if receipts[i] == nil {
-			continue
-		}
-		rbCtx, rbCancel := context.WithTimeout(baseCtx, helmReleaseRollbackTimeout)
-		rbErr := prep.RestoreHelmReleaseAfterCommitFailure(rbCtx, receipts[i])
-		rbCancel()
-		if rbErr != nil {
-			errs = append(errs, rbErr)
-		}
-	}
-	return errs
-}
-
 func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 	if m.engine == nil {
 		return nil
@@ -410,7 +391,6 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 	if len(origByPath) == 0 {
 		return nil
 	}
-	var preparedReceipts []*HelmReleaseUninstallReceipt
 	_, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx,
 		"system",
@@ -465,16 +445,12 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 			if len(leaseCandidates) == 0 {
 				return nil, errNoSuspendedBackendRepairNeeded
 			}
-			prep, hasPrep := m.fenceClient.(HelmReleaseUninstallPreparer)
+			mgr, hasMgr := m.fenceClient.(HelmReleaseUninstallManager)
 			ops := make([]gitengine.BundleOp, 0, len(leaseCandidates))
 			for _, spec := range leaseCandidates {
-				if hasPrep {
-					receipt, pErr := prep.PrepareHelmReleaseForUninstall(ctx, spec)
-					if pErr != nil {
+				if hasMgr {
+					if pErr := mgr.PreflightHelmReleaseUninstall(ctx, spec); pErr != nil {
 						return nil, pErr
-					}
-					if receipt != nil {
-						preparedReceipts = append(preparedReceipts, receipt)
 					}
 				}
 				ops = append(ops, gitengine.BundleOp{Path: BackendGitPath(spec.ID), Delete: true})
@@ -486,16 +462,103 @@ func (m *Manager) repairSuspendedBackendsLocked(ctx context.Context) error {
 		return nil
 	}
 	if err != nil {
-		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && len(preparedReceipts) > 0 {
-			errs := append([]error{err}, restorePreparedHelmReleases(ctx, prep, preparedReceipts)...)
-			return errors.Join(errs...)
-		}
 		return err
 	}
 	if m.postCommit != nil && rev != nil {
 		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
 	}
 	return nil
+}
+
+func (m *Manager) reconcileDisabledBackendHelmReleasesLocked(ctx context.Context) error {
+	if m.engine == nil || m.fenceClient == nil {
+		return nil
+	}
+	mgr, ok := m.fenceClient.(HelmReleaseUninstallManager)
+	if !ok {
+		return nil
+	}
+	files, err := m.engine.CurrentTreeFiles()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	var liveSpecs []BackendSpec
+	for _, spec := range BuiltinBackends {
+		if spec.ID == "local-path" {
+			continue
+		}
+		if _, exists := files[BackendGitPath(spec.ID)]; exists {
+			continue
+		}
+		if backendHasStateGitRefs(files, spec.ID) {
+			continue
+		}
+		live, hErr := mgr.HasLiveHelmRelease(ctx, spec)
+		if hErr != nil {
+			errs = append(errs, hErr)
+			continue
+		}
+		if live {
+			liveSpecs = append(liveSpecs, spec)
+		}
+	}
+	if len(liveSpecs) == 0 {
+		return errors.Join(errs...)
+	}
+	leaseErr := m.engine.WithLease(ctx, func() error {
+		cur, cErr := m.engine.CurrentTreeFiles()
+		if cErr != nil {
+			return cErr
+		}
+		conv, rErr := mgr.ReadFluxStorageInfraConvergence(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		if conv == nil || !conv.Ready || conv.Suspended || conv.Generation <= 0 || conv.ObservedGeneration != conv.Generation || conv.GitRevisionSHA == "" || conv.AppliedRevisionSHA == "" {
+			return nil
+		}
+		pvcs, pErr := m.fenceClient.UncachedListPVCs(ctx)
+		if pErr != nil {
+			return pErr
+		}
+		var innerErrs []error
+		for _, spec := range liveSpecs {
+			p := BackendGitPath(spec.ID)
+			if _, exists := cur[p]; exists {
+				continue
+			}
+			if backendHasStateGitRefs(cur, spec.ID) {
+				continue
+			}
+			hasPVC := false
+			for _, pvc := range pvcs {
+				if isPVCClaimingBackend(pvc, cur, spec.ID) {
+					hasPVC = true
+					break
+				}
+			}
+			if hasPVC {
+				continue
+			}
+			converged, gErr := m.engine.IsPathDeletedAndConverged(p, conv.GitRevisionSHA, conv.AppliedRevisionSHA, conv.AttemptedRevisionSHA)
+			if gErr != nil {
+				innerErrs = append(innerErrs, gErr)
+				continue
+			}
+			if !converged {
+				continue
+			}
+			if clErr := mgr.CleanupOrphanedDisabledHelmRelease(ctx, spec); clErr != nil {
+				innerErrs = append(innerErrs, clErr)
+			}
+		}
+		return errors.Join(innerErrs...)
+	})
+	if leaseErr != nil {
+		errs = append(errs, leaseErr)
+	}
+	return errors.Join(errs...)
 }
 
 func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
@@ -904,7 +967,6 @@ func (m *Manager) SetStorageBackendEnabled(
 		actionType = arkv1.ActionType_ACTION_TYPE_DISABLE_STORAGE_BACKEND
 		summary = fmt.Sprintf("Disable storage backend %s", spec.ID)
 	}
-	var preparedReceipt *HelmReleaseUninstallReceipt
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", summary,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
@@ -940,12 +1002,10 @@ func (m *Manager) SetStorageBackendEnabled(
 						}
 					}
 				}
-				if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok {
-					receipt, pErr := prep.PrepareHelmReleaseForUninstall(ctx, spec)
-					if pErr != nil {
+				if mgr, ok := m.fenceClient.(HelmReleaseUninstallManager); ok {
+					if pErr := mgr.PreflightHelmReleaseUninstall(ctx, spec); pErr != nil {
 						return nil, pErr
 					}
-					preparedReceipt = receipt
 				}
 				return &gitengine.LeaseCommitResult{
 					Ops: []gitengine.BundleOp{{Path: BackendGitPath(spec.ID), Delete: true}},
@@ -983,11 +1043,6 @@ func (m *Manager) SetStorageBackendEnabled(
 		return &arkv1.SetStorageBackendEnabledResponse{Backend: outBackend}, nil
 	}
 	if err != nil {
-		if prep, ok := m.fenceClient.(HelmReleaseUninstallPreparer); ok && preparedReceipt != nil {
-			if rbErrs := restorePreparedHelmReleases(ctx, prep, []*HelmReleaseUninstallReceipt{preparedReceipt}); len(rbErrs) > 0 {
-				return nil, errors.Join(append([]error{err}, rbErrs...)...)
-			}
-		}
 		return nil, err
 	}
 	if req.Enabled {

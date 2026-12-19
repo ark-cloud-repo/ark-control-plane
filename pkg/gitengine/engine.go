@@ -380,6 +380,109 @@ func (e *Engine) RevisionContainsCommit(appliedRevID, batchCommitRevID string, p
 	return true, nil
 }
 
+func (e *Engine) WithLease(ctx context.Context, fn func() error) error {
+	if err := e.lease.Acquire(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = e.lease.Release(ctx) }()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (e *Engine) IsPathDeletedAndConverged(filePath, gitRevID, ksAppliedRevID, ksAttemptedRevID string) (bool, error) {
+	cleanPath := strings.TrimPrefix(path.Clean(strings.TrimSpace(filePath)), "/")
+	if cleanPath == "" || cleanPath == "." {
+		return false, nil
+	}
+	gitRevID = strings.TrimSpace(gitRevID)
+	ksAppliedRevID = strings.TrimSpace(ksAppliedRevID)
+	ksAttemptedRevID = strings.TrimSpace(ksAttemptedRevID)
+	if gitRevID == "" || ksAppliedRevID == "" {
+		return false, nil
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	head, err := e.repo.Head()
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	headCommit, err := e.repo.CommitObject(head.Hash())
+	if err != nil {
+		return false, err
+	}
+	headTree, err := headCommit.Tree()
+	if err != nil {
+		return false, err
+	}
+	if _, err := headTree.FindEntry(cleanPath); err == nil {
+		return false, nil
+	}
+
+	gitCommit, err := e.resolveCommitLocked(gitRevID)
+	if err != nil {
+		return false, nil
+	}
+	ksCommit, err := e.resolveCommitLocked(ksAppliedRevID)
+	if err != nil {
+		return false, nil
+	}
+	if !e.isAncestorLocked(gitCommit.Hash, headCommit) || !e.isAncestorLocked(ksCommit.Hash, headCommit) {
+		return false, nil
+	}
+
+	delSHA := e.lastCommitForPathFromLocked(headCommit, cleanPath)
+	var delHash plumbing.Hash
+	if delSHA != "" {
+		delHash = plumbing.NewHash(delSHA)
+		if !e.isAncestorLocked(delHash, gitCommit) || !e.isAncestorLocked(delHash, ksCommit) {
+			return false, nil
+		}
+	}
+
+	gitTree, err := gitCommit.Tree()
+	if err != nil {
+		return false, err
+	}
+	if _, err := gitTree.FindEntry(cleanPath); err == nil {
+		return false, nil
+	}
+	ksTree, err := ksCommit.Tree()
+	if err != nil {
+		return false, err
+	}
+	if _, err := ksTree.FindEntry(cleanPath); err == nil {
+		return false, nil
+	}
+
+	if ksAttemptedRevID != "" {
+		attemptCommit, err := e.resolveCommitLocked(ksAttemptedRevID)
+		if err != nil {
+			return false, nil
+		}
+		if !e.isAncestorLocked(attemptCommit.Hash, headCommit) {
+			return false, nil
+		}
+		if delSHA != "" && !e.isAncestorLocked(delHash, attemptCommit) {
+			return false, nil
+		}
+		attemptTree, err := attemptCommit.Tree()
+		if err != nil {
+			return false, err
+		}
+		if _, err := attemptTree.FindEntry(cleanPath); err == nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (e *Engine) HeadRevision() (string, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()

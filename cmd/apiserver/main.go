@@ -521,6 +521,9 @@ func main() {
 		postCommitHook,
 	)
 	storageMgr = storageadmin.NewManager(storageOpts)
+	if fc, ok := storageOpts.FenceClient.(*storageadmin.KubeFenceClusterClient); ok {
+		fc.WithFluxConvergenceTarget(*fluxNamespace, *fluxSourceName, k8s.DefaultFluxStorageInfraKustomizationName)
+	}
 
 	opts := server.ServerOptions{
 		AllowedOrigins:    origins,

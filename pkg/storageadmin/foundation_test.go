@@ -35,6 +35,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -990,9 +992,120 @@ func TestKubeFenceClientStampLegacyStoragePruneDisabled(t *testing.T) {
 	}
 }
 
-func TestPrepareHelmReleaseForUninstall(t *testing.T) {
+type recordedDelete struct {
+	target string
+	uid    string
+	rv     string
+}
+
+type preconditionDynamicClient struct {
+	inner                dynamic.Interface
+	requirePreconditions bool
+	deleted              []recordedDelete
+	onDelete             func(ns, name string, opts metav1.DeleteOptions) (bool, error)
+}
+
+func (c *preconditionDynamicClient) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &preconditionResourceClient{
+		parent: c,
+		nsRes:  c.inner.Resource(gvr),
+		res:    c.inner.Resource(gvr),
+	}
+}
+
+type preconditionResourceClient struct {
+	parent    *preconditionDynamicClient
+	nsRes     dynamic.NamespaceableResourceInterface
+	res       dynamic.ResourceInterface
+	namespace string
+}
+
+func (r *preconditionResourceClient) Namespace(ns string) dynamic.ResourceInterface {
+	return &preconditionResourceClient{
+		parent:    r.parent,
+		nsRes:     r.nsRes,
+		res:       r.nsRes.Namespace(ns),
+		namespace: ns,
+	}
+}
+
+func (r *preconditionResourceClient) Create(ctx context.Context, obj *unstructured.Unstructured, options metav1.CreateOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return r.res.Create(ctx, obj, options, subresources...)
+}
+
+func (r *preconditionResourceClient) Update(ctx context.Context, obj *unstructured.Unstructured, options metav1.UpdateOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return r.res.Update(ctx, obj, options, subresources...)
+}
+
+func (r *preconditionResourceClient) UpdateStatus(ctx context.Context, obj *unstructured.Unstructured, options metav1.UpdateOptions) (*unstructured.Unstructured, error) {
+	return r.res.UpdateStatus(ctx, obj, options)
+}
+
+func (r *preconditionResourceClient) Delete(ctx context.Context, name string, options metav1.DeleteOptions, subresources ...string) error {
+	var uidStr, rvStr string
+	if options.Preconditions != nil {
+		if options.Preconditions.UID != nil {
+			uidStr = string(*options.Preconditions.UID)
+		}
+		if options.Preconditions.ResourceVersion != nil {
+			rvStr = *options.Preconditions.ResourceVersion
+		}
+	}
+	if r.parent.requirePreconditions && (uidStr == "" || rvStr == "") {
+		return errors.New("missing UID or ResourceVersion delete preconditions")
+	}
+	if r.parent.onDelete != nil {
+		handled, err := r.parent.onDelete(r.namespace, name, options)
+		if handled {
+			return err
+		}
+	}
+	r.parent.deleted = append(r.parent.deleted, recordedDelete{
+		target: r.namespace + "/" + name,
+		uid:    uidStr,
+		rv:     rvStr,
+	})
+	return r.res.Delete(ctx, name, options, subresources...)
+}
+
+func (r *preconditionResourceClient) DeleteCollection(ctx context.Context, options metav1.DeleteOptions, listOptions metav1.ListOptions) error {
+	return r.res.DeleteCollection(ctx, options, listOptions)
+}
+
+func (r *preconditionResourceClient) Get(ctx context.Context, name string, options metav1.GetOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return r.res.Get(ctx, name, options, subresources...)
+}
+
+func (r *preconditionResourceClient) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	return r.res.List(ctx, opts)
+}
+
+func (r *preconditionResourceClient) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	return r.res.Watch(ctx, opts)
+}
+
+func (r *preconditionResourceClient) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, options metav1.PatchOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return r.res.Patch(ctx, name, pt, data, options, subresources...)
+}
+
+func (r *preconditionResourceClient) Apply(ctx context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions, subresources ...string) (*unstructured.Unstructured, error) {
+	return r.res.Apply(ctx, name, obj, options, subresources...)
+}
+
+func (r *preconditionResourceClient) ApplyStatus(ctx context.Context, name string, obj *unstructured.Unstructured, options metav1.ApplyOptions) (*unstructured.Unstructured, error) {
+	return r.res.ApplyStatus(ctx, name, obj, options)
+}
+
+func TestHelmReleaseUninstallManagerAndConvergence(t *testing.T) {
 	ctx := context.Background()
 	hrGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	gitGVR := schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "gitrepositories"}
+	ksGVR := schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	listKinds := map[schema.GroupVersionResource]string{
+		hrGVR:  "HelmReleaseList",
+		gitGVR: "GitRepositoryList",
+		ksGVR:  "KustomizationList",
+	}
 	scheme := runtime.NewScheme()
 	makeHR := func(spec BackendSpec, rv, uid string, suspended, pruneDisabled bool, labels map[string]any, status map[string]any) *unstructured.Unstructured {
 		metaLabels := map[string]any{LabelManagedByArk: "true"}
@@ -1050,7 +1163,7 @@ func TestPrepareHelmReleaseForUninstall(t *testing.T) {
 	deployedStatus := map[string]any{
 		"storageNamespace": "csi-nfs",
 		"history": []any{
-			map[string]any{"version": int64(1), "status": "deployed", "chartVersion": "4.13.0"},
+			map[string]any{"version": int64(1), "status": "deployed", "chartVersion": "4.13.6"},
 		},
 		"conditions": []any{
 			map[string]any{"type": "Released", "status": "True", "reason": "InstallSucceeded"},
@@ -1073,254 +1186,421 @@ func TestPrepareHelmReleaseForUninstall(t *testing.T) {
 		},
 	}
 
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
-		scheme,
-		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
-		makeHR(nfsSpec, "10", "uid-nfs", true, true, nil, deployedStatus),
-		makeHR(lhSpec, "11", "uid-lh", true, true, nil, nil),
-		makeHR(iscsiSpec, "12", "uid-iscsi", false, false, nil, deployedStatus),
-		makeHR(rookSpec, "13", "uid-rook", true, true, nil, uninstalledStatus),
-	)
-	var patchedTargets []string
-	dyn.PrependReactor("patch", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		pa := action.(k8stesting.PatchAction)
-		patchedTargets = append(patchedTargets, pa.GetNamespace()+"/"+pa.GetName())
-		return false, nil, nil
-	})
-	client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dyn, &rest.Config{})
-
-	nfsReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, nfsSpec)
-	if err != nil {
-		t.Fatalf("installed suspended prepare: %v", err)
-	}
-	if nfsReceipt == nil || !nfsReceipt.ClearedPruneAnnotation || !nfsReceipt.Unsuspended || nfsReceipt.UID != "uid-nfs" {
-		t.Fatalf("unexpected nfs receipt: %+v", nfsReceipt)
-	}
-	nfs, err := dyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, stillPrune := nfs.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
-		t.Fatalf("expected prune=disabled cleared on csi-driver-nfs, got %+v", nfs.GetAnnotations())
-	}
-	if susp, _, _ := unstructured.NestedBool(nfs.Object, "spec", "suspend"); susp {
-		t.Fatalf("expected installed csi-driver-nfs unsuspended so helm-controller runs uninstall")
-	}
-
-	nfs.SetResourceVersion("14")
-	delete(nfs.Object["metadata"].(map[string]any), "annotations")
-	if err := dyn.Tracker().Update(hrGVR, nfs, "csi-nfs"); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.RestoreHelmReleaseAfterCommitFailure(ctx, nfsReceipt); err != nil {
-		t.Fatalf("RestoreHelmReleaseAfterCommitFailure: %v", err)
-	}
-	nfsRestored, err := dyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if nfsRestored.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
-		t.Fatalf("expected prune=disabled restored even when annotations map absent, got %+v", nfsRestored.GetAnnotations())
-	}
-	if susp, _, _ := unstructured.NestedBool(nfsRestored.Object, "spec", "suspend"); !susp {
-		t.Fatalf("expected spec.suspend=true restored after commit failure")
-	}
-
-	lhReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, lhSpec)
-	if err != nil {
-		t.Fatalf("never-installed suspended prepare: %v", err)
-	}
-	if lhReceipt == nil || !lhReceipt.ClearedPruneAnnotation || lhReceipt.Unsuspended {
-		t.Fatalf("unexpected lh receipt: %+v", lhReceipt)
-	}
-	lh, err := dyn.Resource(hrGVR).Namespace("longhorn-system").Get(ctx, "longhorn", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, stillPrune := lh.GetAnnotations()[AnnotationFluxPrune]; stillPrune {
-		t.Fatalf("expected prune=disabled cleared on longhorn, got %+v", lh.GetAnnotations())
-	}
-	if susp, _, _ := unstructured.NestedBool(lh.Object, "spec", "suspend"); !susp {
-		t.Fatalf("never-installed longhorn must stay suspended to avoid racing install")
-	}
-
-	rookReceipt, err := client.PrepareHelmReleaseForUninstall(ctx, rookSpec)
-	if err != nil {
-		t.Fatalf("uninstalled suspended prepare: %v", err)
-	}
-	if rookReceipt == nil || !rookReceipt.ClearedPruneAnnotation || rookReceipt.Unsuspended {
-		t.Fatalf("unexpected rook receipt: %+v", rookReceipt)
-	}
-	rookObj, err := dyn.Resource(hrGVR).Namespace("rook-ceph").Get(ctx, "rook-ceph", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if susp, _, _ := unstructured.NestedBool(rookObj.Object, "spec", "suspend"); !susp {
-		t.Fatalf("already-uninstalled rook-ceph must stay suspended")
-	}
-
-	beforeNoop := len(patchedTargets)
-	if rec, err := client.PrepareHelmReleaseForUninstall(ctx, iscsiSpec); err != nil || rec != nil {
-		t.Fatalf("clean release prepare: rec=%+v err=%v", rec, err)
-	}
-	if len(patchedTargets) != beforeNoop {
-		t.Fatalf("expected 0 patch calls for clean release, got %+v", patchedTargets)
-	}
-	if err := dyn.Tracker().Delete(hrGVR, "rook-ceph", "rook-ceph"); err != nil {
-		t.Fatal(err)
-	}
-	if rec, err := client.PrepareHelmReleaseForUninstall(ctx, rookSpec); err != nil || rec != nil {
-		t.Fatalf("expected missing HelmRelease ignored, rec=%+v err=%v", rec, err)
-	}
-
-	ambiguousCases := []struct {
-		name   string
-		status map[string]any
-	}{
-		{name: "storageNamespace-only", status: storageNSOnlyStatus},
-		{
-			name: "failed-history",
-			status: map[string]any{
-				"storageNamespace": "csi-nfs",
-				"history":          []any{map[string]any{"version": int64(1), "status": "failed"}},
-			},
-		},
-		{
-			name: "pending-install-history",
-			status: map[string]any{
-				"storageNamespace": "csi-nfs",
-				"history":          []any{map[string]any{"version": int64(1), "status": "pending-install"}},
-			},
-		},
-		{
-			name: "deployed-missing-storageNamespace",
-			status: map[string]any{
-				"history": []any{map[string]any{"version": int64(1), "status": "deployed"}},
-			},
-		},
-		{
-			name: "deployed-with-failures",
-			status: map[string]any{
-				"storageNamespace": "csi-nfs",
-				"failures":         float64(2),
-				"history":          []any{map[string]any{"version": float64(1), "status": "deployed"}},
-			},
-		},
-		{
-			name: "uninstalling-with-deleted-timestamp",
-			status: map[string]any{
-				"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}},
-			},
-		},
-		{
-			name: "deployed-with-deleted-timestamp",
-			status: map[string]any{
-				"storageNamespace": "csi-nfs",
-				"history":          []any{map[string]any{"version": int64(1), "status": "deployed", "deleted": "2026-12-19T10:00:00Z"}},
-			},
-		},
-		{
-			name: "empty-status-with-deleted-timestamp",
-			status: map[string]any{
-				"history": []any{map[string]any{"version": int64(1), "status": "", "deleted": "2026-12-19T10:00:00Z"}},
-			},
-		},
-	}
-	for _, tc := range ambiguousCases {
-		ambDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+	t.Run("preflight is read-only and cleanup applies suspend-safe delete preconditions", func(t *testing.T) {
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
 			scheme,
-			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
-			makeHR(nfsSpec, "20", "uid-amb", true, true, nil, tc.status),
+			listKinds,
+			makeHR(nfsSpec, "10", "uid-nfs", true, true, nil, deployedStatus),
+			makeHR(lhSpec, "11", "uid-lh", true, true, nil, nil),
+			makeHR(iscsiSpec, "12", "uid-iscsi", false, false, nil, deployedStatus),
+			makeHR(rookSpec, "13", "uid-rook", true, true, nil, uninstalledStatus),
 		)
-		patches := 0
-		ambDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
-			patches++
-			return false, nil, nil
+		var patched []string
+		rvCounter := 100
+		dyn.PrependReactor("patch", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pa := action.(k8stesting.PatchAction)
+			patched = append(patched, pa.GetNamespace()+"/"+pa.GetName())
+			var ops []map[string]any
+			if err := json.Unmarshal(pa.GetPatch(), &ops); err != nil {
+				return true, nil, err
+			}
+			curObj, gErr := dyn.Tracker().Get(hrGVR, pa.GetNamespace(), pa.GetName())
+			if gErr != nil {
+				return true, nil, gErr
+			}
+			u := curObj.(*unstructured.Unstructured).DeepCopy()
+			rvCounter++
+			for _, op := range ops {
+				if op["op"] == "test" {
+					switch op["path"] {
+					case "/metadata/resourceVersion":
+						if u.GetResourceVersion() != op["value"] {
+							return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, u.GetName(), errors.New("rv mismatch"))
+						}
+					case "/metadata/uid":
+						if string(u.GetUID()) != op["value"] {
+							return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, u.GetName(), errors.New("uid mismatch"))
+						}
+					}
+				}
+				if op["op"] == "replace" && op["path"] == "/spec/suspend" {
+					_ = unstructured.SetNestedField(u.Object, op["value"], "spec", "suspend")
+				}
+				if op["op"] == "remove" && op["path"] == fluxPruneAnnotationJSONPointer {
+					anns := u.GetAnnotations()
+					delete(anns, AnnotationFluxPrune)
+					u.SetAnnotations(anns)
+				}
+			}
+			u.SetResourceVersion(strconv.Itoa(rvCounter))
+			if err := dyn.Tracker().Update(hrGVR, u, pa.GetNamespace()); err != nil {
+				return true, nil, err
+			}
+			return true, u.DeepCopy(), nil
 		})
-		ambClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), ambDyn, &rest.Config{})
-		if _, err := ambClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
-			t.Fatalf("case %s: expected ErrHelmReleaseStateAmbiguous, got %v", tc.name, err)
-		}
-		if patches != 0 {
-			t.Fatalf("case %s: expected 0 patches, got %d", tc.name, patches)
-		}
-		got, _ := ambDyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
-		if got.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
-			t.Fatalf("case %s: prune annotation mutated on ambiguous release", tc.name)
-		}
-	}
+		wrappedDyn := &preconditionDynamicClient{inner: dyn, requirePreconditions: true}
 
-	wrongChart := makeHR(nfsSpec, "30", "uid-wc", true, true, nil, deployedStatus)
-	_ = unstructured.SetNestedField(wrongChart.Object, "other-chart", "spec", "chart", "spec", "chart")
-	externalCases := []struct {
-		name string
-		obj  *unstructured.Unstructured
-	}{
-		{name: "missing-managed-label", obj: makeHR(nfsSpec, "30", "uid-ext1", true, true, map[string]any{LabelManagedByArk: nil}, deployedStatus)},
-		{name: "wrong-kustomization-label", obj: makeHR(nfsSpec, "30", "uid-ext2", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": "user-apps"}, deployedStatus)},
-		{name: "wrong-chart", obj: wrongChart},
-	}
-	for _, tc := range externalCases {
-		extDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
-			scheme,
-			map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
-			tc.obj,
-		)
-		patches := 0
-		extDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
-			patches++
-			return false, nil, nil
-		})
-		extClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), extDyn, &rest.Config{})
-		if _, err := extClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseNotArkManaged) {
-			t.Fatalf("case %s: expected ErrHelmReleaseNotArkManaged, got %v", tc.name, err)
+		client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), wrappedDyn, &rest.Config{})
+		for _, spec := range []BackendSpec{nfsSpec, lhSpec, iscsiSpec, rookSpec} {
+			if err := client.PreflightHelmReleaseUninstall(ctx, spec); err != nil {
+				t.Fatalf("PreflightHelmReleaseUninstall(%s): %v", spec.ID, err)
+			}
+			live, err := client.HasLiveHelmRelease(ctx, spec)
+			if err != nil || !live {
+				t.Fatalf("HasLiveHelmRelease(%s) = (%v, %v), want (true, nil)", spec.ID, live, err)
+			}
 		}
-		if patches != 0 {
-			t.Fatalf("case %s: expected 0 patches, got %d", tc.name, patches)
+		if len(patched) != 0 || len(wrappedDyn.deleted) != 0 {
+			t.Fatalf("preflight must be strictly read-only, patched=%+v deleted=%+v", patched, wrappedDyn.deleted)
 		}
-	}
 
-	noRVDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
-		scheme,
-		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
-		makeHR(nfsSpec, "", "uid-norv", true, true, nil, deployedStatus),
-	)
-	noRVClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), noRVDyn, &rest.Config{})
-	if _, err := noRVClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); err == nil {
-		t.Fatal("expected missing resourceVersion to fail closed")
-	}
-
-	staleDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
-		scheme,
-		map[schema.GroupVersionResource]string{hrGVR: "HelmReleaseList"},
-		makeHR(nfsSpec, "40", "uid-stale", true, true, nil, deployedStatus),
-	)
-	staleDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
-		cur, gErr := staleDyn.Tracker().Get(hrGVR, "csi-nfs", "csi-driver-nfs")
-		if gErr == nil {
-			u := cur.(*unstructured.Unstructured).DeepCopy()
-			u.SetResourceVersion("41")
-			_ = staleDyn.Tracker().Update(hrGVR, u, "csi-nfs")
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); err != nil {
+			t.Fatalf("cleanup deployed suspended nfs: %v", err)
 		}
-		return false, nil, nil
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, lhSpec); err != nil {
+			t.Fatalf("cleanup never-installed suspended longhorn: %v", err)
+		}
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, iscsiSpec); err != nil {
+			t.Fatalf("cleanup already-unsuspended iscsi: %v", err)
+		}
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, rookSpec); err != nil {
+			t.Fatalf("cleanup uninstalled suspended rook: %v", err)
+		}
+		if len(patched) != 1 || patched[0] != "csi-nfs/csi-driver-nfs" {
+			t.Fatalf("only deployed suspended csi-driver-nfs may be patched, got %+v", patched)
+		}
+		wantDeleted := []recordedDelete{
+			{target: "csi-nfs/csi-driver-nfs", uid: "uid-nfs", rv: "101"},
+			{target: "longhorn-system/longhorn", uid: "uid-lh", rv: "11"},
+			{target: "democratic-csi/democratic-csi", uid: "uid-iscsi", rv: "12"},
+			{target: "rook-ceph/rook-ceph", uid: "uid-rook", rv: "13"},
+		}
+		if !reflect.DeepEqual(wrappedDyn.deleted, wantDeleted) {
+			t.Fatalf("deleted=%+v, want=%+v", wrappedDyn.deleted, wantDeleted)
+		}
+		if live, err := client.HasLiveHelmRelease(ctx, nfsSpec); err != nil || live {
+			t.Fatalf("expected deleted nfs absent, got (%v, %v)", live, err)
+		}
 	})
-	staleClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), staleDyn, &rest.Config{})
-	if _, err := staleClient.PrepareHelmReleaseForUninstall(ctx, nfsSpec); err == nil {
-		t.Fatal("expected stale resourceVersion RFC 6902 test precondition to fail")
-	}
-	staleObj, _ := staleDyn.Resource(hrGVR).Namespace("csi-nfs").Get(ctx, "csi-driver-nfs", metav1.GetOptions{})
-	if staleObj.GetAnnotations()[AnnotationFluxPrune] != "disabled" {
-		t.Fatal("stale RV failure must leave prune=disabled intact")
-	}
-	if susp, _, _ := unstructured.NestedBool(staleObj.Object, "spec", "suspend"); !susp {
-		t.Fatal("stale RV failure must leave spec.suspend=true intact")
-	}
 
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := client.RestoreHelmReleaseAfterCommitFailure(canceledCtx, nfsReceipt); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled on cancelled rollback ctx, got %v", err)
-	}
+	t.Run("wire-level HTTP DELETE carries metav1.DeleteOptions preconditions", func(t *testing.T) {
+		var gotPatchBody []byte
+		var gotDeleteBody []byte
+		var gotDeleteMethod string
+		hrObj := makeHR(nfsSpec, "10", "uid-wire-nfs", true, true, nil, deployedStatus)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(hrObj.Object)
+			case http.MethodPatch:
+				gotPatchBody, _ = io.ReadAll(r.Body)
+				updated := hrObj.DeepCopy()
+				updated.SetResourceVersion("11")
+				_ = unstructured.SetNestedField(updated.Object, false, "spec", "suspend")
+				anns := updated.GetAnnotations()
+				delete(anns, AnnotationFluxPrune)
+				updated.SetAnnotations(anns)
+				_ = json.NewEncoder(w).Encode(updated.Object)
+			case http.MethodDelete:
+				gotDeleteMethod = r.Method
+				gotDeleteBody, _ = io.ReadAll(r.Body)
+				_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Success"})
+			default:
+				http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			}
+		}))
+		defer ts.Close()
+		wireDyn, err := dynamic.NewForConfig(&rest.Config{Host: ts.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), wireDyn, &rest.Config{Host: ts.URL})
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); err != nil {
+			t.Fatalf("wire cleanup: %v", err)
+		}
+		if len(gotPatchBody) == 0 || gotDeleteMethod != http.MethodDelete {
+			t.Fatalf("expected PATCH then DELETE, patchLen=%d method=%s", len(gotPatchBody), gotDeleteMethod)
+		}
+		var delOpts metav1.DeleteOptions
+		if err := json.Unmarshal(gotDeleteBody, &delOpts); err != nil {
+			t.Fatalf("decode delete body %q: %v", string(gotDeleteBody), err)
+		}
+		if delOpts.Preconditions == nil || delOpts.Preconditions.UID == nil || delOpts.Preconditions.ResourceVersion == nil {
+			t.Fatalf("missing wire preconditions in %q", string(gotDeleteBody))
+		}
+		if string(*delOpts.Preconditions.UID) != "uid-wire-nfs" || *delOpts.Preconditions.ResourceVersion != "11" {
+			t.Fatalf("unexpected wire preconditions: uid=%s rv=%s", *delOpts.Preconditions.UID, *delOpts.Preconditions.ResourceVersion)
+		}
+	})
+
+	t.Run("409 conflict retries with fresh RV and aborts on UID or suspend drift", func(t *testing.T) {
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			listKinds,
+			makeHR(nfsSpec, "10", "uid-nfs-r", true, true, nil, deployedStatus),
+		)
+		deleteAttempts := 0
+		dyn.PrependReactor("patch", "helmreleases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pa := action.(k8stesting.PatchAction)
+			curObj, _ := dyn.Tracker().Get(hrGVR, pa.GetNamespace(), pa.GetName())
+			u := curObj.(*unstructured.Unstructured).DeepCopy()
+			_ = unstructured.SetNestedField(u.Object, false, "spec", "suspend")
+			u.SetResourceVersion("11")
+			_ = dyn.Tracker().Update(hrGVR, u, pa.GetNamespace())
+			return true, u.DeepCopy(), nil
+		})
+		wrappedDyn := &preconditionDynamicClient{
+			inner:                dyn,
+			requirePreconditions: true,
+			onDelete: func(ns, name string, opts metav1.DeleteOptions) (bool, error) {
+				deleteAttempts++
+				pre := opts.Preconditions
+				if deleteAttempts == 1 {
+					if string(*pre.UID) != "uid-nfs-r" || *pre.ResourceVersion != "11" {
+						return true, fmt.Errorf("unexpected first preconditions: uid=%s rv=%s", *pre.UID, *pre.ResourceVersion)
+					}
+					curObj, _ := dyn.Tracker().Get(hrGVR, ns, name)
+					u := curObj.(*unstructured.Unstructured).DeepCopy()
+					u.SetResourceVersion("12")
+					_ = dyn.Tracker().Update(hrGVR, u, ns)
+					return true, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, name, errors.New("status bumped"))
+				}
+				if string(*pre.UID) != "uid-nfs-r" || *pre.ResourceVersion != "12" {
+					return true, fmt.Errorf("unexpected retry preconditions: uid=%s rv=%s", *pre.UID, *pre.ResourceVersion)
+				}
+				return false, nil
+			},
+		}
+		client := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), wrappedDyn, &rest.Config{})
+		if err := client.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); err != nil {
+			t.Fatalf("expected 409 retry to succeed, got %v", err)
+		}
+		if deleteAttempts != 2 {
+			t.Fatalf("expected 2 delete attempts, got %d", deleteAttempts)
+		}
+
+		uidDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			listKinds,
+			makeHR(iscsiSpec, "20", "uid-old", false, false, nil, deployedStatus),
+		)
+		uidAttempts := 0
+		wrappedUID := &preconditionDynamicClient{
+			inner:                uidDyn,
+			requirePreconditions: true,
+			onDelete: func(ns, name string, _ metav1.DeleteOptions) (bool, error) {
+				uidAttempts++
+				curObj, _ := uidDyn.Tracker().Get(hrGVR, ns, name)
+				u := curObj.(*unstructured.Unstructured).DeepCopy()
+				u.SetUID("uid-replaced")
+				u.SetResourceVersion("21")
+				_ = uidDyn.Tracker().Update(hrGVR, u, ns)
+				return true, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, name, errors.New("replaced"))
+			},
+		}
+		uidClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), wrappedUID, &rest.Config{})
+		if err := uidClient.CleanupOrphanedDisabledHelmRelease(ctx, iscsiSpec); err == nil || !strings.Contains(err.Error(), "UID changed") {
+			t.Fatalf("expected UID drift abort, got %v", err)
+		}
+		if uidAttempts != 1 {
+			t.Fatalf("expected 1 delete attempt before UID drift abort, got %d", uidAttempts)
+		}
+
+		suspDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(
+			scheme,
+			listKinds,
+			makeHR(iscsiSpec, "30", "uid-s", false, false, nil, deployedStatus),
+		)
+		suspAttempts := 0
+		wrappedSusp := &preconditionDynamicClient{
+			inner:                suspDyn,
+			requirePreconditions: true,
+			onDelete: func(ns, name string, _ metav1.DeleteOptions) (bool, error) {
+				suspAttempts++
+				curObj, _ := suspDyn.Tracker().Get(hrGVR, ns, name)
+				u := curObj.(*unstructured.Unstructured).DeepCopy()
+				_ = unstructured.SetNestedField(u.Object, true, "spec", "suspend")
+				u.SetResourceVersion("31")
+				_ = suspDyn.Tracker().Update(hrGVR, u, ns)
+				return true, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, name, errors.New("re-suspended"))
+			},
+		}
+		suspClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), wrappedSusp, &rest.Config{})
+		if err := suspClient.CleanupOrphanedDisabledHelmRelease(ctx, iscsiSpec); err == nil || !strings.Contains(err.Error(), "re-suspended") {
+			t.Fatalf("expected re-suspend abort, got %v", err)
+		}
+		if suspAttempts != 1 {
+			t.Fatalf("expected 1 delete attempt before re-suspend abort, got %d", suspAttempts)
+		}
+	})
+
+	t.Run("ambiguous, non-ark, terminating, and missing-rv fail closed", func(t *testing.T) {
+		ambiguousCases := []struct {
+			name   string
+			status map[string]any
+		}{
+			{name: "storageNamespace-only", status: storageNSOnlyStatus},
+			{name: "failed-history", status: map[string]any{"storageNamespace": "csi-nfs", "history": []any{map[string]any{"version": int64(1), "status": "failed"}}}},
+			{name: "pending-install-history", status: map[string]any{"storageNamespace": "csi-nfs", "history": []any{map[string]any{"version": int64(1), "status": "pending-install"}}}},
+			{name: "deployed-missing-storageNamespace", status: map[string]any{"history": []any{map[string]any{"version": int64(1), "status": "deployed"}}}},
+			{name: "deployed-with-failures", status: map[string]any{"storageNamespace": "csi-nfs", "failures": float64(2), "history": []any{map[string]any{"version": float64(1), "status": "deployed"}}}},
+			{name: "uninstalling-with-deleted-timestamp", status: map[string]any{"history": []any{map[string]any{"version": int64(1), "status": "uninstalling", "deleted": "2026-12-19T10:00:00Z"}}}},
+			{name: "deployed-with-deleted-timestamp", status: map[string]any{"storageNamespace": "csi-nfs", "history": []any{map[string]any{"version": int64(1), "status": "deployed", "deleted": "2026-12-19T10:00:00Z"}}}},
+			{name: "empty-status-with-deleted-timestamp", status: map[string]any{"history": []any{map[string]any{"version": int64(1), "status": "", "deleted": "2026-12-19T10:00:00Z"}}}},
+		}
+		for _, tc := range ambiguousCases {
+			ambDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, makeHR(nfsSpec, "20", "uid-amb", true, true, nil, tc.status))
+			muts := 0
+			ambDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			ambDyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			ambClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), ambDyn, &rest.Config{})
+			if err := ambClient.PreflightHelmReleaseUninstall(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+				t.Fatalf("preflight %s: got %v, want ErrHelmReleaseStateAmbiguous", tc.name, err)
+			}
+			if err := ambClient.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseStateAmbiguous) {
+				t.Fatalf("cleanup %s: got %v, want ErrHelmReleaseStateAmbiguous", tc.name, err)
+			}
+			if muts != 0 {
+				t.Fatalf("case %s: expected 0 mutations, got %d", tc.name, muts)
+			}
+		}
+
+		wrongChart := makeHR(nfsSpec, "30", "uid-wc", true, true, nil, deployedStatus)
+		_ = unstructured.SetNestedField(wrongChart.Object, "other-chart", "spec", "chart", "spec", "chart")
+		for _, tc := range []struct {
+			name string
+			obj  *unstructured.Unstructured
+		}{
+			{name: "missing-managed-label", obj: makeHR(nfsSpec, "30", "uid-ext1", true, true, map[string]any{LabelManagedByArk: nil}, deployedStatus)},
+			{name: "wrong-kustomization-label", obj: makeHR(nfsSpec, "30", "uid-ext2", true, true, map[string]any{"kustomize.toolkit.fluxcd.io/name": "user-apps"}, deployedStatus)},
+			{name: "wrong-chart", obj: wrongChart},
+		} {
+			extDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, tc.obj)
+			muts := 0
+			extDyn.PrependReactor("patch", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			extDyn.PrependReactor("delete", "helmreleases", func(_ k8stesting.Action) (bool, runtime.Object, error) { muts++; return false, nil, nil })
+			extClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), extDyn, &rest.Config{})
+			if err := extClient.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); !errors.Is(err, ErrHelmReleaseNotArkManaged) {
+				t.Fatalf("case %s: got %v, want ErrHelmReleaseNotArkManaged", tc.name, err)
+			}
+			if muts != 0 {
+				t.Fatalf("case %s: expected 0 mutations, got %d", tc.name, muts)
+			}
+		}
+
+		noRVDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, makeHR(nfsSpec, "", "uid-norv", true, true, nil, deployedStatus))
+		noRVClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), noRVDyn, &rest.Config{})
+		if err := noRVClient.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); err == nil {
+			t.Fatal("expected missing resourceVersion to fail closed")
+		}
+
+		termHR := makeHR(nfsSpec, "50", "uid-term", true, true, nil, deployedStatus)
+		now := metav1.Now()
+		termHR.SetDeletionTimestamp(&now)
+		termDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, termHR)
+		termClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), termDyn, &rest.Config{})
+		if live, err := termClient.HasLiveHelmRelease(ctx, nfsSpec); err != nil || live {
+			t.Fatalf("terminating HelmRelease HasLiveHelmRelease = (%v, %v), want (false, nil)", live, err)
+		}
+		if err := termClient.CleanupOrphanedDisabledHelmRelease(ctx, nfsSpec); err != nil {
+			t.Fatalf("terminating HelmRelease cleanup should be no-op, got %v", err)
+		}
+	})
+
+	t.Run("ReadFluxStorageInfraConvergence validates GitRepository and Kustomization strictly", func(t *testing.T) {
+		sha1 := strings.Repeat("a", 40)
+		sha2 := strings.Repeat("b", 40)
+		makeGit := func(gen, obsGen int64, readyStatus, rev string, susp bool) *unstructured.Unstructured {
+			return &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "source.toolkit.fluxcd.io/v1",
+				"kind":       "GitRepository",
+				"metadata":   map[string]any{"name": "ark-state-git", "namespace": "flux-system", "generation": gen},
+				"spec":       map[string]any{"suspend": susp},
+				"status": map[string]any{
+					"observedGeneration": obsGen,
+					"artifact":           map[string]any{"revision": rev},
+					"conditions":         []any{map[string]any{"type": "Ready", "status": readyStatus, "observedGeneration": obsGen}},
+				},
+			}}
+		}
+		makeKS := func(gen, obsGen int64, srcKind, srcName, specPath, readyStatus, stalledStatus, applied, attempted string, susp bool) *unstructured.Unstructured {
+			return &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+				"kind":       "Kustomization",
+				"metadata":   map[string]any{"name": "ark-storage-infra", "namespace": "flux-system", "generation": gen},
+				"spec": map[string]any{
+					"suspend":   susp,
+					"path":      specPath,
+					"sourceRef": map[string]any{"kind": srcKind, "name": srcName, "namespace": "flux-system"},
+				},
+				"status": map[string]any{
+					"observedGeneration":    obsGen,
+					"lastAppliedRevision":   applied,
+					"lastAttemptedRevision": attempted,
+					"conditions": []any{
+						map[string]any{"type": "Ready", "status": readyStatus, "observedGeneration": obsGen},
+						map[string]any{"type": "Stalled", "status": stalledStatus, "observedGeneration": obsGen},
+					},
+				},
+			}}
+		}
+
+		dynOK := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds,
+			makeGit(2, 2, "True", "main@sha1:"+sha1, false),
+			makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "main@sha1:"+sha2, false),
+		)
+		okClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), dynOK, &rest.Config{}).
+			WithFluxConvergenceTarget("flux-system", "ark-state-git", "ark-storage-infra")
+		conv, err := okClient.ReadFluxStorageInfraConvergence(ctx)
+		if err != nil || !conv.Ready || conv.GitRevisionSHA != sha1 || conv.AppliedRevisionSHA != sha2 || conv.AttemptedRevisionSHA != sha2 {
+			t.Fatalf("expected Ready convergence, got conv=%+v err=%v", conv, err)
+		}
+
+		badCases := []struct {
+			name string
+			git  *unstructured.Unstructured
+			ks   *unstructured.Unstructured
+		}{
+			{name: "stale-git-obsgen", git: makeGit(2, 1, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			{name: "git-suspended", git: makeGit(2, 2, "True", "main@sha1:"+sha1, true), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			{name: "stale-ks-obsgen", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 2, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			{name: "ks-ready-false", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "False", "False", "main@sha1:"+sha2, "", false)},
+			{name: "ks-stalled", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "True", "main@sha1:"+sha2, "", false)},
+			{name: "ks-suspended", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", true)},
+			{name: "wrong-path", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./tenants", "True", "False", "main@sha1:"+sha2, "", false)},
+			{name: "wrong-sourceref", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "other-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			{name: "malformed-applied-sha", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:short", "", false)},
+			{name: "malformed-attempted-sha", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "main@sha256:bad", false)},
+		}
+		gitStalled := makeGit(2, 2, "True", "main@sha1:"+sha1, false)
+		_ = unstructured.SetNestedSlice(gitStalled.Object, []any{
+			map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(2)},
+			map[string]any{"type": "Stalled", "status": "True", "observedGeneration": int64(2)},
+		}, "status", "conditions")
+		ksPruneFalse := makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)
+		_ = unstructured.SetNestedField(ksPruneFalse.Object, false, "spec", "prune")
+		badCases = append(badCases,
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "git-stalled", git: gitStalled, ks: makeKS(3, 3, "GitRepository", "ark-state-git", "./storage/infra", "True", "False", "main@sha1:"+sha2, "", false)},
+			struct {
+				name string
+				git  *unstructured.Unstructured
+				ks   *unstructured.Unstructured
+			}{name: "ks-prune-false", git: makeGit(2, 2, "True", "main@sha1:"+sha1, false), ks: ksPruneFalse},
+		)
+		for _, tc := range badCases {
+			badDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, tc.git, tc.ks)
+			badClient := NewKubeFenceClusterClientWithDynamic(k8sfake.NewSimpleClientset(), badDyn, &rest.Config{})
+			badConv, bErr := badClient.ReadFluxStorageInfraConvergence(ctx)
+			if bErr != nil || badConv.Ready {
+				t.Fatalf("case %s: expected Ready=false nil err, got conv=%+v err=%v", tc.name, badConv, bErr)
+			}
+		}
+	})
 }
 
 func TestRenderTombstoneYAMLDecodesAsValidKubernetesObjects(t *testing.T) {

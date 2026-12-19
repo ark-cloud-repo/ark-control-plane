@@ -2,6 +2,7 @@ package gitengine
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -142,5 +143,99 @@ func TestEngineCommitRollbackSnapshotAndHTTP(t *testing.T) {
 	_ = respRefs.Body.Close()
 	if respRefs.StatusCode != http.StatusOK {
 		t.Fatalf("GET /info/refs status = %d", respRefs.StatusCode)
+	}
+}
+
+type trackingLease struct {
+	acquireErr error
+	acquired   int
+	released   int
+}
+
+func (l *trackingLease) Acquire(context.Context) error {
+	if l.acquireErr != nil {
+		return l.acquireErr
+	}
+	l.acquired++
+	return nil
+}
+
+func (l *trackingLease) Release(context.Context) error {
+	l.released++
+	return nil
+}
+
+func TestEngineWithLeaseAndPathDeletedConverged(t *testing.T) {
+	ctx := context.Background()
+	lease := &trackingLease{}
+	dir := filepath.Join(t.TempDir(), "state.git")
+	eng, err := OpenBare(dir, lease)
+	if err != nil {
+		t.Fatalf("OpenBare: %v", err)
+	}
+
+	target := "storage/infra/backends/csi-driver-nfs.yaml"
+	other := "storage/infra/pools/local-path.yaml"
+
+	commitOps := func(title string, ops ...BundleOp) string {
+		t.Helper()
+		_, rev, cErr := eng.CommitBundle(ctx, "sys", "127.0.0.1", "system", title, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil, ops)
+		if cErr != nil {
+			t.Fatalf("CommitBundle(%s): %v", title, cErr)
+		}
+		return rev.Id
+	}
+
+	c0 := commitOps("seed", BundleOp{Path: target, Content: []byte("v1\n")}, BundleOp{Path: other, Content: []byte("lp\n")})
+	if ok, err := eng.IsPathDeletedAndConverged("storage/infra/backends/never.yaml", c0, c0, ""); err != nil || !ok {
+		t.Fatalf("never-existed converged = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c0, c0, ""); err != nil || ok {
+		t.Fatalf("present in HEAD = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	c1 := commitOps("del1", BundleOp{Path: target, Delete: true})
+	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, ""); err != nil || !ok {
+		t.Fatalf("deleted at c1 converged = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c0, ""); err != nil || ok {
+		t.Fatalf("ks stale at c0 = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, c0); err != nil || ok {
+		t.Fatalf("attempted stale at c0 = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c1, c1, "deadbeef"); err != nil || ok {
+		t.Fatalf("attempted unknown hash = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	c2 := commitOps("readd", BundleOp{Path: target, Content: []byte("v2\n")})
+	c3 := commitOps("del2", BundleOp{Path: target, Delete: true})
+	c4 := commitOps("desc", BundleOp{Path: other, Content: []byte("lp2\n")})
+
+	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c1, ""); err != nil || ok {
+		t.Fatalf("ks at pre-readd c1 = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c3, c2); err != nil || ok {
+		t.Fatalf("attempted at readd c2 = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c3, c3, ""); err != nil || !ok {
+		t.Fatalf("converged at c3 = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := eng.IsPathDeletedAndConverged(target, c4, c4, c4); err != nil || !ok {
+		t.Fatalf("converged at descendant c4 = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	sentinel := errors.New("boom")
+	if err := eng.WithLease(ctx, func() error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("WithLease err = %v, want %v", err, sentinel)
+	}
+	if lease.acquired != 6 || lease.released != 6 {
+		t.Fatalf("lease acquired=%d released=%d, want 6/6", lease.acquired, lease.released)
+	}
+
+	lease.acquireErr = errors.New("lease busy")
+	called := false
+	if err := eng.WithLease(ctx, func() error { called = true; return nil }); err == nil || called {
+		t.Fatalf("expected WithLease to fail closed without calling fn, err=%v called=%v", err, called)
 	}
 }

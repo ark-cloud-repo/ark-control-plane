@@ -346,6 +346,11 @@ func TestConfigureStorageAdminOptionsTalosAutoAndGuidedPaths(t *testing.T) {
 		if opts.FenceClient == nil || opts.TalosClient == nil || opts.LegacyStamper == nil || opts.ProbeClient == nil {
 			t.Fatalf("expected kubernetes storage opts wired (fence/talos/legacy/probe), got %+v", opts)
 		}
+		if fc, ok := opts.FenceClient.(*storageadmin.KubeFenceClusterClient); !ok {
+			t.Fatalf("expected *storageadmin.KubeFenceClusterClient, got %T", opts.FenceClient)
+		} else if fc.WithFluxConvergenceTarget("flux-custom", "src-custom", "ks-custom") != fc {
+			t.Fatal("expected WithFluxConvergenceTarget to return receiver")
+		}
 		opts.FenceClient = mainStubFenceClient{}
 		mgr := storageadmin.NewManager(opts)
 		if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
