@@ -1672,7 +1672,8 @@ func (m *Manager) DeleteStoragePool(
 			if curParsed.Draining {
 				return nil, fmt.Errorf("%w: pool %q is already draining", ErrPoolHasActivePVCs, poolName)
 			}
-			if _, vErr := verifyLiveStorageClassForDelete(poolName, curParsed, true, initialLiveSC, nil, initialLiveSC.UID); vErr != nil {
+			leaseLiveExists, leaseLiveSC, leaseLiveErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
+			if _, vErr := verifyLiveStorageClassForDelete(poolName, curParsed, leaseLiveExists, leaseLiveSC, leaseLiveErr, initialLiveSC.UID); vErr != nil {
 				return nil, vErr
 			}
 			for _, c := range parseAllClaimsFromFiles(cur) {
@@ -2819,9 +2820,9 @@ func (m *Manager) waitForDrainPoolFluxConvergenceLocked(
 }
 
 func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, expectedDrainingSC []byte, fenceRef PoolFenceRef) error {
-	tombstoned := false
 	var rev *arkv1.RevisionRef
 	var err error
+	restored := false
 	if m.engine != nil {
 		_, rev, _, err = m.engine.CommitWithLeaseCheck(
 			context.Background(), actor, sourceIP, "system", "",
@@ -2829,7 +2830,6 @@ func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, expecte
 			arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, "drain aborted fail-closed", nil, nil,
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 				if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
-					tombstoned = true
 					return nil, errAbortDrainNoOp
 				}
 				if _, activeExists := cur[PoolGitPath(poolName)]; activeExists {
@@ -2858,17 +2858,21 @@ func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, expecte
 				}, nil
 			},
 		)
+		restored = err == nil && rev != nil
 	}
-	if !tombstoned && m.fenceClient != nil && fenceRef.HasPolicyUID() {
+	if !restored {
+		if err != nil && !errors.Is(err, errAbortDrainNoOp) {
+			return err
+		}
+		return nil
+	}
+	if m.fenceClient != nil && fenceRef.HasPolicyUID() {
 		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceRef)
-	}
-	if err != nil && !errors.Is(err, errAbortDrainNoOp) {
-		return err
 	}
 	if m.postCommit != nil && rev != nil {
 		m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
 	}
-	if !tombstoned && m.trace != nil {
+	if m.trace != nil {
 		m.trace.OnAbortDrainPool(poolName)
 	}
 	return nil
