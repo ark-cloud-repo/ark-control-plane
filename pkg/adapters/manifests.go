@@ -333,12 +333,18 @@ func ParseOwnedManifest(p string, raw []byte) (*ManifestDocument, string, error)
 				return nil, "", fmt.Errorf("%s: %w", p, kErr)
 			}
 			wantName := "ark-cdi-clone-" + specialTenant
-			if doc.Kind != "RoleBinding" || doc.Metadata.Name != wantName || NormalizeTenant(doc.Metadata.Namespace) != "ark-images" {
+			if strings.TrimSpace(doc.APIVersion) != "rbac.authorization.k8s.io/v1" ||
+				doc.Kind != "RoleBinding" ||
+				doc.Metadata.Name != wantName ||
+				NormalizeTenant(doc.Metadata.Namespace) != "ark-images" {
 				return nil, "", fmt.Errorf("%s: invalid cdi-clone-rbac RoleBinding metadata", p)
 			}
-			if doc.Metadata.Annotations == nil || NormalizeTenant(doc.Metadata.Annotations["ark.cloud/tenant"]) != specialTenant ||
-				doc.Metadata.Labels == nil || NormalizeTenant(doc.Metadata.Labels["ark.cloud/tenant"]) != specialTenant {
-				return nil, "", fmt.Errorf("%s: cdi-clone-rbac tenant labels/annotations must match %q", p, specialTenant)
+			if doc.Metadata.Annotations == nil ||
+				NormalizeTenant(doc.Metadata.Annotations["ark.cloud/tenant"]) != specialTenant ||
+				strings.TrimSpace(doc.Metadata.Annotations["kustomize.toolkit.fluxcd.io/prune"]) != "disabled" ||
+				doc.Metadata.Labels == nil ||
+				NormalizeTenant(doc.Metadata.Labels["ark.cloud/tenant"]) != specialTenant {
+				return nil, "", fmt.Errorf("%s: cdi-clone-rbac tenant labels/annotations and prune: disabled must match %q", p, specialTenant)
 			}
 			if stringVal(doc.RoleRef, "apiGroup") != "rbac.authorization.k8s.io" ||
 				stringVal(doc.RoleRef, "kind") != "ClusterRole" ||
@@ -593,7 +599,7 @@ func NormalizeTenant(tenant string) string {
 
 func IsSystemNamespace(ns string) bool {
 	switch strings.TrimSpace(ns) {
-	case "kube-system", "kube-public", "kube-node-lease", "flux-system", "ark-system", "kubevirt", "cdi", "local-path-storage", "system":
+	case "kube-system", "kube-public", "kube-node-lease", "flux-system", "ark-system", "ark-images", "kubevirt", "cdi", "local-path-storage", "system":
 		return true
 	default:
 		return false
@@ -671,6 +677,9 @@ func TenantCDICloneRBACPath(tenant string) string {
 
 func BuildTenantCDICloneRoleBindingYAML(tenant string) ([]byte, error) {
 	ns := NormalizeTenant(tenant)
+	if IsAutoManagedNamespaceExcluded(ns) {
+		return nil, fmt.Errorf("cdi-clone-rbac forbidden for excluded tenant %q", ns)
+	}
 	doc := ManifestDocument{
 		APIVersion: "rbac.authorization.k8s.io/v1",
 		Kind:       "RoleBinding",

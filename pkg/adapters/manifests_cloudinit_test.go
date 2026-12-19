@@ -103,6 +103,14 @@ func TestTenantCloudInitRoleBindingManifestAndOwnership(t *testing.T) {
 }
 
 func TestTenantCDICloneRoleBindingManifestAndOwnership(t *testing.T) {
+	if !IsSystemNamespace("ark-images") || !IsAutoManagedNamespaceExcluded("ark-images") {
+		t.Fatal("expected ark-images to be classified as excluded system namespace")
+	}
+	for _, excluded := range []string{"ark-images", "kube-system", "default"} {
+		if _, err := BuildTenantCDICloneRoleBindingYAML(excluded); err == nil {
+			t.Fatalf("expected BuildTenantCDICloneRoleBindingYAML(%q) to fail", excluded)
+		}
+	}
 	p := TenantCDICloneRBACPath("prod-core")
 	if !IsManagedTenantManifestPath(p) {
 		t.Fatalf("expected %s to be recognized as managed tenant manifest path", p)
@@ -137,6 +145,26 @@ func TestTenantCDICloneRoleBindingManifestAndOwnership(t *testing.T) {
 			body: strings.Replace(string(raw), "name: ark-cdi-clone-prod-core", "name: ark-cdi-clone-other", 1),
 		},
 		{
+			name: "wrong non-empty apiVersion",
+			path: p,
+			body: strings.Replace(string(raw), "apiVersion: rbac.authorization.k8s.io/v1", "apiVersion: v1", 1),
+		},
+		{
+			name: "wrong rbac beta apiVersion",
+			path: p,
+			body: strings.Replace(string(raw), "apiVersion: rbac.authorization.k8s.io/v1", "apiVersion: rbac.authorization.k8s.io/v1beta1", 1),
+		},
+		{
+			name: "missing prune disabled annotation",
+			path: p,
+			body: strings.Replace(string(raw), "    kustomize.toolkit.fluxcd.io/prune: disabled\n", "", 1),
+		},
+		{
+			name: "wrong prune annotation value",
+			path: p,
+			body: strings.Replace(string(raw), "kustomize.toolkit.fluxcd.io/prune: disabled", "kustomize.toolkit.fluxcd.io/prune: enabled", 1),
+		},
+		{
 			name: "group wildcard subject",
 			path: p,
 			body: strings.Replace(
@@ -164,10 +192,17 @@ func TestTenantCDICloneRoleBindingManifestAndOwnership(t *testing.T) {
 		{
 			name: "excluded system namespace",
 			path: TenantCDICloneRBACPath("kube-system"),
-			body: func() string {
-				b, _ := BuildTenantCDICloneRoleBindingYAML("kube-system")
-				return string(b)
-			}(),
+			body: strings.ReplaceAll(string(raw), "prod-core", "kube-system"),
+		},
+		{
+			name: "excluded ark-images namespace",
+			path: TenantCDICloneRBACPath("ark-images"),
+			body: strings.ReplaceAll(string(raw), "prod-core", "ark-images"),
+		},
+		{
+			name: "excluded default namespace",
+			path: TenantCDICloneRBACPath("default"),
+			body: strings.ReplaceAll(string(raw), "prod-core", "default"),
 		},
 	}
 	for _, tc := range cases {

@@ -327,6 +327,8 @@ func malformedTombstonePaths(files map[string][]byte) []string {
 	return paths
 }
 
+var errNoTombstoneRepairNeeded = errors.New("no legacy tombstone repair needed")
+
 func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
 	if m.engine == nil {
 		return nil
@@ -352,7 +354,7 @@ func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			targets := malformedTombstonePaths(cur)
 			if len(targets) == 0 {
-				return &gitengine.LeaseCommitResult{}, nil
+				return nil, errNoTombstoneRepairNeeded
 			}
 			ops := make([]gitengine.BundleOp, 0, len(targets))
 			for _, p := range targets {
@@ -366,6 +368,9 @@ func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
 			return &gitengine.LeaseCommitResult{Ops: ops}, nil
 		},
 	)
+	if errors.Is(err, errNoTombstoneRepairNeeded) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

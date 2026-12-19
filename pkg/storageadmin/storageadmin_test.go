@@ -3443,3 +3443,183 @@ func TestEnsureStorageInfraSeedRepairsLegacyMalformedTombstones(t *testing.T) {
 		t.Fatalf("expected idempotent second run (0 commits, 0 notify), head=%s->%s notified=%+v", headAfter, headSecond, notified)
 	}
 }
+
+type racingRepairLease struct {
+	inner           *gitengine.MutexLease
+	armed           atomic.Bool
+	fired           atomic.Bool
+	onBeforeAcquire func()
+}
+
+func (l *racingRepairLease) Acquire(ctx context.Context) error {
+	if l.armed.Load() && l.fired.CompareAndSwap(false, true) && l.onBeforeAcquire != nil {
+		l.onBeforeAcquire()
+	}
+	return l.inner.Acquire(ctx)
+}
+
+func (l *racingRepairLease) Release(ctx context.Context) error {
+	return l.inner.Release(ctx)
+}
+
+func TestEnsureStorageInfraSeedPreservesModifiedLegacyTombstones(t *testing.T) {
+	ctx := context.Background()
+	eng, err := gitengine.NewMemory(gitengine.NewMutexLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notified [][]string
+	mgr := NewManager(ManagerOptions{
+		Engine: eng,
+		PostCommit: func(_ context.Context, _ string, paths []string) {
+			notified = append(notified, append([]string(nil), paths...))
+		},
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("initial EnsureStorageInfraSeed: %v", err)
+	}
+	notified = nil
+
+	marshalPair := func(pool string, mutate func(*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding)) []byte {
+		t.Helper()
+		vap, bind := BuildPoolFenceObjects(pool, true, "")
+		if mutate != nil {
+			mutate(vap, bind)
+		}
+		b1, err := yaml.Marshal(vap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := yaml.Marshal(bind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(append(b1, []byte("---\n")...), b2...)
+	}
+
+	rawBase := marshalPair("extra-field-pool", nil)
+	modifiedCases := map[string][]byte{
+		"mod-policy": marshalPair("mod-policy", func(vap *admissionv1.ValidatingAdmissionPolicy, _ *admissionv1.ValidatingAdmissionPolicyBinding) {
+			vap.Spec.Validations[0].Expression = "true"
+		}),
+		"mod-binding": marshalPair("mod-binding", func(_ *admissionv1.ValidatingAdmissionPolicy, bind *admissionv1.ValidatingAdmissionPolicyBinding) {
+			bind.Spec.PolicyName = "custom-policy"
+		}),
+		"extra-ann": marshalPair("extra-ann", func(vap *admissionv1.ValidatingAdmissionPolicy, _ *admissionv1.ValidatingAdmissionPolicyBinding) {
+			vap.Annotations["user.example/note"] = "keep"
+		}),
+		"prepended-comment": append([]byte("# operator customization\n"), marshalPair("prepended-comment", nil)...),
+		"trailing-comment":  append(marshalPair("trailing-comment", nil), []byte("# trailing note\n")...),
+		"extra-field-pool":  append([]byte("extra: true\n"), rawBase...),
+	}
+
+	ops := make([]gitengine.BundleOp, 0, len(modifiedCases))
+	for pool, content := range modifiedCases {
+		if IsLegacyMalformedTombstoneYAML(pool, content) {
+			t.Fatalf("expected modified legacy tombstone %q NOT to match exact legacy generator output", pool)
+		}
+		ops = append(ops, gitengine.BundleOp{Path: TombstoneGitPath(pool), Content: content})
+	}
+	_, _, _, err = eng.CommitWithLeaseCheck(ctx, "user", "127.0.0.1", "system", "", "seed modified legacy tombstones",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{Ops: ops}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBefore, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("EnsureStorageInfraSeed: %v", err)
+	}
+	headAfter, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headAfter != headBefore || len(notified) != 0 {
+		t.Fatalf("expected 0 commits and 0 notify for modified legacy tombstones, head=%s->%s notified=%+v", headBefore, headAfter, notified)
+	}
+	files, err := eng.CurrentTreeFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pool, want := range modifiedCases {
+		if string(files[TombstoneGitPath(pool)]) != string(want) {
+			t.Fatalf("expected modified tombstone %q bytes preserved untouched", pool)
+		}
+	}
+}
+
+func TestRepairMalformedTombstonesSkipsCommitWhenAlreadyRepairedUnderLease(t *testing.T) {
+	ctx := context.Background()
+	lease := &racingRepairLease{inner: gitengine.NewMutexLease()}
+	eng, err := gitengine.NewMemory(lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notified [][]string
+	mgr := NewManager(ManagerOptions{
+		Engine: eng,
+		PostCommit: func(_ context.Context, _ string, paths []string) {
+			notified = append(notified, append([]string(nil), paths...))
+		},
+	})
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("initial EnsureStorageInfraSeed: %v", err)
+	}
+	notified = nil
+
+	legacyMalformed, err := renderLegacyMalformedTombstoneYAML("e2e-stage1-nfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = eng.CommitWithLeaseCheck(ctx, "system", "127.0.0.1", "system", "", "seed legacy tombstone",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+		func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{{Path: TombstoneGitPath("e2e-stage1-nfs"), Content: legacyMalformed}},
+			}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var competitorHead string
+	lease.onBeforeAcquire = func() {
+		repaired, rErr := RenderTombstoneYAML("e2e-stage1-nfs")
+		if rErr != nil {
+			t.Errorf("RenderTombstoneYAML: %v", rErr)
+			return
+		}
+		_, rev, _, cErr := eng.CommitWithLeaseCheck(ctx, "peer", "127.0.0.1", "system", "", "peer repair",
+			arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
+			func(_ string, _ map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				return &gitengine.LeaseCommitResult{
+					Ops: []gitengine.BundleOp{{Path: TombstoneGitPath("e2e-stage1-nfs"), Content: repaired}},
+				}, nil
+			})
+		if cErr != nil {
+			t.Errorf("peer commit: %v", cErr)
+			return
+		}
+		competitorHead = rev.Id
+	}
+	lease.armed.Store(true)
+
+	if err := mgr.EnsureStorageInfraSeed(ctx); err != nil {
+		t.Fatalf("racing EnsureStorageInfraSeed: %v", err)
+	}
+	if !lease.fired.Load() || competitorHead == "" {
+		t.Fatal("expected racing repair hook to run before lease acquire")
+	}
+	finalHead, err := eng.HeadRevision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalHead != competitorHead || len(notified) != 0 {
+		t.Fatalf("expected no empty commit or postCommit after peer repair, head=%s want=%s notified=%+v", finalHead, competitorHead, notified)
+	}
+}
