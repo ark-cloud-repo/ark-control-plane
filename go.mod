@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	connectrpc.com/connect v1.21.1
-	github.com/ark-cloud-os/ark-proto/gen/go v0.0.0
+	github.com/ark-cloud-os/ark-proto/gen/go v0.5.0
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/go-git/go-git/v5 v5.19.4
 	github.com/gorilla/websocket v1.5.3

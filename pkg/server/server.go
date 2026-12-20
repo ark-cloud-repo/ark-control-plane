@@ -22,7 +22,11 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/migration"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/dnsbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/faasbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
@@ -59,6 +63,11 @@ type ServerOptions struct {
 	RequireAuth                 bool
 	PacketTracer                nettrace.PacketTracer
 	JevBridge                   *jevbridge.Client
+	JevCompiler                 jevbridge.Compiler
+	PluginManager               *plugins.Manager
+	DnsBridge                   *dnsbridge.Bridge
+	FaasBridge                  *faasbridge.Bridge
+	MigrationManager            *migration.Manager
 	BatchWatchdog               *watchdog.BatchWatchdog
 	DisableBatchWatchdog        bool
 	StagedObserver              StagedTraceObserver
@@ -81,6 +90,11 @@ type Server struct {
 	cloudInitMgr                *images.CloudInitManager
 	storageAdmin                *storageadmin.Manager
 	storageHub                  *storageAdminBroadcaster
+	pluginMgr                   *plugins.Manager
+	dnsBridge                   *dnsbridge.Bridge
+	faasBridge                  *faasbridge.Bridge
+	migrationMgr                *migration.Manager
+	jevCompiler                 jevbridge.Compiler
 	simulateCrashBeforeWatchdog *atomic.Bool
 	opts                        ServerOptions
 	handler                     http.Handler
@@ -162,9 +176,62 @@ func NewServerWithOptions(
 			imgReg.SyncGitReferences(files)
 		})
 	}
+	pluginMgr := opts.PluginManager
+	if pluginMgr == nil {
+		var postCommit plugins.PostCommitNotifyFunc
+		if opts.PostCommitHook != nil {
+			postCommit = func(ctx context.Context, revID string, paths []string) {
+				opts.PostCommitHook(ctx, revID, "system", paths)
+			}
+		}
+		pluginMgr = plugins.NewManager(plugins.ManagerOptions{
+			Store:                store,
+			Engine:               engine,
+			StandaloneAutoSettle: true,
+			PostCommit:           postCommit,
+		})
+	}
+	dnsBr := opts.DnsBridge
+	if dnsBr == nil {
+		dnsBr = dnsbridge.NewBridge(dnsbridge.BridgeOptions{
+			Store:     store,
+			PluginMgr: pluginMgr,
+		})
+	}
+	faasBr := opts.FaasBridge
+	if faasBr == nil {
+		faasBr = faasbridge.NewBridge(pluginMgr)
+	}
+	migMgr := opts.MigrationManager
+	if migMgr == nil {
+		var postCommit migration.PostCommitNotifyFunc
+		if opts.PostCommitHook != nil {
+			postCommit = migration.PostCommitNotifyFunc(opts.PostCommitHook)
+		}
+		migMgr = migration.NewManager(migration.ManagerOptions{
+			Store:     store,
+			Engine:    engine,
+			PluginMgr: pluginMgr,
+			PoolResolver: func(name string) (string, error) {
+				return storageMgr.ResolveExplicitStoragePool(name)
+			},
+			PostCommit: postCommit,
+		})
+	}
+	jevComp := opts.JevCompiler
+	if jevComp == nil && opts.JevBridge == nil {
+		router := jevbridge.NewRouter(nil, func(ctx context.Context) (string, string, bool) {
+			return pluginMgr.ActivePluginEndpoint(ctx, "ai-jev-mcp", plugins.DefaultAiJevMcpEndpoint, "JEV_MCP_AUTH_TOKEN")
+		})
+		jevComp = router
+		pluginMgr.SetJevRouteResolver(func() string {
+			return router.ActiveEndpoint(context.Background())
+		})
+	}
 	if val != nil {
 		val.SetImageLookup(imgReg.GetImage)
 		val.SetCloudInitSecretValidator(ciMgr.VerifyExistingSecret)
+		val.SetMigrationFenceChecker(migMgr.IsIdentityFenced)
 	}
 	crashFlag := &atomic.Bool{}
 	crashFlag.Store(opts.SimulateCrashBeforeWatchdog)
@@ -180,6 +247,11 @@ func NewServerWithOptions(
 		cloudInitMgr:                ciMgr,
 		storageAdmin:                storageMgr,
 		storageHub:                  storageHub,
+		pluginMgr:                   pluginMgr,
+		dnsBridge:                   dnsBr,
+		faasBridge:                  faasBr,
+		migrationMgr:                migMgr,
+		jevCompiler:                 jevComp,
 		simulateCrashBeforeWatchdog: crashFlag,
 		opts:                        opts,
 	}
@@ -329,6 +401,11 @@ func (s *Server) buildHandler() http.Handler {
 		postCommitHook:              s.opts.PostCommitHook,
 		tracer:                      tracer,
 		jevBridge:                   jev,
+		jevCompiler:                 s.jevCompiler,
+		pluginMgr:                   s.pluginMgr,
+		dnsBridge:                   s.dnsBridge,
+		faasBridge:                  s.faasBridge,
+		migrationMgr:                s.migrationMgr,
 		ghostDrafts:                 s.ghostDrafts,
 		batchWatchdog:               s.batchWatchdog,
 		imageReg:                    s.imageReg,
@@ -369,6 +446,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.Handle(p13, h13)
 	p14, h14 := arkv1connect.NewNodeDiskProbeServiceHandler(svc)
 	mux.Handle(p14, h14)
+	p15, h15 := arkv1connect.NewPluginConfigServiceHandler(svc)
+	mux.Handle(p15, h15)
+	p16, h16 := arkv1connect.NewDnsDhcpServiceHandler(svc)
+	mux.Handle(p16, h16)
+	p17, h17 := arkv1connect.NewFaasServiceHandler(svc)
+	mux.Handle(p17, h17)
+	p18, h18 := arkv1connect.NewMigrationServiceHandler(svc)
+	mux.Handle(p18, h18)
 
 	authProtected := auth.RequireAuthMiddleware(s.opts.RequireAuth)(sourceIPMiddleware(mux))
 	wrapped := corsMiddleware(s.opts.AllowedOrigins, auth.MiddlewareWithVerifier(s.opts.TokenManager, authProtected))

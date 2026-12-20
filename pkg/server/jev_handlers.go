@@ -42,7 +42,10 @@ func (s *services) CompileIntent(
 		}
 	}
 
-	bridge := s.jevBridge
+	var bridge jevbridge.Compiler = s.jevCompiler
+	if bridge == nil && s.jevBridge != nil {
+		bridge = s.jevBridge
+	}
 	if bridge == nil {
 		bridge = jevbridge.NewClient("")
 	}

@@ -21,7 +21,11 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/gitengine"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/migration"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/dnsbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/faasbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/upgrade"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/validator"
@@ -41,6 +45,10 @@ type services struct {
 	arkv1connect.UnimplementedTimeMachineServiceHandler
 	arkv1connect.UnimplementedTransactionServiceHandler
 	arkv1connect.UnimplementedIntentServiceHandler
+	arkv1connect.UnimplementedPluginConfigServiceHandler
+	arkv1connect.UnimplementedDnsDhcpServiceHandler
+	arkv1connect.UnimplementedFaasServiceHandler
+	arkv1connect.UnimplementedMigrationServiceHandler
 	store                       *cache.Store
 	engine                      *gitengine.Engine
 	validator                   *validator.Validator
@@ -50,6 +58,11 @@ type services struct {
 	postCommitHook              PostCommitHook
 	tracer                      nettrace.PacketTracer
 	jevBridge                   *jevbridge.Client
+	jevCompiler                 jevbridge.Compiler
+	pluginMgr                   *plugins.Manager
+	dnsBridge                   *dnsbridge.Bridge
+	faasBridge                  *faasbridge.Bridge
+	migrationMgr                *migration.Manager
 	ghostDrafts                 *GhostDraftStore
 	batchWatchdog               *watchdog.BatchWatchdog
 	imageReg                    *images.Registry
@@ -65,6 +78,9 @@ type services struct {
 func (s *services) notifyPostCommit(ctx context.Context, revID, tenantID string, paths []string) {
 	if s.postCommitHook != nil && revID != "" {
 		s.postCommitHook(ctx, revID, tenantID, paths)
+	}
+	if s.dnsBridge != nil && tenantID != "" && tenantID != "system" {
+		s.dnsBridge.TriggerAutoSyncDebounced(tenantID)
 	}
 }
 
@@ -1131,118 +1147,6 @@ func (s *services) WatchActivities(ctx context.Context, req *connect.Request[ark
 			}
 			if req.Msg.TenantId != "" && msg.Event != nil && msg.Event.TenantId != req.Msg.TenantId {
 				continue
-			}
-			if err := stream.Send(msg); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func (s *services) ListPlugins(_ context.Context, _ *connect.Request[arkv1.ListPluginsRequest]) (*connect.Response[arkv1.ListPluginsResponse], error) {
-	return connect.NewResponse(&arkv1.ListPluginsResponse{Plugins: s.store.ListPlugins()}), nil
-}
-
-func (s *services) GetPlugin(_ context.Context, req *connect.Request[arkv1.GetPluginRequest]) (*connect.Response[arkv1.GetPluginResponse], error) {
-	p, ok := s.store.GetPlugin(req.Msg.Id)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
-	}
-	return connect.NewResponse(&arkv1.GetPluginResponse{Plugin: p}), nil
-}
-
-func (s *services) EnablePlugin(ctx context.Context, req *connect.Request[arkv1.EnablePluginRequest]) (*connect.Response[arkv1.EnablePluginResponse], error) {
-	p, ok := s.store.GetPlugin(req.Msg.Id)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
-	}
-	p.Status = arkv1.PluginStatus_PLUGIN_STATUS_ACTIVE
-	if req.Msg.ConfigJson != "" {
-		p.ConfigJson = req.Msg.ConfigJson
-	}
-	s.store.UpsertPlugin(p)
-	pathStr, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, p.Id)
-	y, _ := adapters.BuildPluginYAML("system", p.Id, map[string]any{"id": p.Id, "status": "ACTIVE", "config_json": p.ConfigJson})
-	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), "system",
-		"Enable plugin "+p.Id,
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
-		&arkv1.ValidationTiming{PreflightUs: 45, DryRunMs: 2, ReconcileMs: 5},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
-			BadgeLabel: "ENABLE PLUGIN",
-			TargetKind: "Plugin",
-			TargetName: p.Id,
-			Summary:    "Enabled plugin " + p.DisplayName,
-			StateLabel: "Active",
-		}},
-		[]gitengine.BundleOp{{Path: pathStr, Content: y}},
-	)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, "system", []string{pathStr})
-	return connect.NewResponse(&arkv1.EnablePluginResponse{
-		Plugin:  p,
-		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
-	}), nil
-}
-
-func (s *services) DisablePlugin(ctx context.Context, req *connect.Request[arkv1.DisablePluginRequest]) (*connect.Response[arkv1.DisablePluginResponse], error) {
-	p, ok := s.store.GetPlugin(req.Msg.Id)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("plugin %s not found", req.Msg.Id))
-	}
-	p.Status = arkv1.PluginStatus_PLUGIN_STATUS_DISABLED
-	s.store.UpsertPlugin(p)
-	pathStr, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_PLUGIN, p.Id)
-	y, _ := adapters.BuildPluginYAML("system", p.Id, map[string]any{"id": p.Id, "status": "DISABLED"})
-	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), "system",
-		"Disable plugin "+p.Id,
-		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
-		&arkv1.ValidationTiming{PreflightUs: 45, DryRunMs: 2, ReconcileMs: 4},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_VM,
-			BadgeLabel: "DISABLE PLUGIN",
-			TargetKind: "Plugin",
-			TargetName: p.Id,
-			Summary:    "Disabled plugin " + p.DisplayName,
-			StateLabel: "Disabled",
-		}},
-		[]gitengine.BundleOp{{Path: pathStr, Content: y}},
-	)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, "system", []string{pathStr})
-	return connect.NewResponse(&arkv1.DisablePluginResponse{
-		Plugin:  p,
-		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
-	}), nil
-}
-
-func (s *services) WatchPlugins(ctx context.Context, _ *connect.Request[arkv1.WatchPluginsRequest], stream *connect.ServerStream[arkv1.WatchPluginsResponse]) error {
-	ch := s.store.SubscribePlugins(ctx)
-	for _, p := range s.store.ListPlugins() {
-		if err := stream.Send(&arkv1.WatchPluginsResponse{
-			EventType: arkv1.WatchEventType_WATCH_EVENT_TYPE_SNAPSHOT,
-			Plugin:    p,
-		}); err != nil {
-			return err
-		}
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case msg, ok := <-ch:
-			if !ok {
-				return nil
 			}
 			if err := stream.Send(msg); err != nil {
 				return err

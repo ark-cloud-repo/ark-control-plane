@@ -195,6 +195,28 @@ func (m *MemoryBackend) CreateOciConfigMap(_ context.Context, img *arkv1.Catalog
 	return nil
 }
 
+func (m *MemoryBackend) WaitUploadReady(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.Volumes[id]; !ok {
+		return fmt.Errorf("DataVolume %s not found", id)
+	}
+	return nil
+}
+
+func (m *MemoryBackend) IssueUploadTokenAndCA(_ context.Context, id string) (string, string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.Volumes[id]; !ok {
+		return "", "", "", fmt.Errorf("DataVolume %s not found", id)
+	}
+	return "mem-cdi-upload-token-" + id, "", DefaultCDIUploadProxyURL, nil
+}
+
+func (m *MemoryBackend) DeleteMigrationStagingObjects(ctx context.Context, id string) error {
+	return m.DeleteImageObjects(ctx, id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD)
+}
+
 type K8sBackend struct {
 	kube               kubernetes.Interface
 	dyn                dynamic.Interface
@@ -692,4 +714,113 @@ func (k *K8sBackend) CreateOciConfigMap(ctx context.Context, img *arkv1.CatalogI
 	}
 	_, err := k.kube.CoreV1().ConfigMaps(ImagesNamespace).Create(ctx, cm, metav1.CreateOptions{})
 	return err
+}
+
+func (k *K8sBackend) WaitUploadReady(ctx context.Context, id string) error {
+	if k.dyn == nil {
+		return fmt.Errorf("dynamic client unavailable")
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, k.effectiveUploadReadyTimeout())
+	defer cancel()
+	return k.waitDVCondition(waitCtx, id, "UploadReady")
+}
+
+func (k *K8sBackend) IssueUploadTokenAndCA(ctx context.Context, id string) (string, string, string, error) {
+	if k.dyn == nil || k.kube == nil {
+		return "", "", "", fmt.Errorf("kubernetes client unavailable")
+	}
+	tokenReq := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "upload.cdi.kubevirt.io/v1beta1",
+			"kind":       "UploadTokenRequest",
+			"metadata": map[string]any{
+				"name":      id,
+				"namespace": ImagesNamespace,
+			},
+			"spec": map[string]any{
+				"pvcName": id,
+			},
+		},
+	}
+	created, err := k.dyn.Resource(gvrUploadTokenRequest).Namespace(ImagesNamespace).Create(ctx, tokenReq, metav1.CreateOptions{})
+	if err != nil {
+		return "", "", "", fmt.Errorf("create UploadTokenRequest: %w", err)
+	}
+	token, _, _ := unstructured.NestedString(created.Object, "status", "token")
+	if strings.TrimSpace(token) == "" {
+		return "", "", "", fmt.Errorf("UploadTokenRequest returned empty token")
+	}
+	caPEM, err := k.loadUploadProxyCAPEM(ctx)
+	if err != nil {
+		return "", "", "", err
+	}
+	return token, caPEM, k.uploadProxyURL, nil
+}
+
+func (k *K8sBackend) loadUploadProxyCAPEM(ctx context.Context) (string, error) {
+	var b strings.Builder
+	if cm, err := k.kube.CoreV1().ConfigMaps(CDINamespace).Get(ctx, CDISignerBundleName, metav1.GetOptions{}); err == nil {
+		for _, val := range cm.Data {
+			trimmed := strings.TrimSpace(val)
+			if trimmed != "" {
+				b.WriteString(trimmed)
+				b.WriteByte('\n')
+			}
+		}
+		if b.Len() > 0 {
+			return b.String(), nil
+		}
+	}
+	sec, err := k.kube.CoreV1().Secrets(CDINamespace).Get(ctx, CDISignerBundleName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("load %s/%s: %w", CDINamespace, CDISignerBundleName, err)
+	}
+	for _, val := range sec.Data {
+		trimmed := strings.TrimSpace(string(val))
+		if trimmed != "" {
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String(), nil
+}
+
+func (k *K8sBackend) DeleteMigrationStagingObjects(ctx context.Context, id string) error {
+	if err := k.DeleteImageObjects(ctx, id, arkv1.ImageSourceType_IMAGE_SOURCE_TYPE_UPLOAD); err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		dsGone, dvGone, pvcGone := true, true, true
+		if k.dyn != nil {
+			if _, err := k.dyn.Resource(gvrDataSource).Namespace(ImagesNamespace).Get(waitCtx, id, metav1.GetOptions{}); err == nil {
+				dsGone = false
+			} else if !apierrors.IsNotFound(err) {
+				return err
+			}
+			if _, err := k.dyn.Resource(gvrDataVolume).Namespace(ImagesNamespace).Get(waitCtx, id, metav1.GetOptions{}); err == nil {
+				dvGone = false
+			} else if !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		if k.kube != nil {
+			if _, err := k.kube.CoreV1().PersistentVolumeClaims(ImagesNamespace).Get(waitCtx, id, metav1.GetOptions{}); err == nil {
+				pvcGone = false
+			} else if !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		if dsGone && dvGone && pvcGone {
+			return nil
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out waiting for staging DataVolume %s cleanup: %w", id, waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
 }

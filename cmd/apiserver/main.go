@@ -31,8 +31,11 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/images"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/jevbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/k8s"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/migration"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/nettrace"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/dnsbridge"
+	"github.com/ark-cloud-os/ark-control-plane/pkg/plugins/faasbridge"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/server"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/storageadmin"
 	"github.com/ark-cloud-os/ark-control-plane/pkg/tlsutil"
@@ -423,14 +426,12 @@ func main() {
 		}
 	}
 
-	if *pluginsDir != "" {
-		count, err := plugins.ScanAndRegister(*pluginsDir, store)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Fatalf("scan plugins: %v", err)
-		}
-		if err == nil {
-			log.Printf("registered %d plugin(s) from %s", count, *pluginsDir)
-		}
+	catalogEntries, catErr := plugins.LoadCatalog(store, *pluginsDir)
+	if catErr != nil && !errors.Is(catErr, os.ErrNotExist) {
+		log.Fatalf("load plugin catalog: %v", catErr)
+	}
+	if catErr == nil {
+		log.Printf("loaded %d official/overlay plugin(s)", len(catalogEntries))
 	}
 
 	var tlsCfg *tls.Config
@@ -525,6 +526,62 @@ func main() {
 		fc.WithFluxConvergenceTarget(*fluxNamespace, *fluxSourceName, k8s.DefaultFluxStorageInfraKustomizationName)
 	}
 
+	var pluginSecStore plugins.SecretStore = plugins.NewMemorySecretStore()
+	var pluginClusterClient plugins.PluginClusterClient
+	if *mode == "kubernetes" && kubeClient != nil {
+		pluginSecStore = plugins.NewK8sSecretStore(kubeClient)
+		pluginClusterClient = plugins.NewKubePluginClusterClient(dynClient, *fluxNamespace, *fluxSourceName, k8s.DefaultFluxPluginsKustomizationName)
+	}
+	var pluginPostCommit plugins.PostCommitNotifyFunc
+	if postCommitHook != nil {
+		pluginPostCommit = func(ctx context.Context, revID string, paths []string) {
+			postCommitHook(ctx, revID, "system", paths)
+		}
+	}
+	pluginMgr := plugins.NewManager(plugins.ManagerOptions{
+		Store:                store,
+		Engine:               engine,
+		SecretStore:          pluginSecStore,
+		ClusterClient:        pluginClusterClient,
+		CatalogEntries:       catalogEntries,
+		StandaloneAutoSettle: *mode != "kubernetes",
+		PostCommit:           pluginPostCommit,
+		NodeIPsFunc: func() []string {
+			var ips []string
+			for _, ip := range store.ListAllNodeInternalIPs() {
+				ips = append(ips, ip.String())
+			}
+			return ips
+		},
+	})
+	dnsBr := dnsbridge.NewBridge(dnsbridge.BridgeOptions{
+		Store:     store,
+		PluginMgr: pluginMgr,
+		Context:   rootCtx,
+	})
+	faasBr := faasbridge.NewBridge(pluginMgr)
+	var migStaging migration.StagingStorage
+	if st, ok := imgBackend.(migration.StagingStorage); ok {
+		migStaging = st
+	}
+	migMgr := migration.NewManager(migration.ManagerOptions{
+		Store:     store,
+		Engine:    engine,
+		PluginMgr: pluginMgr,
+		Staging:   migStaging,
+		PoolResolver: func(name string) (string, error) {
+			return storageMgr.ResolveExplicitStoragePool(name)
+		},
+		PostCommit: migration.PostCommitNotifyFunc(postCommitHook),
+		Context:    rootCtx,
+	})
+	jevRouter := jevbridge.NewRouter(jevClient, func(ctx context.Context) (string, string, bool) {
+		return pluginMgr.ActivePluginEndpoint(ctx, "ai-jev-mcp", plugins.DefaultAiJevMcpEndpoint, "JEV_MCP_AUTH_TOKEN")
+	})
+	pluginMgr.SetJevRouteResolver(func() string {
+		return jevRouter.ActiveEndpoint(context.Background())
+	})
+
 	opts := server.ServerOptions{
 		AllowedOrigins:    origins,
 		GitAuthToken:      *gitAuthToken,
@@ -536,6 +593,11 @@ func main() {
 		RequireAuth:       *requireAuth,
 		PacketTracer:      packetTracer,
 		JevBridge:         jevClient,
+		JevCompiler:       jevRouter,
+		PluginManager:     pluginMgr,
+		DnsBridge:         dnsBr,
+		FaasBridge:        faasBr,
+		MigrationManager:  migMgr,
 		BatchWatchdog:     bw,
 		ImageRegistry:     imgReg,
 		CloudInitManager:  ciMgr,
@@ -545,6 +607,8 @@ func main() {
 	srv := server.NewServerWithOptions(store, engine, val, upg, proxy, opts)
 	if *mode == "kubernetes" && syncer != nil {
 		syncer.SetStorageRuntimeObserver(&clusterStorageObserver{ctx: rootCtx, mgr: storageMgr, srv: srv})
+		syncer.SetPluginRuntimeObserver(&clusterPluginObserver{ctx: rootCtx, mgr: pluginMgr})
+		syncer.SetFaasRuntimeObserver(faasBr)
 		syncer.ReconcileStorageRuntime()
 	}
 	bootCtx, bootCancel := context.WithTimeout(rootCtx, 15*time.Second)
@@ -556,8 +620,17 @@ func main() {
 	if seedErr := storageMgr.EnsureStorageInfraSeed(bootCtx); seedErr != nil {
 		log.Printf("ensure storage infra seed: %v", seedErr)
 	}
+	if seedErr := pluginMgr.EnsurePluginsGitSeed(bootCtx); seedErr != nil {
+		log.Printf("ensure plugins git seed: %v", seedErr)
+	}
+	if rehErr := pluginMgr.RehydrateFromGitAndCluster(bootCtx); rehErr != nil {
+		log.Printf("rehydrate plugins: %v", rehErr)
+	}
+	if recErr := pluginMgr.ReconcileDisabledPluginHelmReleases(bootCtx); recErr != nil {
+		log.Printf("reconcile disabled plugin helm releases: %v", recErr)
+	}
 	bootCancel()
-	go runImageHousekeeping(rootCtx, imgReg, ciMgr, storageMgr, engine, store, tryCompleteImageRecovery)
+	go runImageHousekeeping(rootCtx, imgReg, ciMgr, storageMgr, pluginMgr, engine, store, tryCompleteImageRecovery)
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -871,11 +944,60 @@ func extractProbeCAPEM(bundle *tlsutil.Bundle, tlsCertPath string) []byte {
 	return nil
 }
 
+type clusterPluginObserver struct {
+	ctx context.Context
+	mgr *plugins.Manager
+}
+
+func (o *clusterPluginObserver) OnPluginHelmReleaseUpdate(pluginID string, seq uint64, state string, ready bool, detail string) {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	o.mgr.UpdateHelmReleaseRuntimeVersioned(pluginID, seq, plugins.HelmRuntimeState(state), ready, detail)
+	if state == string(plugins.HelmStateSuspendedOrphan) || state == string(plugins.HelmStateReady) || state == string(plugins.HelmStateDegraded) {
+		ctx, cancel := context.WithTimeout(o.ctx, 15*time.Second)
+		go func() {
+			defer cancel()
+			if err := o.mgr.ReconcileDisabledPluginHelmReleases(ctx); err != nil {
+				log.Printf("reconcile disabled plugin helmrelease (%s): %v", pluginID, err)
+			}
+		}()
+	}
+}
+
+func (o *clusterPluginObserver) OnPluginPodUpdate(pluginID string, seq uint64, readyPods, desiredPods uint32) {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	o.mgr.UpdatePodRuntimeVersioned(pluginID, seq, readyPods, desiredPods)
+}
+
+func (o *clusterPluginObserver) OnPluginSecretKeysUpdate(pluginID string, seq uint64, presentKeys []string, nonce string) {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	o.mgr.UpdateSecretKeysRuntimeVersioned(pluginID, seq, presentKeys, nonce)
+}
+
+func (o *clusterPluginObserver) OnFluxPluginsKustomizationReady() {
+	if o == nil || o.mgr == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(o.ctx, 30*time.Second)
+		defer cancel()
+		if err := o.mgr.ReconcileDisabledPluginHelmReleases(ctx); err != nil {
+			log.Printf("flux converged plugin cleanup failed: %v", err)
+		}
+	}()
+}
+
 func runImageHousekeeping(
 	ctx context.Context,
 	imgReg *images.Registry,
 	ciMgr *images.CloudInitManager,
 	storageMgr *storageadmin.Manager,
+	pluginMgr *plugins.Manager,
 	engine *gitengine.Engine,
 	store *cache.Store,
 	onTickRecovery func(),
@@ -899,6 +1021,16 @@ func runImageHousekeeping(
 					log.Printf("housekeeping ensure storage infra seed: %v", err)
 				}
 				cancel()
+			}
+			if pluginMgr != nil {
+				pCtx, pCancel := context.WithTimeout(ctx, 30*time.Second)
+				if err := pluginMgr.EnsurePluginsGitSeed(pCtx); err != nil {
+					log.Printf("housekeeping ensure plugins git seed: %v", err)
+				}
+				if err := pluginMgr.ReconcileDisabledPluginHelmReleases(pCtx); err != nil {
+					log.Printf("housekeeping reconcile disabled plugin helm releases: %v", err)
+				}
+				pCancel()
 			}
 			if ciMgr != nil && engine != nil && ciMgr.IsLiveSynced() {
 				files, err := engine.CurrentTreeFiles()

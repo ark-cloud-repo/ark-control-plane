@@ -79,10 +79,11 @@ func isRestoreSecretValidation(ctx context.Context) bool {
 type CloudInitSecretValidatorFunc func(ctx context.Context, tenant, vmName, secretName string) error
 
 type Validator struct {
-	store              *cache.Store
-	dryRunner          DryRunner
-	imageLookup        func(string) (*arkv1.CatalogImage, bool)
-	cloudInitValidator CloudInitSecretValidatorFunc
+	store                 *cache.Store
+	dryRunner             DryRunner
+	imageLookup           func(string) (*arkv1.CatalogImage, bool)
+	cloudInitValidator    CloudInitSecretValidatorFunc
+	migrationFenceChecker func(mac, ip string) (string, bool)
 }
 
 func NewValidator(store *cache.Store, dryRunner DryRunner) *Validator {
@@ -98,6 +99,10 @@ func (v *Validator) SetImageLookup(fn func(string) (*arkv1.CatalogImage, bool)) 
 
 func (v *Validator) SetCloudInitSecretValidator(fn CloudInitSecretValidatorFunc) {
 	v.cloudInitValidator = fn
+}
+
+func (v *Validator) SetMigrationFenceChecker(fn func(mac, ip string) (string, bool)) {
+	v.migrationFenceChecker = fn
 }
 
 func (v *Validator) defaultStoragePoolName() string {
@@ -549,6 +554,12 @@ func (v *Validator) preflightWorkload(
 			}
 		}
 		ipStr := strVal(nicMap["ip_address"])
+		macStr := strVal(nicMap["mac_address"])
+		if v.migrationFenceChecker != nil && (ipStr != "" || macStr != "") {
+			if jobID, fenced := v.migrationFenceChecker(macStr, ipStr); fenced {
+				return failResult(op.OperationId, "preflight", "spec.nics", "MIGRATION_IDENTITY_FENCED", fmt.Sprintf("MAC %q / IP %q is reserved by active migration %s", macStr, ipStr, jobID))
+			}
+		}
 		if ipStr != "" {
 			if err := v.validateIPInSubnetWithOverlay(tenant, subnetID, ipStr, ov); err != nil {
 				return failResult(op.OperationId, "preflight", "spec.nics.ip_address", "IP_OUT_OF_CIDR", err.Error())

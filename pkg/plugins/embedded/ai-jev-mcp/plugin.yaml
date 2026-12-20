@@ -1,0 +1,46 @@
+apiVersion: ark.cloudos.io/v1
+kind: PluginManifest
+metadata:
+  id: ai-jev-mcp
+  displayName: Jev AI Ghost Compiler (MCP)
+  version: 0.7.0
+  description: Post-MVP MCP assistant compiling natural language intent into staged TransactionRequest Ghost State previews.
+spec:
+  helmChart:
+    repository: oci://ghcr.io/ark-cloud-repo/charts/ai-jev-mcp
+    name: ai-jev-mcp
+    version: 0.7.0
+    namespace: ark-plugins
+  requiredCapabilities:
+    - kubeovn-read
+    - kubevirt-read
+    - csi-read
+  secrets:
+    - key: JEV_MCP_AUTH_TOKEN
+      required: true
+      autoGenerate: true
+      description: Internal bearer token authenticating control-plane calls to ai-jev-mcp.
+    - key: GEMINI_API_KEY
+      required: false
+      description: Optional Gemini API key for LLM-assisted intent compilation.
+  uiHooks:
+    sidebarMenu:
+      - id: jev-assistant
+        label: Jev Assistant
+        icon: sparkles
+        routePath: /extensions/jev-assistant
+        order: 60
+    inspectorTabs:
+      - id: workload-jev-ghost
+        targetDomain: workload
+        label: Jev Ghost Preview
+        schemaRef: ark.plugins.ai-jev-mcp.ghost.v1
+    settingsSchema:
+      type: object
+      properties:
+        defaultTenant:
+          type: string
+        dryRunOnly:
+          type: boolean
+        mcpEndpoint:
+          type: string

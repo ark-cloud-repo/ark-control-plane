@@ -1,0 +1,54 @@
+apiVersion: ark.cloudos.io/v1
+kind: PluginManifest
+metadata:
+  id: ext-dns-dhcp
+  displayName: External DNS & DHCP
+  version: 1.5.0
+  description: Automated Kea DHCP4, CoreDNS, PowerDNS, and Technitium lease synchronization for Ark tenant subnets.
+spec:
+  helmChart:
+    repository: oci://ghcr.io/ark-cloud-repo/charts/ext-dns-dhcp
+    name: ext-dns-dhcp
+    version: 1.5.0
+    namespace: ark-plugins
+  requiredCapabilities:
+    - kubeovn-read
+    - dns-dhcp-sync
+  secrets:
+    - key: EXT_DNS_DHCP_AUTH_TOKEN
+      required: true
+      autoGenerate: true
+      description: Internal bearer token protecting syncer endpoints.
+    - key: POWERDNS_API_KEY
+      required: false
+      description: Optional PowerDNS X-API-Key credential.
+    - key: TECHNITIUM_TOKEN
+      required: false
+      description: Optional Technitium DNS/DHCP API token.
+  uiHooks:
+    sidebarMenu:
+      - id: dns-dhcp
+        label: DNS & DHCP
+        icon: globe
+        routePath: /extensions/dns-dhcp
+        order: 40
+    inspectorTabs:
+      - id: subnet-dns-dhcp
+        targetDomain: subnet
+        label: DNS / DHCP Sync
+        schemaRef: ark.plugins.ext-dns-dhcp.subnet.v1
+    settingsSchema:
+      type: object
+      properties:
+        domain:
+          type: string
+        leaseSeconds:
+          type: integer
+        keaEndpoint:
+          type: string
+        corednsZone:
+          type: string
+        powerdnsApiUrl:
+          type: string
+        technitiumApiUrl:
+          type: string

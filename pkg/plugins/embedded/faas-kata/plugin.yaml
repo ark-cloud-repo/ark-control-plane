@@ -1,0 +1,47 @@
+apiVersion: ark.cloudos.io/v1
+kind: PluginManifest
+metadata:
+  id: faas-kata
+  displayName: Kata Serverless FaaS
+  version: 1.0.0
+  description: Scale-to-zero MicroVM-isolated serverless functions powered by Kata Containers.
+spec:
+  helmChart:
+    repository: oci://ghcr.io/ark-cloud-repo/charts/faas-kata
+    name: faas-kata
+    version: 1.0.0
+    namespace: ark-plugins
+  requiredCapabilities:
+    - kubevirt-read
+    - kubevirt-write
+    - kubeovn-read
+  secrets:
+    - key: FAAS_KATA_AUTH_TOKEN
+      required: true
+      autoGenerate: true
+      description: Internal bearer token authenticating control-plane calls to faas-kata.
+  uiHooks:
+    sidebarMenu:
+      - id: faas-kata
+        label: Kata FaaS
+        icon: zap
+        routePath: /extensions/faas-kata
+        order: 50
+    inspectorTabs:
+      - id: workload-faas-kata
+        targetDomain: workload
+        label: FaaS Cold Start & Scaling
+        schemaRef: ark.plugins.faas-kata.workload.v1
+    settingsSchema:
+      type: object
+      properties:
+        runtimeClass:
+          type: string
+          enum:
+            - kata
+            - kata-clh
+            - kata-qemu
+        idleTimeoutSec:
+          type: integer
+        maxConcurrency:
+          type: integer
