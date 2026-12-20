@@ -211,7 +211,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		_ = s.flushInformerTrace(traceAdapter)
 	}
 
-	if !isTerminal && len(vmiIPs) > 0 {
+	if !isTerminal && (len(vmiIPs) > 0 || nodeName != "") {
 		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs, allowSynthesizeNICs); synthesized {
 			s.mu.Lock()
 			if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {

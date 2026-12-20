@@ -122,6 +122,7 @@ type ClusterSyncer struct {
 	faasRuntimeObs              FaasRuntimeObserver
 	pluginsFactory              dynamicinformer.DynamicSharedInformerFactory
 	faasFactory                 dynamicinformer.DynamicSharedInformerFactory
+	faasCancel                  context.CancelFunc
 	pluginPodsByID              map[string]map[string]bool
 	pluginHelmSeqByID           map[string]uint64
 	pluginPodSeqByID            map[string]uint64
@@ -304,8 +305,6 @@ func NewClusterSyncerWithFluxNamespace(
 		fFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "ark-plugins", nil)
 		s.faasFactory = fFactory
 		s.register(fFactory, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
-	} else {
-		s.pendingCRDs = append(s.pendingCRDs, "faas.ark.cloudos.io/v1alpha1")
 	}
 	return s
 }
@@ -480,7 +479,11 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		s.pluginsFactory.Start(runCtx.Done())
 	}
 	if s.faasFactory != nil {
-		s.faasFactory.Start(runCtx.Done())
+		faasCtx, faasCancel := context.WithCancel(runCtx)
+		s.mu.Lock()
+		s.faasCancel = faasCancel
+		s.mu.Unlock()
+		s.faasFactory.Start(faasCtx.Done())
 	}
 	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
 		if syncCtx.Err() != nil {
@@ -496,6 +499,9 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 	}
 	if len(s.pendingCRDs) > 0 && s.disc != nil {
 		go s.watchPendingCRDs(runCtx)
+	}
+	if s.client != nil && s.disc != nil {
+		go s.reconcileFaasInformerLoop(runCtx)
 	}
 	return nil
 }
@@ -691,16 +697,58 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 						}
 					}()
 				case "faas.ark.cloudos.io/v1alpha1":
-					ff := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "ark-plugins", nil)
-					s.register(ff, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
-					s.mu.Lock()
-					s.faasFactory = ff
-					s.mu.Unlock()
-					ff.Start(ctx.Done())
+					s.reconcileFaasInformer(ctx)
 				}
 			}
 			pending = remaining
 		}
+	}
+}
+
+func (s *ClusterSyncer) reconcileFaasInformerLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.stopFaasInformer()
+			return
+		case <-ticker.C:
+			s.reconcileFaasInformer(ctx)
+		}
+	}
+}
+
+func (s *ClusterSyncer) reconcileFaasInformer(ctx context.Context) {
+	if s.client == nil || s.disc == nil {
+		return
+	}
+	present := hasGroupResource(s.disc, "faas.ark.cloudos.io/v1alpha1", "arkfunctions")
+	s.mu.Lock()
+	active := s.faasFactory != nil
+	s.mu.Unlock()
+	if present && !active {
+		faasCtx, faasCancel := context.WithCancel(ctx)
+		ff := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "ark-plugins", nil)
+		s.register(ff, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
+		s.mu.Lock()
+		s.faasFactory = ff
+		s.faasCancel = faasCancel
+		s.mu.Unlock()
+		ff.Start(faasCtx.Done())
+	} else if !present && active {
+		s.stopFaasInformer()
+	}
+}
+
+func (s *ClusterSyncer) stopFaasInformer() {
+	s.mu.Lock()
+	cancel := s.faasCancel
+	s.faasCancel = nil
+	s.faasFactory = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -1612,7 +1660,7 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 	s.subnetReady[id] = ready
 	s.mu.Unlock()
 
-	s.store.UpsertSubnetWithManaged(&arkv1.Subnet{
+	s.store.UpsertSubnetFromInformer(&arkv1.Subnet{
 		Id:           id,
 		TenantId:     tenant,
 		VpcId:        vpcID,
@@ -1626,7 +1674,7 @@ func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
 		TotalIps:     totalIPs,
 		Synced:       ready && s.parentVpcExists(vpcID),
 		Relations:    &arkv1.ResourceRelations{VpcId: vpcID, SubnetId: id},
-	}, isArkManagedObject(u))
+	}, isArkManagedObject(u), annUint64(u, "ark.cloud/update-seq"))
 }
 
 func (s *ClusterSyncer) onSubnetDelete(u *unstructured.Unstructured) {

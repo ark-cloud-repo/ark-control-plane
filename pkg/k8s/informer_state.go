@@ -247,6 +247,8 @@ func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload, preserveExist
 		}
 		if !prevSynthesizedNICs && len(w.Spec.Nics) == 0 && len(prev.Spec.Nics) > 0 {
 			w.Spec.Nics = prev.Spec.Nics
+		} else if !prevSynthesizedNICs && len(w.Spec.Nics) > 0 && w.Spec.Nics[0].IpAddress == "" && len(prev.Spec.Nics) > 0 && prev.Spec.Nics[0].IpAddress != "" {
+			w.Spec.Nics[0].IpAddress = prev.Spec.Nics[0].IpAddress
 		}
 		if len(w.Spec.Volumes) == 0 && len(prev.Spec.Volumes) > 0 {
 			w.Spec.Volumes = prev.Spec.Volumes

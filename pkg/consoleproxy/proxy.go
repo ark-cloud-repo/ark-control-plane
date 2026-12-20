@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -108,6 +109,14 @@ func (p *Proxy) SetAllowedOrigins(origins []string) {
 	p.allowedOrigins = allowed
 }
 
+func hostWithoutPort(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(trimmed, "[]")
+}
+
 func (p *Proxy) checkOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -119,8 +128,15 @@ func (p *Proxy) checkOrigin(r *http.Request) bool {
 	if allowed["*"] || allowed[origin] {
 		return true
 	}
-	if u, err := url.Parse(origin); err == nil && u.Host != "" && u.Host == r.Host {
-		return true
+	if u, err := url.Parse(origin); err == nil && u.Host != "" {
+		if strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+		if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" &&
+			strings.EqualFold(hostWithoutPort(xfh), hostWithoutPort(r.Host)) &&
+			strings.EqualFold(u.Host, xfh) {
+			return true
+		}
 	}
 	return false
 }

@@ -524,11 +524,11 @@ func (s *services) UpdateSubnet(ctx context.Context, req *connect.Request[arkv1.
 	if req.Msg.SecurityRules != nil {
 		sub.SecurityRules = req.Msg.SecurityRules
 	}
-	s.store.UpsertSubnet(sub)
+	updateSeq := s.store.NextSubnetUpdateSeq(sub.Id)
 
 	p, _ := adapters.ManifestPath(sub.TenantId, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name)
 	y, _ := adapters.BuildSubnetYAML(sub.TenantId, sub.Name, map[string]any{
-		"id": sub.Id, "vpc_id": sub.VpcId, "cidr_block": sub.CidrBlock, "gateway_ip": sub.GatewayIp, "vlan_id": sub.VlanId, "mtu": sub.Mtu, "nat_outgoing": sub.NatOutgoing,
+		"id": sub.Id, "vpc_id": sub.VpcId, "cidr_block": sub.CidrBlock, "gateway_ip": sub.GatewayIp, "vlan_id": sub.VlanId, "mtu": sub.Mtu, "nat_outgoing": sub.NatOutgoing, "update_seq": updateSeq,
 	})
 	id := auth.FromContext(ctx)
 	ev, rev, err := s.engine.CommitBundle(
@@ -549,6 +549,7 @@ func (s *services) UpdateSubnet(ctx context.Context, req *connect.Request[arkv1.
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	s.store.UpsertSubnetWithSeq(sub, true, updateSeq)
 	s.store.RecordActivity(ev)
 	s.notifyPostCommit(ctx, rev.Id, sub.TenantId, []string{p})
 	return connect.NewResponse(&arkv1.UpdateSubnetResponse{

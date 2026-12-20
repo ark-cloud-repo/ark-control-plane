@@ -937,6 +937,7 @@ func (e *Engine) ListActivities(tenant, query string, filter arkv1.ActionType, l
 		if !ok {
 			return nil
 		}
+		e.applyResolvedActivityStatusLocked(c, ev)
 		if tenant != "" && ev.TenantId != tenant {
 			return nil
 		}
@@ -958,6 +959,33 @@ func (e *Engine) ListActivities(tenant, query string, filter arkv1.ActionType, l
 	return out, nil
 }
 
+func (e *Engine) applyResolvedActivityStatusLocked(c *object.Commit, ev *arkv1.ActivityEvent) {
+	if ev == nil || ev.Status != arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING {
+		return
+	}
+	payload, ok := parseCommitTrailer(c)
+	if !ok || payload.PendingBatchID == "" {
+		return
+	}
+	if _, err := e.repo.Storer.Reference(revertedRefName(payload.PendingBatchID)); err == nil {
+		ev.Status = arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED
+		for _, a := range ev.Actions {
+			if a != nil {
+				a.StateLabel = "Auto-Reverted"
+			}
+		}
+		return
+	}
+	if _, err := e.repo.Storer.Reference(settledRefName(payload.PendingBatchID)); err == nil {
+		ev.Status = arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED
+		for _, a := range ev.Actions {
+			if a != nil {
+				a.StateLabel = "Synced"
+			}
+		}
+	}
+}
+
 func (e *Engine) GetActivity(tenant, activityID string) (*arkv1.ActivityEvent, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -965,7 +993,7 @@ func (e *Engine) GetActivity(tenant, activityID string) (*arkv1.ActivityEvent, e
 	if err != nil {
 		return nil, err
 	}
-	_ = c
+	e.applyResolvedActivityStatusLocked(c, ev)
 	if tenant != "" && ev.TenantId != tenant {
 		return nil, ErrActivityNotFound
 	}

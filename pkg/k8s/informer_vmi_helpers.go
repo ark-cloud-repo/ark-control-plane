@@ -91,7 +91,7 @@ func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiI
 	}
 	hasCommittedRev := cur.Revision != nil && strings.TrimSpace(cur.Revision.Id) != ""
 	synthesized := false
-	if allowSynthesizeNICs && !hasCommittedRev && len(cur.Spec.Nics) == 0 {
+	if allowSynthesizeNICs && !hasCommittedRev && len(cur.Spec.Nics) == 0 && len(vmiIPs) > 0 {
 		synthesized = true
 		for idx, ip := range vmiIPs {
 			nicName := fmt.Sprintf("eth%d", idx)
@@ -100,6 +100,8 @@ func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiI
 				IpAddress: ip,
 			})
 		}
+	} else if len(cur.Spec.Nics) > 0 && cur.Spec.Nics[0].IpAddress == "" && len(vmiIPs) > 0 {
+		cur.Spec.Nics[0].IpAddress = vmiIPs[0]
 	}
 	s.store.UpsertWorkload(cur)
 	return synthesized

@@ -34,7 +34,9 @@ type Store struct {
 	subnets           map[string]*arkv1.Subnet
 	arkManagedSubnets map[string]bool
 	subnetGen         map[string]uint64
+	subnetUpdateSeq   map[string]uint64
 	nextSubnetGen     uint64
+	nextSubnetSeq     uint64
 	volumes           map[string]*arkv1.Volume
 	snapshots         map[string]*arkv1.VolumeSnapshot
 	pools             map[string]*arkv1.StoragePool
@@ -95,6 +97,7 @@ func NewStore(singleNode bool) *Store {
 		subnets:            make(map[string]*arkv1.Subnet),
 		arkManagedSubnets:  make(map[string]bool),
 		subnetGen:          make(map[string]uint64),
+		subnetUpdateSeq:    make(map[string]uint64),
 		volumes:            make(map[string]*arkv1.Volume),
 		snapshots:          make(map[string]*arkv1.VolumeSnapshot),
 		pools:              make(map[string]*arkv1.StoragePool),
@@ -584,8 +587,61 @@ func (s *Store) UpsertSubnet(sub *arkv1.Subnet) {
 }
 
 func (s *Store) UpsertSubnetWithManaged(sub *arkv1.Subnet, arkManaged bool) {
+	s.upsertSubnetInternal(sub, arkManaged, 0, false)
+}
+
+func (s *Store) NextSubnetUpdateSeq(id string) uint64 {
+	nowSeq := uint64(time.Now().UnixNano())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subnetUpdateSeq == nil {
+		s.subnetUpdateSeq = make(map[string]uint64)
+	}
+	base := s.nextSubnetSeq
+	if cur := s.subnetUpdateSeq[id]; cur > base {
+		base = cur
+	}
+	if nowSeq > base {
+		s.nextSubnetSeq = nowSeq
+	} else {
+		s.nextSubnetSeq = base + 1
+	}
+	return s.nextSubnetSeq
+}
+
+func (s *Store) UpsertSubnetWithSeq(sub *arkv1.Subnet, arkManaged bool, updateSeq uint64) {
+	s.upsertSubnetInternal(sub, arkManaged, updateSeq, true)
+}
+
+func (s *Store) UpsertSubnetFromInformer(sub *arkv1.Subnet, arkManaged bool, updateSeq uint64) {
+	s.upsertSubnetInternal(sub, arkManaged, updateSeq, false)
+}
+
+func (s *Store) upsertSubnetInternal(sub *arkv1.Subnet, arkManaged bool, updateSeq uint64, authoritative bool) {
 	clone := proto.Clone(sub).(*arkv1.Subnet)
 	s.mu.Lock()
+	if s.subnetUpdateSeq == nil {
+		s.subnetUpdateSeq = make(map[string]uint64)
+	}
+	curSeq := s.subnetUpdateSeq[clone.Id]
+	if !authoritative && curSeq > updateSeq {
+		if prev, ok := s.subnets[clone.Id]; ok && prev != nil {
+			clone.NatOutgoing = prev.NatOutgoing
+			if len(prev.SecurityRules) > 0 {
+				clone.SecurityRules = make([]*arkv1.SecurityRule, len(prev.SecurityRules))
+				for i, r := range prev.SecurityRules {
+					if r != nil {
+						clone.SecurityRules[i] = proto.Clone(r).(*arkv1.SecurityRule)
+					}
+				}
+			}
+		}
+	} else if updateSeq > curSeq {
+		s.subnetUpdateSeq[clone.Id] = updateSeq
+		if updateSeq > s.nextSubnetSeq {
+			s.nextSubnetSeq = updateSeq
+		}
+	}
 	s.subnets[clone.Id] = clone
 	if s.arkManagedSubnets == nil {
 		s.arkManagedSubnets = make(map[string]bool)
@@ -631,6 +687,7 @@ func (s *Store) DeleteSubnet(id string) bool {
 		delete(s.subnets, id)
 		delete(s.arkManagedSubnets, id)
 		delete(s.subnetGen, id)
+		delete(s.subnetUpdateSeq, id)
 	}
 	s.mu.Unlock()
 	if ok {
@@ -958,6 +1015,63 @@ func (s *Store) RecordActivity(ev *arkv1.ActivityEvent) {
 	s.activities = append([]*arkv1.ActivityEvent{clone}, s.activities...)
 	s.mu.Unlock()
 	s.PublishActivity(clone)
+}
+
+func (s *Store) UpdateActivityStatusByRevision(revisionID string, status arkv1.ActivityStatus, stateLabel string) bool {
+	rev := strings.TrimSpace(revisionID)
+	if rev == "" {
+		return false
+	}
+	var updated []*arkv1.ActivityEvent
+	s.mu.Lock()
+	for _, ev := range s.activities {
+		if ev == nil || strings.TrimSpace(ev.RevisionId) != rev {
+			continue
+		}
+		if ev.Status == status && stateLabel == "" {
+			continue
+		}
+		ev.Status = status
+		if stateLabel != "" {
+			for _, a := range ev.Actions {
+				if a != nil {
+					a.StateLabel = stateLabel
+				}
+			}
+		}
+		updated = append(updated, proto.Clone(ev).(*arkv1.ActivityEvent))
+	}
+	s.mu.Unlock()
+	for _, clone := range updated {
+		s.PublishActivity(clone)
+	}
+	return len(updated) > 0
+}
+
+func (s *Store) ReconcileSettledActivityStatuses(unsettledRevIDs map[string]bool) int {
+	var updated []*arkv1.ActivityEvent
+	s.mu.Lock()
+	for _, ev := range s.activities {
+		if ev == nil || ev.Status != arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING {
+			continue
+		}
+		rev := strings.TrimSpace(ev.RevisionId)
+		if rev == "" || unsettledRevIDs[rev] {
+			continue
+		}
+		ev.Status = arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED
+		for _, a := range ev.Actions {
+			if a != nil && (a.StateLabel == "" || strings.EqualFold(a.StateLabel, "Reconciling") || strings.EqualFold(a.StateLabel, "Pending")) {
+				a.StateLabel = "Synced"
+			}
+		}
+		updated = append(updated, proto.Clone(ev).(*arkv1.ActivityEvent))
+	}
+	s.mu.Unlock()
+	for _, clone := range updated {
+		s.PublishActivity(clone)
+	}
+	return len(updated)
 }
 
 func (s *Store) ListActivities(tenant, query string, filter arkv1.ActionType, limit uint32) []*arkv1.ActivityEvent {
@@ -1792,6 +1906,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	newWorkloads := make(map[string]*arkv1.Workload)
 	newVpcs := make(map[string]*arkv1.Vpc)
 	newSubnets := make(map[string]*arkv1.Subnet)
+	newSubnetSeq := make(map[string]uint64)
 	newVolumes := make(map[string]*arkv1.Volume)
 	newIPLocks := make(map[string]string)
 
@@ -1842,16 +1957,40 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 			if rel.SubnetId == "" {
 				rel.SubnetId = id
 			}
+			cidr := asString(doc.Spec["cidr_block"])
+			if cidr == "" {
+				cidr = asString(doc.Spec["cidrBlock"])
+			}
+			if cidr == "" && doc.Metadata.Annotations != nil {
+				cidr = doc.Metadata.Annotations["ark.cloud/cidr-block"]
+			}
+			gw := asString(doc.Spec["gateway_ip"])
+			if gw == "" {
+				gw = asString(doc.Spec["gateway"])
+			}
+			if gw == "" && doc.Metadata.Annotations != nil {
+				gw = doc.Metadata.Annotations["ark.cloud/gateway-ip"]
+			}
+			natOut := asBool(doc.Spec["nat_outgoing"])
+			if _, ok := doc.Spec["nat_outgoing"]; !ok {
+				if v, okCamel := doc.Spec["natOutgoing"]; okCamel {
+					natOut = asBool(v)
+				} else if doc.Metadata.Annotations != nil {
+					if rawNat := doc.Metadata.Annotations["ark.cloud/nat-outgoing"]; rawNat != "" {
+						natOut = strings.EqualFold(rawNat, "true")
+					}
+				}
+			}
 			sub := &arkv1.Subnet{
 				Id:          id,
 				TenantId:    normTenant,
 				VpcId:       vpcID,
 				Name:        doc.Metadata.Name,
-				CidrBlock:   asString(doc.Spec["cidr_block"]),
-				GatewayIp:   asString(doc.Spec["gateway_ip"]),
+				CidrBlock:   cidr,
+				GatewayIp:   gw,
 				VlanId:      uint32(asUint64(doc.Spec["vlan_id"])),
 				Mtu:         uint32(asUint64(doc.Spec["mtu"])),
-				NatOutgoing: asBool(doc.Spec["nat_outgoing"]),
+				NatOutgoing: natOut,
 				TotalIps:    253,
 				Synced:      true,
 				Relations:   rel,
@@ -1861,6 +2000,13 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				for i, rule := range prev.SecurityRules {
 					if rule != nil {
 						sub.SecurityRules[i] = proto.Clone(rule).(*arkv1.SecurityRule)
+					}
+				}
+			}
+			if doc.Metadata.Annotations != nil {
+				if rawSeq := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/update-seq"]); rawSeq != "" {
+					if parsed := asUint64(rawSeq); parsed > 0 {
+						newSubnetSeq[id] = parsed
 					}
 				}
 			}
@@ -1919,6 +2065,7 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	s.workloads = newWorkloads
 	s.vpcs = newVpcs
 	s.subnets = newSubnets
+	s.subnetUpdateSeq = newSubnetSeq
 	s.volumes = newVolumes
 	s.recomputeSubnetCountsLocked()
 	s.recomputeNodeCountsLocked()

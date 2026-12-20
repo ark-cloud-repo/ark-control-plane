@@ -506,6 +506,9 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 		}
 		if phase == "Done" && len(supersededHere) > 0 {
 			_ = engine.MarkPendingBatchSettled(rec.BatchID)
+			if b.store != nil {
+				b.store.UpdateActivityStatusByRevision(rec.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+			}
 		}
 	}
 	if hook != nil {
@@ -615,6 +618,9 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		}
 		if len(rec.Members) > 0 && activeMembers == 0 {
 			_ = b.engine.MarkPendingBatchSettled(rec.BatchID)
+			if b.store != nil {
+				b.store.UpdateActivityStatusByRevision(rec.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+			}
 			continue
 		}
 
@@ -870,6 +876,7 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 	b.mu.Unlock()
 	if b.store != nil {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+		b.store.UpdateActivityStatusByRevision(snapshot.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
 	}
 	if b.engine != nil {
 		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
@@ -1105,6 +1112,7 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 
 	if phase == "Reverted" && b.store != nil {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+		b.store.UpdateActivityStatusByRevision(snapshot.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED, "Auto-Reverted")
 	}
 	if phase == "Reverted" && b.engine != nil {
 		if err := b.engine.MarkPendingBatchReverted(batchID); err != nil {
@@ -1953,10 +1961,12 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 	}
 	if allObserved {
 		reverted := false
+		var batchCommitRev string
 		var superseded []supersededMemberRef
 		b.mu.Lock()
 		st2, ok := b.runtime[batchID]
 		if ok && st2 != nil && st2.Phase == "RollingBackRuntime" {
+			batchCommitRev = st2.Record.CommitRevID
 			superseded = b.markSupersededPriorMembersLocked(st2)
 			restoredActiveIPs := make(map[batchTargetKey]map[string]bool)
 			for _, rm := range st2.Record.Members {
@@ -1980,6 +1990,9 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 		b.mu.Unlock()
 		if (reverted || len(superseded) > 0) && b.store != nil {
 			b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
+		}
+		if reverted && b.store != nil {
+			b.store.UpdateActivityStatusByRevision(batchCommitRev, arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED, "Auto-Reverted")
 		}
 		if b.engine != nil {
 			for _, sup := range superseded {

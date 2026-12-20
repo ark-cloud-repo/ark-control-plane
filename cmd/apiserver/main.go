@@ -321,6 +321,16 @@ func main() {
 	} else if recovered > 0 {
 		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
 	}
+	if unsettled, uErr := engine.ListUnsettledPendingBatches(); uErr == nil {
+		unsettledRevIDs := make(map[string]bool, len(unsettled))
+		for _, entry := range unsettled {
+			var rec watchdog.PendingBatchRecord
+			if len(entry.Payload) > 0 && json.Unmarshal(entry.Payload, &rec) == nil && strings.TrimSpace(rec.CommitRevID) != "" {
+				unsettledRevIDs[strings.TrimSpace(rec.CommitRevID)] = true
+			}
+		}
+		store.ReconcileSettledActivityStatuses(unsettledRevIDs)
+	}
 
 	var syncer *k8s.ClusterSyncer
 	var nodesSyncedFn func() bool
