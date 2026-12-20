@@ -86,6 +86,19 @@ type Manager struct {
 	nodeIPsFunc          func() []string
 	jevRouteResolver     func() string
 	endpointOverrides    map[string]string
+	opLocks              map[string]*sync.Mutex
+}
+
+func (m *Manager) lockPluginOp(id string) func() {
+	m.mu.Lock()
+	mu, ok := m.opLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.opLocks[id] = mu
+	}
+	m.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func NewManager(opts ManagerOptions) *Manager {
@@ -112,6 +125,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		observer:             opts.Observer,
 		nodeIPsFunc:          opts.NodeIPsFunc,
 		endpointOverrides:    make(map[string]string),
+		opLocks:              make(map[string]*sync.Mutex),
 	}
 	for _, entry := range entries {
 		m.entries[entry.Manifest.Id] = entry
@@ -307,6 +321,8 @@ func (m *Manager) applyEnableOrConfigure(
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: %s", ErrPluginNotFound, id)
 	}
+	unlock := m.lockPluginOp(id)
+	defer unlock()
 	effectiveConfigJSON := strings.TrimSpace(configJSON)
 	if effectiveConfigJSON == "" {
 		m.mu.Lock()
@@ -360,6 +376,13 @@ func (m *Manager) applyEnableOrConfigure(
 				}
 			},
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+				curMeta, exists, metaErr := m.secrets.GetSecretMeta(ctx, id)
+				if metaErr != nil {
+					return nil, metaErr
+				}
+				if !exists || curMeta.Nonce != nonce {
+					return nil, ErrSecretModifiedConcurrently
+				}
 				ops := []gitengine.BundleOp{{Path: gitPath, Content: hrYAML}}
 				if _, hasKeep := cur[PluginsGitKeepPath]; !hasKeep {
 					ops = append(ops, gitengine.BundleOp{Path: PluginsGitKeepPath, Content: []byte("")})
@@ -432,6 +455,17 @@ func (m *Manager) DisablePlugin(
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: %s", ErrPluginNotFound, id)
 	}
+	unlock := m.lockPluginOp(id)
+	defer unlock()
+	var preMeta SecretMeta
+	var hadSecret bool
+	if req.GetPurgeSecrets() {
+		var metaErr error
+		preMeta, hadSecret, metaErr = m.secrets.GetSecretMeta(ctx, id)
+		if metaErr != nil {
+			return nil, nil, metaErr
+		}
+	}
 	gitPath := PluginGitPath(id)
 	var ev *arkv1.ActivityEvent
 	var rev *arkv1.RevisionRef
@@ -487,8 +521,26 @@ func (m *Manager) DisablePlugin(
 		}
 	}
 
-	if req.GetPurgeSecrets() {
-		if delErr := m.secrets.DeleteSecret(ctx, id); delErr != nil {
+	if req.GetPurgeSecrets() && hadSecret {
+		purgeFn := func() error {
+			if m.engine != nil {
+				files, fErr := m.engine.CurrentTreeFiles()
+				if fErr != nil {
+					return fErr
+				}
+				if _, reEnabled := files[gitPath]; reEnabled {
+					return ErrSecretModifiedConcurrently
+				}
+			}
+			return m.secrets.DeleteSecretConditional(ctx, id, preMeta)
+		}
+		var delErr error
+		if m.engine != nil {
+			delErr = m.engine.WithLease(ctx, purgeFn)
+		} else {
+			delErr = purgeFn()
+		}
+		if delErr != nil {
 			return nil, nil, delErr
 		}
 	}

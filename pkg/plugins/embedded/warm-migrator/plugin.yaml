@@ -29,6 +29,15 @@ spec:
     - key: PVE_API_TOKEN_SECRET
       required: false
       description: Optional Proxmox VE API token secret.
+    - key: PVE_ENDPOINT_URL
+      required: false
+      description: Pinned Proxmox VE HTTPS endpoint URL bound to stored API token credentials.
+    - key: PVE_CA_PEM
+      required: false
+      description: Optional pinned Proxmox VE CA bundle PEM bound to stored API token credentials.
+    - key: PVE_TLS_FINGERPRINT_SHA256
+      required: false
+      description: Optional pinned Proxmox VE TLS SHA-256 fingerprint bound to stored API token credentials.
     - key: VCENTER_USERNAME
       required: false
       description: Optional VMware vCenter username.

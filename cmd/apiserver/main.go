@@ -572,8 +572,10 @@ func main() {
 		PoolResolver: func(name string) (string, error) {
 			return storageMgr.ResolveExplicitStoragePool(name)
 		},
-		PostCommit: migration.PostCommitNotifyFunc(postCommitHook),
-		Context:    rootCtx,
+		PostCommit:        migration.PostCommitNotifyFunc(postCommitHook),
+		Context:           rootCtx,
+		StatePath:         filepath.Join(*dataDir, "migrations-state.json"),
+		WaitForTargetBoot: *mode == "kubernetes",
 	})
 	jevRouter := jevbridge.NewRouter(jevClient, func(ctx context.Context) (string, string, bool) {
 		return pluginMgr.ActivePluginEndpoint(ctx, "ai-jev-mcp", plugins.DefaultAiJevMcpEndpoint, "JEV_MCP_AUTH_TOKEN")
@@ -628,6 +630,9 @@ func main() {
 	}
 	if recErr := pluginMgr.ReconcileDisabledPluginHelmReleases(bootCtx); recErr != nil {
 		log.Printf("reconcile disabled plugin helm releases: %v", recErr)
+	}
+	if migErr := migMgr.RehydrateFromDiskAndGit(bootCtx); migErr != nil {
+		log.Printf("rehydrate migrations: %v", migErr)
 	}
 	bootCancel()
 	go runImageHousekeeping(rootCtx, imgReg, ciMgr, storageMgr, pluginMgr, engine, store, tryCompleteImageRecovery)

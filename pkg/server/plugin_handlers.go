@@ -238,6 +238,8 @@ func pluginConnectError(err error) error {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	case errors.Is(err, plugins.ErrPluginHelmNotArkManaged), errors.Is(err, plugins.ErrPluginHelmStateAmbiguous):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, plugins.ErrSecretModifiedConcurrently):
+		return connect.NewError(connect.CodeAborted, err)
 	default:
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}

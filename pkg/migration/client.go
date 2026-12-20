@@ -19,6 +19,7 @@ var (
 )
 
 type WireDiscoverRequest struct {
+	Provider             string `json:"provider,omitempty"`
 	EndpointURL          string `json:"endpoint_url"`
 	NodeName             string `json:"node_name,omitempty"`
 	TokenID              string `json:"token_id,omitempty"`
@@ -179,6 +180,21 @@ func (c *Client) Discover(ctx context.Context, baseURL, token string, req WireDi
 }
 
 func (c *Client) CreateMigration(ctx context.Context, baseURL, token string, req WireCreateMigrationRequest) (*WireMigrationJob, error) {
+	if req.Disks == nil {
+		req.Disks = []WireDiskSpec{}
+	} else {
+		disks := make([]WireDiskSpec, len(req.Disks))
+		copy(disks, req.Disks)
+		for i := range disks {
+			if disks[i].Extents == nil {
+				disks[i].Extents = []any{}
+			}
+		}
+		req.Disks = disks
+	}
+	if req.NBDPullURIs == nil {
+		req.NBDPullURIs = []string{}
+	}
 	var resp WireMigrationJob
 	if err := c.doJSON(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/v1/migrations", token, req, &resp); err != nil {
 		return nil, err

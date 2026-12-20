@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -443,6 +444,35 @@ func ValidateConfigJSON(entry *CatalogEntry, configJSON string) (map[string]any,
 	return out, nil
 }
 
+func isURLConfigKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	return strings.HasSuffix(lower, "url") || strings.HasSuffix(lower, "endpoint")
+}
+
+func validateSafeConfigURL(key, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid url in config key %q", ErrSecretInPlaintextConfig, key)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%w: config key %q must use http or https scheme", ErrSecretInPlaintextConfig, key)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%w: config key %q missing host", ErrSecretInPlaintextConfig, key)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: embedded credentials forbidden in config key %q", ErrSecretInPlaintextConfig, key)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%w: query or fragment forbidden in config key %q", ErrSecretInPlaintextConfig, key)
+	}
+	return nil
+}
+
 func rejectPlaintextSecretsRecursive(obj map[string]any, secretNorms map[string]string) error {
 	for k, v := range obj {
 		norm := normalizeSecretKeyName(k)
@@ -450,6 +480,26 @@ func rejectPlaintextSecretsRecursive(obj map[string]any, secretNorms map[string]
 			return fmt.Errorf("%w: key %q matches write-only secret %q", ErrSecretInPlaintextConfig, k, secKey)
 		}
 		switch typed := v.(type) {
+		case string:
+			if isURLConfigKey(k) {
+				if err := validateSafeConfigURL(k, typed); err != nil {
+					return err
+				}
+			} else if strings.Contains(typed, "://") {
+				if u, err := url.Parse(strings.TrimSpace(typed)); err == nil {
+					if u.User != nil || u.Fragment != "" {
+						return fmt.Errorf("%w: embedded credentials or fragment forbidden in config key %q", ErrSecretInPlaintextConfig, k)
+					}
+					if u.RawQuery != "" {
+						lq := strings.ToLower(u.RawQuery)
+						for _, sk := range []string{"token=", "secret=", "password=", "apikey=", "api_key=", "key="} {
+							if strings.Contains(lq, sk) {
+								return fmt.Errorf("%w: sensitive query parameter forbidden in config key %q", ErrSecretInPlaintextConfig, k)
+							}
+						}
+					}
+				}
+			}
 		case map[string]any:
 			if err := rejectPlaintextSecretsRecursive(typed, secretNorms); err != nil {
 				return err

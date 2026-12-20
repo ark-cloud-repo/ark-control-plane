@@ -246,3 +246,54 @@ func TestRapidDisableReenableRaceBlocksOrphanCleanup(t *testing.T) {
 		t.Fatalf("stale deletion convergence must NEVER delete re-enabled plugin, got %v", fc.cleanupCalls)
 	}
 }
+
+func TestConfigURLSecretRejectionAndConditionalPurge(t *testing.T) {
+	ctx := context.Background()
+	entries, err := LoadEmbeddedEntries()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedEntries: %v", err)
+	}
+	var dnsEntry *CatalogEntry
+	for _, e := range entries {
+		if e.Manifest.Id == "ext-dns-dhcp" {
+			dnsEntry = e
+		}
+	}
+	if dnsEntry == nil {
+		t.Fatal("ext-dns-dhcp entry missing")
+	}
+	for _, bad := range []string{
+		`{"keaEndpoint":"https://user:pass@192.168.100.10:8000"}`,
+		`{"powerdnsApiUrl":"https://192.168.100.10:8081/?apikey=secret"}`,
+		`{"technitiumApiUrl":"https://192.168.100.10:5380/?token=secret"}`,
+	} {
+		if _, err := ValidateConfigJSON(dnsEntry, bad); !errors.Is(err, ErrSecretInPlaintextConfig) {
+			t.Fatalf("expected ErrSecretInPlaintextConfig for %s, got %v", bad, err)
+		}
+	}
+
+	store := cache.NewStore(true)
+	eng, _ := gitengine.NewMemory(gitengine.NewMutexLease())
+	secStore := NewMemorySecretStore()
+	mgr := NewManager(ManagerOptions{Store: store, Engine: eng, SecretStore: secStore})
+	if _, _, err := mgr.EnablePlugin(ctx, "op1", "127.0.0.1", &arkv1.EnablePluginRequest{
+		Id:           "ai-jev-mcp",
+		SecretValues: map[string]string{"GEMINI_API_KEY": "key-v1"},
+	}); err != nil {
+		t.Fatalf("EnablePlugin: %v", err)
+	}
+	metaV1, ok, err := secStore.GetSecretMeta(ctx, "ai-jev-mcp")
+	if err != nil || !ok {
+		t.Fatalf("GetSecretMeta: ok=%v err=%v", ok, err)
+	}
+	if _, _, err := secStore.UpsertSecret(ctx, "ai-jev-mcp", nil, map[string]string{"GEMINI_API_KEY": "key-v2"}, nil); err != nil {
+		t.Fatalf("UpsertSecret rotate: %v", err)
+	}
+	if err := secStore.DeleteSecretConditional(ctx, "ai-jev-mcp", metaV1); !errors.Is(err, ErrSecretModifiedConcurrently) {
+		t.Fatalf("expected ErrSecretModifiedConcurrently on stale purge, got %v", err)
+	}
+	got, has, _ := secStore.ReadInternalSecretValue(ctx, "ai-jev-mcp", "GEMINI_API_KEY")
+	if !has || got != "key-v2" {
+		t.Fatalf("expected rotated secret key-v2 preserved, got %q (has=%v)", got, has)
+	}
+}

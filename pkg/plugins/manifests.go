@@ -59,7 +59,10 @@ func BuildPluginHelmReleaseYAMLWithOptions(entry *CatalogEntry, configMap map[st
 		configMap = map[string]any{}
 	}
 	secretName := PluginSecretName(id)
-	values := buildChartValues(id, configMap, secretName, rev, opts)
+	values, err := buildChartValues(id, configMap, secretName, rev, opts)
+	if err != nil {
+		return nil, err
+	}
 
 	doc := map[string]any{
 		"apiVersion": "helm.toolkit.fluxcd.io/v2",
@@ -110,7 +113,7 @@ func BuildPluginHelmReleaseYAMLWithOptions(entry *CatalogEntry, configMap map[st
 	return raw, nil
 }
 
-func buildChartValues(id string, cfg map[string]any, secretName, secretRevision string, opts BuildHelmReleaseOptions) map[string]any {
+func buildChartValues(id string, cfg map[string]any, secretName, secretRevision string, opts BuildHelmReleaseOptions) (map[string]any, error) {
 	values := map[string]any{
 		"podAnnotations": map[string]any{
 			AnnotationSecretRevision: secretRevision,
@@ -131,12 +134,21 @@ func buildChartValues(id string, cfg map[string]any, secretName, secretRevision 
 			c["leaseSeconds"] = v
 		}
 		if v, ok := stringValue(cfg, "keaEndpoint"); ok {
+			if err := validateSafeConfigURL("keaEndpoint", v); err != nil {
+				return nil, err
+			}
 			c["keaUrl"] = v
 		}
 		if v, ok := stringValue(cfg, "powerdnsApiUrl"); ok {
+			if err := validateSafeConfigURL("powerdnsApiUrl", v); err != nil {
+				return nil, err
+			}
 			c["powerdnsUrl"] = v
 		}
 		if v, ok := stringValue(cfg, "technitiumApiUrl"); ok {
+			if err := validateSafeConfigURL("technitiumApiUrl", v); err != nil {
+				return nil, err
+			}
 			c["technitiumUrl"] = v
 		}
 		if len(c) > 0 {
@@ -197,7 +209,7 @@ func buildChartValues(id string, cfg map[string]any, secretName, secretRevision 
 			values["persistence"] = p
 		}
 	}
-	return values
+	return values, nil
 }
 
 func ExtractPluginConfigFromHelmReleaseYAML(id string, raw []byte) (configJSON string, secretRevision string, ok bool) {

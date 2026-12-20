@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,14 +18,25 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
+
+var ErrSecretModifiedConcurrently = errors.New("PLUGIN_SECRET_MODIFIED_CONCURRENTLY")
+
+type SecretMeta struct {
+	Nonce           string
+	UID             string
+	ResourceVersion string
+}
 
 type SecretStore interface {
 	UpsertSecret(ctx context.Context, pluginID string, specs []SecretSpec, updates map[string]string, deleteKeys []string) (string, []*arkv1.PluginSecretKeyStatus, error)
 	GetSecretStatus(ctx context.Context, pluginID string, specs []SecretSpec) ([]*arkv1.PluginSecretKeyStatus, string, error)
+	GetSecretMeta(ctx context.Context, pluginID string) (SecretMeta, bool, error)
 	ReadInternalSecretValue(ctx context.Context, pluginID, key string) (string, bool, error)
 	DeleteSecret(ctx context.Context, pluginID string) error
+	DeleteSecretConditional(ctx context.Context, pluginID string, expected SecretMeta) error
 }
 
 func generateOpaqueSecretNonce() (string, error) {
@@ -87,9 +101,15 @@ func validateSecretMutations(specs []SecretSpec, updates map[string]string, dele
 	for _, s := range specs {
 		specByKey[s.Key] = s
 	}
-	for k := range updates {
+	for k, v := range updates {
 		if !secretKeyRegex.MatchString(k) {
 			return fmt.Errorf("invalid secret key %q", k)
+		}
+		if k == "PVE_ENDPOINT_URL" && strings.TrimSpace(v) != "" {
+			u, err := url.Parse(strings.TrimSpace(v))
+			if err != nil || u.Scheme != "https" || strings.TrimSpace(u.Host) == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("invalid PVE_ENDPOINT_URL: must be a clean https URL without credentials, query, or fragment")
+			}
 		}
 	}
 	for _, k := range deleteKeys {
@@ -306,14 +326,82 @@ func (s *K8sSecretStore) DeleteSecret(ctx context.Context, pluginID string) erro
 	return nil
 }
 
+func (s *K8sSecretStore) GetSecretMeta(ctx context.Context, pluginID string) (SecretMeta, bool, error) {
+	if s == nil || s.kube == nil {
+		return SecretMeta{}, false, nil
+	}
+	name := PluginSecretName(pluginID)
+	sec, err := s.kube.CoreV1().Secrets(PluginsNamespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return SecretMeta{}, false, nil
+	}
+	if err != nil {
+		return SecretMeta{}, false, err
+	}
+	nonce := ""
+	if sec.Annotations != nil {
+		nonce = strings.TrimSpace(sec.Annotations[AnnotationSecretRevision])
+	}
+	return SecretMeta{
+		Nonce:           nonce,
+		UID:             string(sec.UID),
+		ResourceVersion: strings.TrimSpace(sec.ResourceVersion),
+	}, true, nil
+}
+
+func (s *K8sSecretStore) DeleteSecretConditional(ctx context.Context, pluginID string, expected SecretMeta) error {
+	if s == nil || s.kube == nil {
+		return nil
+	}
+	name := PluginSecretName(pluginID)
+	sec, err := s.kube.CoreV1().Secrets(PluginsNamespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if sec.Labels[LabelManagedByArk] != "true" || sec.Labels[LabelPluginID] != pluginID {
+		return fmt.Errorf("refusing to delete unmanaged secret %s/%s", PluginsNamespace, name)
+	}
+	curNonce := ""
+	if sec.Annotations != nil {
+		curNonce = strings.TrimSpace(sec.Annotations[AnnotationSecretRevision])
+	}
+	if string(sec.UID) != expected.UID ||
+		strings.TrimSpace(sec.ResourceVersion) != expected.ResourceVersion ||
+		curNonce != expected.Nonce {
+		return ErrSecretModifiedConcurrently
+	}
+	uid := types.UID(expected.UID)
+	rv := expected.ResourceVersion
+	opts := metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{
+			UID:             &uid,
+			ResourceVersion: &rv,
+		},
+	}
+	delErr := s.kube.CoreV1().Secrets(PluginsNamespace).Delete(ctx, name, opts)
+	if delErr == nil || apierrors.IsNotFound(delErr) {
+		return nil
+	}
+	if apierrors.IsConflict(delErr) {
+		return ErrSecretModifiedConcurrently
+	}
+	return delErr
+}
+
 type memorySecretRecord struct {
 	data      map[string]string
 	nonce     string
+	uid       string
+	rv        uint64
 	updatedAt time.Time
 }
 
 type MemorySecretStore struct {
 	mu      sync.RWMutex
+	nextUID uint64
 	records map[string]*memorySecretRecord
 }
 
@@ -381,9 +469,21 @@ func (m *MemorySecretStore) UpsertSecret(
 		nonce = nextNonce
 	}
 	now := time.Now().UTC()
+	var uid string
+	var rv uint64
+	if exists && rec != nil {
+		uid = rec.uid
+		rv = rec.rv + 1
+	} else {
+		m.nextUID++
+		uid = "mem-sec-" + strconv.FormatUint(m.nextUID, 10)
+		rv = 1
+	}
 	m.records[pluginID] = &memorySecretRecord{
 		data:      merged,
 		nonce:     nonce,
+		uid:       uid,
+		rv:        rv,
 		updatedAt: now,
 	}
 	present := make(map[string]bool, len(merged))
@@ -425,9 +525,37 @@ func (m *MemorySecretStore) ReadInternalSecretValue(_ context.Context, pluginID,
 	return strings.TrimSpace(v), true, nil
 }
 
+func (m *MemorySecretStore) GetSecretMeta(_ context.Context, pluginID string) (SecretMeta, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.records[pluginID]
+	if !ok {
+		return SecretMeta{}, false, nil
+	}
+	return SecretMeta{
+		Nonce:           rec.nonce,
+		UID:             rec.uid,
+		ResourceVersion: strconv.FormatUint(rec.rv, 10),
+	}, true, nil
+}
+
 func (m *MemorySecretStore) DeleteSecret(_ context.Context, pluginID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.records, pluginID)
+	return nil
+}
+
+func (m *MemorySecretStore) DeleteSecretConditional(_ context.Context, pluginID string, expected SecretMeta) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.records[pluginID]
+	if !ok {
+		return nil
+	}
+	if rec.uid != expected.UID || strconv.FormatUint(rec.rv, 10) != expected.ResourceVersion || rec.nonce != expected.Nonce {
+		return ErrSecretModifiedConcurrently
+	}
 	delete(m.records, pluginID)
 	return nil
 }
