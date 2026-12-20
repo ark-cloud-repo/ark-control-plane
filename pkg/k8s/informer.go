@@ -45,6 +45,8 @@ var (
 	gvrDataVolume        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}
 	gvrDataSource        = schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datasources"}
 	gvrHelmRelease       = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	gvrSecret            = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	gvrArkFunction       = schema.GroupVersionResource{Group: "faas.ark.cloudos.io", Version: "v1alpha1", Resource: "arkfunctions"}
 )
 
 type ImageRuntimeObserver interface {
@@ -116,6 +118,14 @@ type ClusterSyncer struct {
 	batchObserver               watchdog.RuntimeEventObserver
 	imageObserver               ImageRuntimeObserver
 	storageRuntimeObs           StorageRuntimeObserver
+	pluginRuntimeObs            PluginRuntimeObserver
+	faasRuntimeObs              FaasRuntimeObserver
+	pluginsFactory              dynamicinformer.DynamicSharedInformerFactory
+	faasFactory                 dynamicinformer.DynamicSharedInformerFactory
+	pluginPodsByID              map[string]map[string]bool
+	pluginHelmSeqByID           map[string]uint64
+	pluginPodSeqByID            map[string]uint64
+	pluginSecretSeqByID         map[string]uint64
 	imagesFactory               dynamicinformer.DynamicSharedInformerFactory
 	cdiFactory                  dynamicinformer.DynamicSharedInformerFactory
 	dvSynced                    k8scache.InformerSynced
@@ -284,6 +294,18 @@ func NewClusterSyncerWithFluxNamespace(
 		s.register(helmFactory, gvrHelmRelease, s.onHelmReleaseUpsert, s.onHelmReleaseDelete)
 	} else {
 		s.pendingCRDs = append(s.pendingCRDs, "helm.toolkit.fluxcd.io/v2")
+	}
+	if client != nil && hasGroupResource(disc, "v1", "secrets") {
+		pFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "ark-plugins", nil)
+		s.pluginsFactory = pFactory
+		s.register(pFactory, gvrSecret, s.onPluginSecretUpsert, s.onPluginSecretDelete)
+	}
+	if client != nil && hasGroupResource(disc, "faas.ark.cloudos.io/v1alpha1", "arkfunctions") {
+		fFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "ark-plugins", nil)
+		s.faasFactory = fFactory
+		s.register(fFactory, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
+	} else {
+		s.pendingCRDs = append(s.pendingCRDs, "faas.ark.cloudos.io/v1alpha1")
 	}
 	return s
 }
@@ -454,6 +476,12 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 	if s.helmFactory != nil {
 		s.helmFactory.Start(runCtx.Done())
 	}
+	if s.pluginsFactory != nil {
+		s.pluginsFactory.Start(runCtx.Done())
+	}
+	if s.faasFactory != nil {
+		s.faasFactory.Start(runCtx.Done())
+	}
 	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
 		if syncCtx.Err() != nil {
 			return syncCtx.Err()
@@ -591,6 +619,9 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 				if gv == "helm.toolkit.fluxcd.io/v2" {
 					readyGV = hasGroupResource(s.disc, gv, "helmreleases")
 				}
+				if gv == "faas.ark.cloudos.io/v1alpha1" {
+					readyGV = hasGroupResource(s.disc, gv, "arkfunctions")
+				}
 				if !readyGV {
 					remaining = append(remaining, gv)
 					continue
@@ -659,6 +690,13 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 							s.ReconcileStorageRuntime()
 						}
 					}()
+				case "faas.ark.cloudos.io/v1alpha1":
+					ff := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "ark-plugins", nil)
+					s.register(ff, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
+					s.mu.Lock()
+					s.faasFactory = ff
+					s.mu.Unlock()
+					ff.Start(ctx.Done())
 				}
 			}
 			pending = remaining
@@ -1153,6 +1191,7 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
 	}
 	s.recordCSIPodUpsert(u)
+	s.recordPluginPodUpsert(u)
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnWorkloadObserved(context.Background(), watchdog.WorkloadObservation{
 			TenantID:     tenant,
@@ -1293,6 +1332,7 @@ func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 	}
 	s.mu.Unlock()
 	s.recordCSIPodDelete(u)
+	s.recordPluginPodDelete(u)
 	s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_POD)
 }
 
@@ -1308,8 +1348,12 @@ func (s *ClusterSyncer) onWorkloadDeleteKind(u *unstructured.Unstructured, kind 
 }
 
 func (s *ClusterSyncer) onFluxKustomizationUpsert(u *unstructured.Unstructured) {
+	if u == nil {
+		return
+	}
 	obs := s.getBatchObserver()
-	if obs == nil || u == nil {
+	pObs := s.getPluginRuntimeObserver()
+	if obs == nil && pObs == nil {
 		return
 	}
 	sourceKind, _, _ := unstructured.NestedString(u.Object, "spec", "sourceRef", "kind")
@@ -1369,7 +1413,12 @@ func (s *ClusterSyncer) onFluxKustomizationUpsert(u *unstructured.Unstructured) 
 			}
 		}
 	}
-	obs.OnFluxKustomizationObserved(context.Background(), out)
+	if obs != nil {
+		obs.OnFluxKustomizationObserved(context.Background(), out)
+	}
+	if u.GetName() == DefaultFluxPluginsKustomizationName && out.Ready && pObs != nil {
+		pObs.OnFluxPluginsKustomizationReady()
+	}
 }
 
 func (s *ClusterSyncer) onFluxKustomizationDelete(_ *unstructured.Unstructured) {}
@@ -2291,6 +2340,10 @@ func (s *ClusterSyncer) onHelmReleaseUpsert(u *unstructured.Unstructured) {
 	if u == nil {
 		return
 	}
+	if u.GetNamespace() == "ark-plugins" {
+		s.recordPluginHelmReleaseUpsert(u)
+		return
+	}
 	backendID := csiBackendIDForHelmRelease(u.GetNamespace(), u.GetName())
 	if backendID == "" {
 		return
@@ -2308,6 +2361,10 @@ func (s *ClusterSyncer) onHelmReleaseUpsert(u *unstructured.Unstructured) {
 
 func (s *ClusterSyncer) onHelmReleaseDelete(u *unstructured.Unstructured) {
 	if u == nil {
+		return
+	}
+	if u.GetNamespace() == "ark-plugins" {
+		s.recordPluginHelmReleaseDelete(u)
 		return
 	}
 	backendID := csiBackendIDForHelmRelease(u.GetNamespace(), u.GetName())

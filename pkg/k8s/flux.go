@@ -38,6 +38,7 @@ const (
 	DefaultFluxKustomizationName                = "ark-tenants"
 	DefaultFluxStorageInfraKustomizationName    = "ark-storage-infra"
 	DefaultFluxStorageClustersKustomizationName = "ark-storage-clusters"
+	DefaultFluxPluginsKustomizationName         = "ark-plugins"
 	DefaultFluxPrimaryPatchTimeout              = 4 * time.Second
 )
 
@@ -228,6 +229,7 @@ func kustomizationTargetsForPaths(defaultTarget string, paths []string) []string
 	wantDefault := false
 	wantInfra := false
 	wantClusters := false
+	wantPlugins := false
 	for _, raw := range paths {
 		cleaned := strings.TrimPrefix(path.Clean(strings.TrimSpace(raw)), "/")
 		if cleaned == "" || cleaned == "." {
@@ -244,6 +246,8 @@ func kustomizationTargetsForPaths(defaultTarget string, paths []string) []string
 		case cleaned == "storage" || strings.HasPrefix(cleaned, "storage/"):
 			wantInfra = true
 			wantClusters = true
+		case cleaned == "plugins" || strings.HasPrefix(cleaned, "plugins/"):
+			wantPlugins = true
 		default:
 			wantDefault = true
 		}
@@ -259,6 +263,11 @@ func kustomizationTargetsForPaths(defaultTarget string, paths []string) []string
 	}
 	if wantClusters && DefaultFluxStorageClustersKustomizationName != def && DefaultFluxStorageClustersKustomizationName != DefaultFluxStorageInfraKustomizationName {
 		out = append(out, DefaultFluxStorageClustersKustomizationName)
+	}
+	if wantPlugins && DefaultFluxPluginsKustomizationName != def {
+		out = append(out, DefaultFluxPluginsKustomizationName)
+	} else if wantPlugins && !wantDefault {
+		out = append(out, DefaultFluxPluginsKustomizationName)
 	}
 	if len(out) == 0 {
 		return []string{def}

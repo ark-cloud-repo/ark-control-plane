@@ -1,0 +1,70 @@
+apiVersion: ark.cloudos.io/v1
+kind: PluginManifest
+metadata:
+  id: warm-migrator
+  displayName: Warm VM Migrator
+  version: 0.2.0
+  description: Proxmox VE, VMware vSphere, and OpenStack warm VM migration engine with NBD streaming and CDI upload.
+spec:
+  helmChart:
+    repository: oci://ghcr.io/ark-cloud-repo/charts/warm-migrator
+    name: warm-migrator
+    version: 0.2.0
+    namespace: ark-plugins
+  requiredCapabilities:
+    - kubevirt-read
+    - kubevirt-write
+    - kubeovn-read
+    - csi-read
+    - warm-migration
+    - cdi-upload
+  secrets:
+    - key: MIGRATOR_AUTH_TOKEN
+      required: true
+      autoGenerate: true
+      description: Internal bearer token protecting warm-migrator API routes.
+    - key: PVE_API_TOKEN_ID
+      required: false
+      description: Optional Proxmox VE API token identifier.
+    - key: PVE_API_TOKEN_SECRET
+      required: false
+      description: Optional Proxmox VE API token secret.
+    - key: PVE_ENDPOINT_URL
+      required: false
+      description: Pinned Proxmox VE HTTPS endpoint URL bound to stored API token credentials.
+    - key: PVE_CA_PEM
+      required: false
+      description: Optional pinned Proxmox VE CA bundle PEM bound to stored API token credentials.
+    - key: PVE_TLS_FINGERPRINT_SHA256
+      required: false
+      description: Optional pinned Proxmox VE TLS SHA-256 fingerprint bound to stored API token credentials.
+    - key: VCENTER_USERNAME
+      required: false
+      description: Optional VMware vCenter username.
+    - key: VCENTER_PASSWORD
+      required: false
+      description: Optional VMware vCenter password.
+  uiHooks:
+    sidebarMenu:
+      - id: warm-migration
+        label: Warm Migration
+        icon: arrow-right-left
+        routePath: /extensions/warm-migration
+        order: 70
+    inspectorTabs: []
+    settingsSchema:
+      type: object
+      properties:
+        allowPrivateLan:
+          type: boolean
+        allowedCidrs:
+          type: string
+        scratchStorageClass:
+          type: string
+        scratchSizeGi:
+          type: integer
+        defaultTransferMode:
+          type: string
+          enum:
+            - pull
+            - drive-mirror-push
