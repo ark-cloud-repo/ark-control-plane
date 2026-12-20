@@ -308,6 +308,9 @@ func (m *Manager) EnsureStorageInfraSeed(ctx context.Context) error {
 	if err := m.repairMalformedTombstonesLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
+	if err := m.repairLegacyDrainingPoolsLocked(ctx); err != nil {
+		repairErrs = append(repairErrs, err)
+	}
 	if err := m.repairSuspendedBackendsLocked(ctx); err != nil {
 		repairErrs = append(repairErrs, err)
 	}
@@ -339,8 +342,10 @@ func malformedTombstonePaths(files map[string][]byte) []string {
 }
 
 var errNoTombstoneRepairNeeded = errors.New("no legacy tombstone repair needed")
+var errNoDrainingRepairNeeded = errors.New("no legacy draining pool repair needed")
 var errNoSuspendedBackendRepairNeeded = errors.New("no legacy suspended backend repair needed")
 var errNoBackendChangeNeeded = errors.New("no storage backend change needed")
+var errAbortDrainNoOp = errors.New("abort drain no-op")
 
 func backendHasStateGitRefs(files map[string][]byte, id string) bool {
 	for _, p := range parseAllPoolsFromFiles(files) {
@@ -609,6 +614,121 @@ func (m *Manager) repairMalformedTombstonesLocked(ctx context.Context) error {
 	return nil
 }
 
+func legacyDrainingPoolPaths(files map[string][]byte) []string {
+	var paths []string
+	for p, raw := range files {
+		if path.Dir(p) != "storage/infra/pools" || !strings.HasSuffix(p, ".yaml") {
+			continue
+		}
+		poolName := strings.TrimSuffix(path.Base(p), ".yaml")
+		if poolName == "local-path" || ValidatePoolName(poolName) != nil {
+			continue
+		}
+		if isLegacyDrainingPoolYAML(poolName, raw) {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func (m *Manager) repairLegacyDrainingPoolsLocked(ctx context.Context) error {
+	if m.engine == nil {
+		return nil
+	}
+	files, err := m.engine.CurrentTreeFiles()
+	if err != nil {
+		return err
+	}
+	targets := legacyDrainingPoolPaths(files)
+	if len(targets) == 0 {
+		return nil
+	}
+	origByPath := make(map[string][]byte, len(targets))
+	for _, p := range targets {
+		origByPath[p] = append([]byte(nil), files[p]...)
+	}
+	var conflictErrs []error
+	_, rev, _, err := m.engine.CommitWithLeaseCheck(
+		ctx,
+		"system",
+		"127.0.0.1",
+		"system",
+		"",
+		"Migrate legacy draining storage pools out of storage/infra",
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
+		"",
+		nil,
+		nil,
+		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			conflictErrs = nil
+			ops := make([]gitengine.BundleOp, 0, len(targets)*2)
+			for _, p := range targets {
+				poolName := strings.TrimSuffix(path.Base(p), ".yaml")
+				curRaw, exists := cur[p]
+				if !exists {
+					continue
+				}
+				if !bytes.Equal(curRaw, origByPath[p]) {
+					conflictErrs = append(conflictErrs, fmt.Errorf("%w: legacy draining manifest %s changed concurrently", ErrPoolAlreadyExists, p))
+					continue
+				}
+				if !isLegacyDrainingPoolYAML(poolName, curRaw) {
+					conflictErrs = append(conflictErrs, fmt.Errorf("%w: legacy draining manifest %s is no longer draining", ErrPoolAlreadyExists, p))
+					continue
+				}
+				_, hasTomb := cur[TombstoneGitPath(poolName)]
+				drainRaw, hasDrain := cur[DrainingPoolGitPath(poolName)]
+				if !hasTomb && hasDrain && !equalLegacyDrainingPoolYAML(poolName, curRaw, drainRaw) {
+					conflictErrs = append(conflictErrs, fmt.Errorf("%w: legacy draining manifest %s conflicts with %s", ErrPoolAlreadyExists, p, DrainingPoolGitPath(poolName)))
+					continue
+				}
+				if m.fenceClient == nil {
+					conflictErrs = append(conflictErrs, fmt.Errorf("%w: Kubernetes fence client unavailable to verify prune protection for %q", ErrPoolQuiescenceUnsupported, poolName))
+					continue
+				}
+				liveExists, liveSC, liveErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
+				if liveErr != nil {
+					conflictErrs = append(conflictErrs, fmt.Errorf("verify live StorageClass %q before migrating legacy drain: %w", poolName, liveErr))
+					continue
+				}
+				if liveExists {
+					if liveSC == nil {
+						conflictErrs = append(conflictErrs, fmt.Errorf("%w: live StorageClass %q unavailable during legacy drain migration", ErrBackendNotReady, poolName))
+						continue
+					}
+					if liveSC.Default ||
+						liveSC.Annotations["storageclass.kubernetes.io/is-default-class"] == "true" ||
+						liveSC.Annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true" {
+						conflictErrs = append(conflictErrs, fmt.Errorf("%w: live StorageClass %q still marked default during legacy drain migration", ErrCannotDeleteDefaultPool, poolName))
+						continue
+					}
+					if _, protected := isFluxPruneDisabled(liveSC.Annotations); !protected {
+						conflictErrs = append(conflictErrs, fmt.Errorf("%w: live StorageClass %q lacks %s=disabled", ErrBackendNotReady, poolName, AnnotationFluxPrune))
+						continue
+					}
+				}
+				ops = append(ops, gitengine.BundleOp{Path: p, Delete: true})
+				if !hasTomb && !hasDrain {
+					ops = append(ops, gitengine.BundleOp{Path: DrainingPoolGitPath(poolName), Content: curRaw})
+				}
+			}
+			if len(ops) == 0 {
+				return nil, errNoDrainingRepairNeeded
+			}
+			return &gitengine.LeaseCommitResult{Ops: ops}, nil
+		},
+	)
+	if err != nil && !errors.Is(err, errNoDrainingRepairNeeded) {
+		conflictErrs = append(conflictErrs, err)
+		return errors.Join(conflictErrs...)
+	}
+	if m.postCommit != nil && rev != nil {
+		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
+	}
+	return errors.Join(conflictErrs...)
+}
+
 func (m *Manager) ReconcileOrphanPoolCreateFences(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -632,6 +752,9 @@ func (m *Manager) reconcileOrphanCreateFencesLocked(ctx context.Context) error {
 			continue
 		}
 		if _, tomb := files[TombstoneGitPath(f.PoolName)]; tomb {
+			continue
+		}
+		if _, drainingInGit := files[DrainingPoolGitPath(f.PoolName)]; drainingInGit {
 			continue
 		}
 		_, activeInGit := files[PoolGitPath(f.PoolName)]
@@ -696,6 +819,9 @@ func DefaultPoolFromFiles(files map[string][]byte, store *cache.Store) string {
 		}
 		var fallback string
 		for _, p := range pools {
+			if p.Draining {
+				continue
+			}
 			if fallback == "" || p.Name < fallback {
 				fallback = p.Name
 			}
@@ -737,6 +863,9 @@ func ValidatePoolInGitFiles(poolName string, files map[string][]byte) (bool, err
 	}
 	if _, tomb := files[TombstoneGitPath(trimmed)]; tomb {
 		return true, ErrPoolTombstoned
+	}
+	if _, draining := files[DrainingPoolGitPath(trimmed)]; draining {
+		return true, ErrPoolHasActivePVCs
 	}
 	if raw, ok := files[PoolGitPath(trimmed)]; ok {
 		parsed := parsePoolDoc(trimmed, raw)
@@ -1113,6 +1242,9 @@ func (m *Manager) CreateStoragePool(
 	if _, tomb := files[TombstoneGitPath(poolName)]; tomb {
 		return nil, fmt.Errorf("%w: pool name %q was permanently tombstoned", ErrPoolTombstoned, poolName)
 	}
+	if _, draining := files[DrainingPoolGitPath(poolName)]; draining {
+		return nil, fmt.Errorf("%w: pool %q already exists and is draining", ErrPoolAlreadyExists, poolName)
+	}
 	if _, exists := files[PoolGitPath(poolName)]; exists {
 		return nil, fmt.Errorf("%w: pool %q already exists", ErrPoolAlreadyExists, poolName)
 	}
@@ -1242,6 +1374,9 @@ func (m *Manager) CreateStoragePool(
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, ErrPoolTombstoned
 			}
+			if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+				return nil, ErrPoolAlreadyExists
+			}
 			if _, exists := cur[PoolGitPath(poolName)]; exists {
 				return nil, ErrPoolAlreadyExists
 			}
@@ -1335,6 +1470,9 @@ func (m *Manager) UpdateStoragePool(
 	if _, tomb := files[TombstoneGitPath(poolName)]; tomb {
 		return nil, fmt.Errorf("%w: pool %q is tombstoned", ErrPoolTombstoned, poolName)
 	}
+	if _, draining := files[DrainingPoolGitPath(poolName)]; draining {
+		return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
+	}
 	raw, exists := files[PoolGitPath(poolName)]
 	if !exists {
 		return nil, fmt.Errorf("%w: pool %q not found", ErrPoolNotFound, poolName)
@@ -1373,6 +1511,9 @@ func (m *Manager) UpdateStoragePool(
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, ErrPoolTombstoned
+			}
+			if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+				return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
 			}
 			curRaw, exists := cur[PoolGitPath(poolName)]
 			if !exists {
@@ -1467,6 +1608,9 @@ func (m *Manager) DeleteStoragePool(
 	if _, tomb := files[TombstoneGitPath(poolName)]; tomb {
 		return nil, fmt.Errorf("%w: pool %q already tombstoned", ErrPoolTombstoned, poolName)
 	}
+	if _, draining := files[DrainingPoolGitPath(poolName)]; draining {
+		return nil, fmt.Errorf("%w: pool %q is already draining", ErrPoolHasActivePVCs, poolName)
+	}
 	raw, exists := files[PoolGitPath(poolName)]
 	if !exists {
 		return nil, fmt.Errorf("%w: pool %q not found", ErrPoolNotFound, poolName)
@@ -1505,12 +1649,17 @@ func (m *Manager) DeleteStoragePool(
 		return nil, err
 	}
 
+	var drainRevID string
+	var committedDrainingSC []byte
 	if _, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", fmt.Sprintf("Drain storage pool %s", poolName),
 		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil,
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, fmt.Errorf("%w: pool %q already tombstoned", ErrPoolTombstoned, poolName)
+			}
+			if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+				return nil, fmt.Errorf("%w: pool %q is already draining", ErrPoolHasActivePVCs, poolName)
 			}
 			curRaw, exists := cur[PoolGitPath(poolName)]
 			if !exists {
@@ -1522,6 +1671,10 @@ func (m *Manager) DeleteStoragePool(
 			}
 			if curParsed.Draining {
 				return nil, fmt.Errorf("%w: pool %q is already draining", ErrPoolHasActivePVCs, poolName)
+			}
+			leaseLiveExists, leaseLiveSC, leaseLiveErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
+			if _, vErr := verifyLiveStorageClassForDelete(poolName, curParsed, leaseLiveExists, leaseLiveSC, leaseLiveErr, initialLiveSC.UID); vErr != nil {
+				return nil, vErr
 			}
 			for _, c := range parseAllClaimsFromFiles(cur) {
 				if c.PoolName == poolName {
@@ -1541,35 +1694,67 @@ func (m *Manager) DeleteStoragePool(
 				return nil, rErr
 			}
 			parsed = curParsed
+			committedDrainingSC = append([]byte(nil), drainingSC...)
+			// WHY: Flux kustomize-controller v1.5.1 WaitForSet hangs on classStage when ssa:Ignore meets a deleted StorageClass, so draining manifests live outside ./storage/infra.
 			return &gitengine.LeaseCommitResult{
-				Ops: []gitengine.BundleOp{{Path: PoolGitPath(poolName), Content: drainingSC}},
+				Ops: []gitengine.BundleOp{
+					{Path: PoolGitPath(poolName), Delete: true},
+					{Path: DrainingPoolGitPath(poolName), Content: drainingSC},
+				},
 			}, nil
 		},
 	); err != nil {
 		return nil, err
-	} else if m.postCommit != nil && rev != nil {
-		m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
+	} else if rev != nil {
+		drainRevID = rev.Id
+		if m.postCommit != nil {
+			m.postCommit(ctx, rev.Id, []string{StorageInfraPrefix})
+		}
 	}
 	if m.trace != nil {
 		m.trace.OnBeginDrainPool(poolName)
 	}
 
+	var tombFenceRef PoolFenceRef
+	abortAndWrap := func(origErr error) error {
+		abortErr := m.abortDrainPoolLocked(actor, sourceIP, poolName, committedDrainingSC, tombFenceRef)
+		if abortErr == nil {
+			return origErr
+		}
+		if errors.Is(origErr, ErrPoolAlreadyExists) && errors.Is(abortErr, ErrPoolAlreadyExists) {
+			return origErr
+		}
+		return errors.Join(origErr, abortErr)
+	}
+
 	cb := m.quiescenceCallbacks(poolName)
-	tombFenceRef, err := activateAndVerifyPoolFenceWithBaseline(ctx, m.fenceClient, baseline, poolName, m.pollTimeout, true, m.instanceID, cb)
+	tombFenceRef, err = activateAndVerifyPoolFenceWithBaseline(ctx, m.fenceClient, baseline, poolName, m.pollTimeout, true, m.instanceID, cb)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
+	}
+	if mgr, ok := m.fenceClient.(HelmReleaseUninstallManager); ok {
+		if err := m.waitForDrainPoolFluxConvergenceLocked(ctx, mgr, poolName, drainRevID, committedDrainingSC); err != nil {
+			return nil, abortAndWrap(err)
+		}
+		if tombFenceRef.HasPolicyUID() {
+			if err := m.fenceClient.VerifyPoolFence(ctx, poolName, tombFenceRef); err != nil {
+				return nil, abortAndWrap(fmt.Errorf("%w: fence lost while waiting for Flux convergence (%v)", ErrAPIServerFencePropagation, err))
+			}
+		}
 	}
 
 	preDeleteExists, curLiveSC, preDeleteErr := m.fenceClient.LiveStorageClassExists(ctx, poolName)
 	verifiedLiveSC, err := verifyLiveStorageClassForDelete(poolName, parsed, preDeleteExists, curLiveSC, preDeleteErr, initialLiveSC.UID)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
+	}
+	if curFiles, fErr := m.engine.CurrentTreeFiles(); fErr != nil {
+		return nil, abortAndWrap(fErr)
+	} else if cErr := checkDrainPathsUnchanged(poolName, curFiles, committedDrainingSC); cErr != nil {
+		return nil, abortAndWrap(cErr)
 	}
 	if err := m.fenceClient.DeleteLiveStorageClass(ctx, poolName, verifiedLiveSC.UID, verifiedLiveSC.ResourceVersion); err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
 	}
 	if m.trace != nil {
 		m.trace.OnFenceLiveSC(poolName)
@@ -1577,12 +1762,10 @@ func (m *Manager) DeleteStoragePool(
 
 	pvcs, err = m.fenceClient.UncachedListPVCs(ctx)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
 	}
 	if countPVCsForPool(pvcs, poolName) > 0 {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, fmt.Errorf("%w: external PVC admitted before fence quiescence on %q", ErrPoolHasActivePVCs, poolName)
+		return nil, abortAndWrap(fmt.Errorf("%w: external PVC admitted before fence quiescence on %q", ErrPoolHasActivePVCs, poolName))
 	}
 	if m.trace != nil {
 		m.trace.OnVerifyZeroPVCsForDelete(poolName)
@@ -1590,8 +1773,7 @@ func (m *Manager) DeleteStoragePool(
 
 	tombYAML, err := RenderTombstoneYAML(poolName)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
 	}
 	delSummary := fmt.Sprintf("Delete storage pool %s and record permanent tombstone", poolName)
 	ev, rev, _, err := m.engine.CommitWithLeaseCheck(
@@ -1601,9 +1783,15 @@ func (m *Manager) DeleteStoragePool(
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, ErrPoolTombstoned
 			}
-			curRaw, exists := cur[PoolGitPath(poolName)]
-			if !exists {
+			if _, activeExists := cur[PoolGitPath(poolName)]; activeExists {
+				return nil, fmt.Errorf("%w: active pool manifest %s reappeared during delete of %q", ErrPoolAlreadyExists, PoolGitPath(poolName), poolName)
+			}
+			curRaw, drainingExists := cur[DrainingPoolGitPath(poolName)]
+			if !drainingExists {
 				return nil, ErrPoolNotFound
+			}
+			if len(committedDrainingSC) == 0 || !bytes.Equal(curRaw, committedDrainingSC) {
+				return nil, fmt.Errorf("%w: draining manifest for pool %q changed concurrently during delete", ErrPoolAlreadyExists, poolName)
 			}
 			curParsed := parsePoolDoc(poolName, curRaw)
 			if curParsed.DefaultPool {
@@ -1629,7 +1817,7 @@ func (m *Manager) DeleteStoragePool(
 			}
 			return &gitengine.LeaseCommitResult{
 				Ops: []gitengine.BundleOp{
-					{Path: PoolGitPath(poolName), Delete: true},
+					{Path: DrainingPoolGitPath(poolName), Delete: true},
 					{Path: TombstoneGitPath(poolName), Content: tombYAML},
 				},
 				Actions: []*arkv1.ActionItem{{
@@ -1642,8 +1830,7 @@ func (m *Manager) DeleteStoragePool(
 		},
 	)
 	if err != nil {
-		m.abortDrainPoolLocked(actor, sourceIP, poolName, parsed, tombFenceRef)
-		return nil, err
+		return nil, abortAndWrap(err)
 	}
 	if parsed.BackendID == "democratic-csi" {
 		if secName := parsed.Parameters["existingConfigSecret"]; secName != "" {
@@ -1754,6 +1941,9 @@ func (m *Manager) SetDefaultStoragePool(
 			demotedNames = nil
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, fmt.Errorf("%w: pool %q is tombstoned", ErrPoolTombstoned, poolName)
+			}
+			if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+				return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
 			}
 			raw, exists := cur[PoolGitPath(poolName)]
 			if !exists {
@@ -1960,6 +2150,9 @@ func (m *Manager) validateProvisionPoolInTreeLocked(
 	if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 		return false, parsedPoolDoc{}, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
 	}
+	if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+		return true, parsedPoolDoc{}, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
+	}
 	claims := parseAllClaimsFromFiles(cur)
 	if _, already := claims[claimKey]; already {
 		return false, parsedPoolDoc{}, fmt.Errorf("%w: disk already claimed", ErrDiskAlreadyClaimed)
@@ -2039,6 +2232,9 @@ func (m *Manager) ProvisionNodeDisk(
 	}
 	if _, tomb := files[TombstoneGitPath(poolName)]; tomb {
 		return nil, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
+	}
+	if _, draining := files[DrainingPoolGitPath(poolName)]; draining {
+		return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
 	}
 	claims := parseAllClaimsFromFiles(files)
 	claimKey := nodeName + "::" + strings.TrimSpace(req.StableId)
@@ -2218,6 +2414,9 @@ func (m *Manager) ProvisionNodeDisk(
 					demotedNames = nil
 					if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 						return nil, fmt.Errorf("%w: pool %q is permanently tombstoned", ErrPoolTombstoned, poolName)
+					}
+					if _, draining := cur[DrainingPoolGitPath(poolName)]; draining {
+						return nil, fmt.Errorf("%w: pool %q is draining", ErrPoolHasActivePVCs, poolName)
 					}
 					var ops []gitengine.BundleOp
 					if req.Target == arkv1.HciProvisionTarget_HCI_PROVISION_TARGET_LONGHORN {
@@ -2548,46 +2747,135 @@ func (m *Manager) releaseCreateFenceIfLiveSCReadyLocked(ctx context.Context, poo
 	}
 }
 
-func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, _ parsedPoolDoc, fenceRef PoolFenceRef) {
-	if m.fenceClient != nil && fenceRef.HasPolicyUID() {
-		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceRef)
+func checkDrainPathsUnchanged(poolName string, cur map[string][]byte, expectedDrainingSC []byte) error {
+	if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
+		return fmt.Errorf("%w: pool %q already tombstoned", ErrPoolTombstoned, poolName)
 	}
+	if _, activeExists := cur[PoolGitPath(poolName)]; activeExists {
+		return fmt.Errorf("%w: active pool manifest %s reappeared during drain of %q", ErrPoolAlreadyExists, PoolGitPath(poolName), poolName)
+	}
+	curRaw, drainingExists := cur[DrainingPoolGitPath(poolName)]
+	if !drainingExists || len(expectedDrainingSC) == 0 || !bytes.Equal(curRaw, expectedDrainingSC) {
+		return fmt.Errorf("%w: draining manifest for pool %q changed concurrently during drain", ErrPoolAlreadyExists, poolName)
+	}
+	return nil
+}
+
+func (m *Manager) waitForDrainPoolFluxConvergenceLocked(
+	ctx context.Context,
+	mgr HelmReleaseUninstallManager,
+	poolName, drainRevID string,
+	expectedDrainingSC []byte,
+) error {
+	if m.engine == nil {
+		return fmt.Errorf("%w: git engine unavailable to verify drain convergence for %q", ErrAPIServerFencePropagation, poolName)
+	}
+	timeout := m.pollTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	pollInterval := 100 * time.Millisecond
+	if timeout < 500*time.Millisecond {
+		pollInterval = 10 * time.Millisecond
+	}
+	poolPath := PoolGitPath(poolName)
+	deadline := time.Now().Add(timeout)
+	lastNotify := time.Now()
+	lastReason := "ark-storage-infra convergence not yet observed"
+
+	for {
+		if cur, cErr := m.engine.CurrentTreeFiles(); cErr == nil {
+			if conflictErr := checkDrainPathsUnchanged(poolName, cur, expectedDrainingSC); conflictErr != nil {
+				return conflictErr
+			}
+		}
+		conv, rErr := mgr.ReadFluxStorageInfraConvergence(ctx)
+		if rErr != nil {
+			lastReason = fmt.Sprintf("read flux convergence: %v", rErr)
+		} else if conv == nil || !conv.Ready || conv.Suspended || conv.Generation <= 0 || conv.ObservedGeneration != conv.Generation || conv.GitRevisionSHA == "" || conv.AppliedRevisionSHA == "" {
+			lastReason = "ark-storage-infra not ready or stale generation"
+		} else {
+			pathConv, gErr := m.engine.IsPathDeletedAndConverged(poolPath, conv.GitRevisionSHA, conv.AppliedRevisionSHA, conv.AttemptedRevisionSHA)
+			if gErr != nil {
+				lastReason = fmt.Sprintf("check path deletion convergence: %v", gErr)
+			} else if pathConv.Converged && pathConv.DeletedInGit {
+				return nil
+			} else {
+				lastReason = fmt.Sprintf("applied=%s attempted=%s still precedes deletion of %s", conv.AppliedRevisionSHA, conv.AttemptedRevisionSHA, poolPath)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: wait for ark-storage-infra to converge drain of %q: %s", ErrAPIServerFencePropagation, poolName, lastReason)
+		}
+		if m.postCommit != nil && drainRevID != "" && time.Since(lastNotify) >= 2*time.Second {
+			m.postCommit(ctx, drainRevID, []string{StorageInfraPrefix})
+			lastNotify = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: wait for ark-storage-infra drain convergence canceled for %q: %v", ErrAPIServerFencePropagation, poolName, ctx.Err())
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (m *Manager) abortDrainPoolLocked(actor, sourceIP, poolName string, expectedDrainingSC []byte, fenceRef PoolFenceRef) error {
+	var rev *arkv1.RevisionRef
+	var err error
+	restored := false
 	if m.engine != nil {
-		_, rev, _, _ := m.engine.CommitWithLeaseCheck(
+		_, rev, _, err = m.engine.CommitWithLeaseCheck(
 			context.Background(), actor, sourceIP, "system", "",
 			fmt.Sprintf("Abort drain and restore pool %s", poolName),
 			arkv1.ActivityStatus_ACTIVITY_STATUS_DEGRADED, "drain aborted fail-closed", nil, nil,
 			func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 				if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
-					return &gitengine.LeaseCommitResult{}, nil
+					return nil, errAbortDrainNoOp
 				}
-				curRaw, ok := cur[PoolGitPath(poolName)]
-				if !ok {
-					return &gitengine.LeaseCommitResult{}, nil
+				if _, activeExists := cur[PoolGitPath(poolName)]; activeExists {
+					return nil, fmt.Errorf("%w: active pool manifest %s reappeared while aborting drain of %q", ErrPoolAlreadyExists, PoolGitPath(poolName), poolName)
+				}
+				curRaw, drainingExists := cur[DrainingPoolGitPath(poolName)]
+				if !drainingExists || len(expectedDrainingSC) == 0 || !bytes.Equal(curRaw, expectedDrainingSC) {
+					return nil, fmt.Errorf("%w: draining manifest for pool %q changed concurrently while aborting drain", ErrPoolAlreadyExists, poolName)
 				}
 				curParsed := parsePoolDoc(poolName, curRaw)
 				if !curParsed.Draining {
-					return &gitengine.LeaseCommitResult{}, nil
+					return nil, fmt.Errorf("%w: draining manifest for pool %q is no longer draining while aborting drain", ErrPoolAlreadyExists, poolName)
 				}
-				restoredSC, err := RenderStorageClassYAML(
+				restoredSC, rErr := RenderStorageClassYAML(
 					curParsed.Name, curParsed.Provisioner, curParsed.BackendID, curParsed.ReclaimPolicy, curParsed.BindingMode,
 					false, false, curParsed.Parameters, curParsed.MountOptions,
 				)
-				if err != nil {
-					return nil, err
+				if rErr != nil {
+					return nil, rErr
 				}
 				return &gitengine.LeaseCommitResult{
-					Ops: []gitengine.BundleOp{{Path: PoolGitPath(poolName), Content: restoredSC}},
+					Ops: []gitengine.BundleOp{
+						{Path: PoolGitPath(poolName), Content: restoredSC},
+						{Path: DrainingPoolGitPath(poolName), Delete: true},
+					},
 				}, nil
 			},
 		)
-		if m.postCommit != nil && rev != nil {
-			m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
+		restored = err == nil && rev != nil
+	}
+	if !restored {
+		if err != nil && !errors.Is(err, errAbortDrainNoOp) {
+			return err
 		}
+		return nil
+	}
+	if m.fenceClient != nil && fenceRef.HasPolicyUID() {
+		_ = m.fenceClient.DeletePoolFenceIfUID(context.Background(), poolName, fenceRef)
+	}
+	if m.postCommit != nil && rev != nil {
+		m.postCommit(context.Background(), rev.Id, []string{StorageInfraPrefix})
 	}
 	if m.trace != nil {
 		m.trace.OnAbortDrainPool(poolName)
 	}
+	return nil
 }
 
 type diskIdentityBaseline struct {
@@ -2912,11 +3200,27 @@ func (c *HTTPMTLSProbeClient) ProbeNodeDisks(ctx context.Context, _ string, ep V
 func parseAllPoolsFromFiles(files map[string][]byte) map[string]parsedPoolDoc {
 	out := make(map[string]parsedPoolDoc)
 	for p, raw := range files {
-		if !strings.HasPrefix(p, "storage/infra/pools/") || !strings.HasSuffix(p, ".yaml") {
+		if path.Dir(p) != "storage/infra/pools" || !strings.HasSuffix(p, ".yaml") {
 			continue
 		}
 		name := strings.TrimSuffix(path.Base(p), ".yaml")
+		if ValidatePoolName(name) != nil {
+			continue
+		}
 		out[name] = parsePoolDoc(name, raw)
+	}
+	for p, raw := range files {
+		if path.Dir(p) != "storage/draining" || !strings.HasSuffix(p, ".yaml") {
+			continue
+		}
+		name := strings.TrimSuffix(path.Base(p), ".yaml")
+		if ValidatePoolName(name) != nil {
+			continue
+		}
+		doc := parsePoolDoc(name, raw)
+		doc.Draining = true
+		doc.DefaultPool = false
+		out[name] = doc
 	}
 	return out
 }
@@ -3143,7 +3447,7 @@ func buildDemoteDefaultPoolOps(files map[string][]byte, keepPool string) ([]gite
 	var ops []gitengine.BundleOp
 	var demotedNames []string
 	for _, p := range parseAllPoolsFromFiles(files) {
-		if p.Name == keepPool || !p.DefaultPool {
+		if p.Name == keepPool || !p.DefaultPool || p.Draining {
 			continue
 		}
 		scBytes, err := RenderStorageClassYAML(
@@ -3259,6 +3563,14 @@ func (m *Manager) findPVCClaimingBackend(
 				continue
 			}
 		}
+		if raw, exists := files[DrainingPoolGitPath(scName)]; exists {
+			if gitBackend, gitProv, ok := parseAuthoritativeGitPool(raw); ok {
+				if gitBackend == spec.ID || backendMatchesProvisioner(spec, gitProv) {
+					return pvc, nil
+				}
+				continue
+			}
+		}
 		if m.fenceClient == nil {
 			return nil, fmt.Errorf("verify live StorageClass %q for PVC %s/%s: cluster client unavailable", scName, pvc.Namespace, pvc.Name)
 		}
@@ -3314,6 +3626,9 @@ func verifyLiveStorageClassForDelete(
 	}
 	if liveSC.Labels[LabelManagedByArk] != "true" {
 		return nil, fmt.Errorf("%w: live StorageClass %q is not managed by ark", ErrBackendNotReady, poolName)
+	}
+	if _, protected := isFluxPruneDisabled(liveSC.Annotations); !protected {
+		return nil, fmt.Errorf("%w: live StorageClass %q lacks %s=disabled", ErrBackendNotReady, poolName, AnnotationFluxPrune)
 	}
 	if parsed.Provisioner != "" && liveSC.Provisioner != parsed.Provisioner {
 		return nil, fmt.Errorf("%w: live StorageClass %q provisioner mismatch (%q != %q)", ErrBackendNotReady, poolName, liveSC.Provisioner, parsed.Provisioner)

@@ -546,7 +546,7 @@ func TestStorageAdminErrorCodesAndExplicitPoolResolution(t *testing.T) {
 		ResourceVersion: "1",
 		Provisioner:     "nfs.csi.k8s.io",
 		Labels:          map[string]string{storageadmin.LabelManagedByArk: "true"},
-		Annotations:     map[string]string{storageadmin.AnnotationStorageBackend: "csi-driver-nfs"},
+		Annotations:     map[string]string{storageadmin.AnnotationStorageBackend: "csi-driver-nfs", storageadmin.AnnotationFluxPrune: "disabled"},
 	}
 	fence.mu.Unlock()
 	store.UpsertStoragePool(&arkv1.StoragePool{
@@ -824,7 +824,7 @@ func TestWatchStorageBackendsDemotesPreviousDefaultPool(t *testing.T) {
 		ResourceVersion: "1",
 		Provisioner:     "nfs.csi.k8s.io",
 		Labels:          map[string]string{storageadmin.LabelManagedByArk: "true"},
-		Annotations:     map[string]string{storageadmin.AnnotationStorageBackend: "csi-driver-nfs"},
+		Annotations:     map[string]string{storageadmin.AnnotationStorageBackend: "csi-driver-nfs", storageadmin.AnnotationFluxPrune: "disabled"},
 	}
 	fence.mu.Unlock()
 	if _, err := adminCli.CreateStoragePool(ctx, connect.NewRequest(&arkv1.CreateStoragePoolRequest{
