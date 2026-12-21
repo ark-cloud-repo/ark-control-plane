@@ -2659,9 +2659,11 @@ func (s *services) applyOpToStore(op *arkv1.TransactionOperation, rev *arkv1.Rev
 			}
 		}
 		if op.Action == arkv1.OperationAction_OPERATION_ACTION_DELETE {
-			if ok {
-				s.store.DeleteWorkload(existing.Id)
+			existingID := ""
+			if ok && existing != nil {
+				existingID = existing.Id
 			}
+			s.store.MarkWorkloadDeleting(tenant, op.TargetName, existingID)
 			return
 		}
 		if s.engine != nil && rev != nil && strings.TrimSpace(rev.Id) != "" {
