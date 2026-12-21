@@ -970,6 +970,9 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	if u == nil || u.GetDeletionTimestamp() != nil {
 		return
 	}
+	if s.store != nil && s.store.IsWorkloadDeleting(resourceTenant(u), u.GetName(), u.GetCreationTimestamp().Time) {
+		return
+	}
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	statusStr, _, _ := unstructured.NestedString(u.Object, "status", "printableStatus")
@@ -1091,7 +1094,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	s.mu.Unlock()
 
 	preserveWorkloadFields(s.store, w, preserveExistingSpec, prevIsSynthesized)
-	s.store.UpsertWorkload(w)
+	s.store.UpsertWorkloadFromInformer(w, 0, u.GetCreationTimestamp().Time)
 
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
@@ -1320,7 +1323,7 @@ func (s *ClusterSyncer) onPodUpsert(u *unstructured.Unstructured) {
 		w.Spec.MemoryMib = observedMemMiB
 	}
 	if s.store != nil {
-		s.store.UpsertWorkloadWithMilliCPU(w, milliCPU)
+		s.store.UpsertWorkloadFromInformer(w, milliCPU, u.GetCreationTimestamp().Time)
 	}
 	s.recordCSIPodUpsert(u)
 	s.recordPluginPodUpsert(u)
@@ -1419,6 +1422,10 @@ func (s *ClusterSyncer) onVMDelete(u *unstructured.Unstructured) {
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	s.store.DeleteWorkload(id)
+	s.store.ClearWorkloadDeleting(tenant, u.GetName())
+	if id != "" && id != u.GetName() {
+		s.store.ClearWorkloadDeleting(tenant, id)
+	}
 
 	s.mu.Lock()
 	rt := s.ensureVMRuntimeLocked(tenant, u.GetName())
@@ -1466,6 +1473,12 @@ func (s *ClusterSyncer) onPodDelete(u *unstructured.Unstructured) {
 	s.recordCSIPodDelete(u)
 	s.recordPluginPodDelete(u)
 	s.onWorkloadDeleteKind(u, arkv1.ResourceKind_RESOURCE_KIND_POD)
+	tenant := resourceTenant(u)
+	id := resourceID(u)
+	s.store.ClearWorkloadDeleting(tenant, u.GetName())
+	if id != "" && id != u.GetName() {
+		s.store.ClearWorkloadDeleting(tenant, id)
+	}
 }
 
 func (s *ClusterSyncer) onWorkloadDeleteKind(u *unstructured.Unstructured, kind arkv1.ResourceKind) {

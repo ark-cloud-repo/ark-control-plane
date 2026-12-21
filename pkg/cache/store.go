@@ -31,6 +31,7 @@ type Store struct {
 	workloads          map[string]*arkv1.Workload
 	workloadMilliCPU   map[string]int64
 	workloadRuntimeIPs map[string]map[string]string
+	deletingWorkloads  map[string]time.Time
 	vpcs               map[string]*arkv1.Vpc
 	arkManagedVpcs     map[string]bool
 	subnets            map[string]*arkv1.Subnet
@@ -96,6 +97,7 @@ func NewStore(singleNode bool) *Store {
 		workloads:          make(map[string]*arkv1.Workload),
 		workloadMilliCPU:   make(map[string]int64),
 		workloadRuntimeIPs: make(map[string]map[string]string),
+		deletingWorkloads:  make(map[string]time.Time),
 		vpcs:               make(map[string]*arkv1.Vpc),
 		arkManagedVpcs:     make(map[string]bool),
 		subnets:            make(map[string]*arkv1.Subnet),
@@ -574,14 +576,109 @@ func (s *Store) SynthesizeWorkloadNICsIfUncommitted(tenant, name, nodeName strin
 	return true
 }
 
+func workloadDeleteKey(tenant, name string) string {
+	t := strings.ToLower(strings.TrimSpace(tenant))
+	if t == "" {
+		t = DefaultTenant
+	}
+	return t + "/" + strings.ToLower(strings.TrimSpace(name))
+}
+
+func (s *Store) isWorkloadDeletingLocked(tenant, name string, createdAt time.Time) bool {
+	if strings.TrimSpace(name) == "" || len(s.deletingWorkloads) == 0 {
+		return false
+	}
+	key := workloadDeleteKey(tenant, name)
+	deletedAt, exists := s.deletingWorkloads[key]
+	if !exists {
+		return false
+	}
+	if !createdAt.IsZero() && createdAt.After(deletedAt) {
+		delete(s.deletingWorkloads, key)
+		return false
+	}
+	return true
+}
+
+func (s *Store) IsWorkloadDeleting(tenant, name string, createdAt time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isWorkloadDeletingLocked(tenant, name, createdAt)
+}
+
+func (s *Store) ClearWorkloadDeleting(tenant, name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.deletingWorkloads, workloadDeleteKey(tenant, name))
+	s.mu.Unlock()
+}
+
+func (s *Store) MarkWorkloadDeleting(tenant, name, id string) bool {
+	now := time.Now().UTC()
+	var removed *arkv1.Workload
+	ok := false
+	s.mu.Lock()
+	if s.deletingWorkloads == nil {
+		s.deletingWorkloads = make(map[string]time.Time)
+	}
+	if strings.TrimSpace(name) != "" {
+		s.deletingWorkloads[workloadDeleteKey(tenant, name)] = now
+	}
+	if strings.TrimSpace(id) != "" && id != name {
+		s.deletingWorkloads[workloadDeleteKey(tenant, id)] = now
+	}
+	if strings.TrimSpace(id) != "" {
+		if w, exists := s.workloads[id]; exists {
+			removed = w
+			ok = true
+			delete(s.workloads, id)
+			delete(s.workloadMilliCPU, id)
+			delete(s.workloadRuntimeIPs, id)
+			s.recomputeSubnetCountsLocked()
+			s.recomputeNodeCountsLocked()
+		}
+	}
+	s.mu.Unlock()
+	if ok {
+		s.PublishWorkload(arkv1.WatchEventType_WATCH_EVENT_TYPE_DELETE, nil, removed.Id)
+		if removed.Relations != nil {
+			s.PublishTopology(removed.TenantId, removed.Relations.VpcId)
+		}
+	}
+	return ok
+}
+
 func (s *Store) UpsertWorkload(w *arkv1.Workload) {
 	s.UpsertWorkloadWithMilliCPU(w, 0)
 }
 
 func (s *Store) UpsertWorkloadWithMilliCPU(w *arkv1.Workload, milliCPU int64) {
+	s.upsertWorkloadInternal(w, milliCPU, time.Time{}, true)
+}
+
+func (s *Store) UpsertWorkloadFromInformer(w *arkv1.Workload, milliCPU int64, createdAt time.Time) bool {
+	return s.upsertWorkloadInternal(w, milliCPU, createdAt, false)
+}
+
+func (s *Store) upsertWorkloadInternal(w *arkv1.Workload, milliCPU int64, createdAt time.Time, clearDeleting bool) bool {
+	if w == nil {
+		return false
+	}
 	clone := proto.Clone(w).(*arkv1.Workload)
 	var prevVpcID string
 	s.mu.Lock()
+	if clearDeleting {
+		delete(s.deletingWorkloads, workloadDeleteKey(clone.TenantId, clone.Name))
+		if clone.Id != "" && clone.Id != clone.Name {
+			delete(s.deletingWorkloads, workloadDeleteKey(clone.TenantId, clone.Id))
+		}
+	} else if s.isWorkloadDeletingLocked(clone.TenantId, clone.Name, createdAt) ||
+		(clone.Id != "" && s.isWorkloadDeletingLocked(clone.TenantId, clone.Id, createdAt)) {
+		s.mu.Unlock()
+		return false
+	}
 	if prev, ok := s.workloads[clone.Id]; ok && prev != nil && prev.Relations != nil {
 		prevVpcID = prev.Relations.VpcId
 	}
@@ -607,6 +704,7 @@ func (s *Store) UpsertWorkloadWithMilliCPU(w *arkv1.Workload, milliCPU int64) {
 	if prevVpcID != "" && prevVpcID != curVpcID {
 		s.PublishTopology(clone.TenantId, prevVpcID)
 	}
+	return true
 }
 
 func (s *Store) WorkloadCPUMilli(w *arkv1.Workload) int64 {
@@ -2345,6 +2443,15 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 
 	s.mu.Lock()
 	s.workloads = newWorkloads
+	for _, w := range newWorkloads {
+		if w == nil {
+			continue
+		}
+		delete(s.deletingWorkloads, workloadDeleteKey(w.TenantId, w.Name))
+		if w.Id != "" && w.Id != w.Name {
+			delete(s.deletingWorkloads, workloadDeleteKey(w.TenantId, w.Id))
+		}
+	}
 	for id := range s.workloadRuntimeIPs {
 		if _, exists := newWorkloads[id]; !exists {
 			delete(s.workloadRuntimeIPs, id)

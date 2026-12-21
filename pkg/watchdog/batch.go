@@ -1273,7 +1273,7 @@ func (b *BatchWatchdog) hasPriorActiveBatchForMemberLocked(st *RuntimeBatchState
 		if other == nil || other == st || other.CommitSeq >= st.CommitSeq {
 			continue
 		}
-		if other.Phase != "Monitoring" && other.Phase != "Degraded" {
+		if other.Phase != "Monitoring" && other.Phase != "Degraded" && other.Phase != "Restoring" && other.Phase != "RollbackConflict" {
 			continue
 		}
 		for _, om := range other.Record.Members {
@@ -1323,7 +1323,7 @@ func (b *BatchWatchdog) markSupersededPriorMembersForMemberLocked(settled *Runti
 		if other == nil || other == settled || other.CommitSeq >= settled.CommitSeq {
 			continue
 		}
-		if other.Phase != "Monitoring" && other.Phase != "Degraded" {
+		if other.Phase != "Monitoring" && other.Phase != "Degraded" && other.Phase != "Restoring" && other.Phase != "RollbackConflict" {
 			continue
 		}
 		changed := false
@@ -1692,6 +1692,30 @@ func (b *BatchWatchdog) isIPHeldByActiveBatchLocked(needle string) bool {
 	return false
 }
 
+func (b *BatchWatchdog) hasNewerActiveDeleteForMemberLocked(st *RuntimeBatchState, m BatchMember) bool {
+	if st == nil || m.Superseded {
+		return false
+	}
+	targetTenant := adapters.NormalizeTenant(m.TenantID)
+	for _, other := range b.runtime {
+		if other == nil || other == st || other.CommitSeq <= st.CommitSeq {
+			continue
+		}
+		if other.Phase != "Monitoring" && other.Phase != "Degraded" {
+			continue
+		}
+		for _, om := range other.Record.Members {
+			if om.Superseded || om.Action != arkv1.OperationAction_OPERATION_ACTION_DELETE {
+				continue
+			}
+			if om.Kind == m.Kind && om.Name == m.Name && adapters.NormalizeTenant(om.TenantID) == targetTenant {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *BatchWatchdog) OnWorkloadObserved(ctx context.Context, obs WorkloadObservation) {
 	type cutoverAction struct {
 		batchID   string
@@ -1722,6 +1746,9 @@ func (b *BatchWatchdog) OnWorkloadObserved(ctx context.Context, obs WorkloadObse
 					continue
 				}
 				if obs.Status == arkv1.WorkloadStatus_WORKLOAD_STATUS_DEGRADED {
+					if b.hasNewerActiveDeleteForMemberLocked(st, m) {
+						continue
+					}
 					if isFatalWorkloadStatus(obs.StatusDetail) {
 						fatalIDs = append(fatalIDs, batchID)
 					} else if st.Phase == "Monitoring" {
