@@ -629,6 +629,9 @@ func main() {
 	if rehErr := pluginMgr.RehydrateFromGitAndCluster(bootCtx); rehErr != nil {
 		log.Printf("rehydrate plugins: %v", rehErr)
 	}
+	if *mode == "kubernetes" && syncer != nil {
+		syncer.ReconcilePluginRuntime()
+	}
 	if recErr := pluginMgr.ReconcileDisabledPluginHelmReleases(bootCtx); recErr != nil {
 		log.Printf("reconcile disabled plugin helm releases: %v", recErr)
 	}

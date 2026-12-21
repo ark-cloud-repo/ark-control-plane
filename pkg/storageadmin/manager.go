@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1387,7 +1386,11 @@ func (m *Manager) CreateStoragePool(
 			}
 			ops := make([]gitengine.BundleOp, 0, 4)
 			if len(localPathMap) > 0 {
-				lpBytes, err := RenderLocalPathConfigYAMLPreserving(localPathMap, cur[LocalPathConfigGitPath])
+				mergedEntries, err := MergeLocalPathEntries(parseLocalPathMapFromYAML(cur[LocalPathConfigGitPath]), localPathMap)
+				if err != nil {
+					return nil, err
+				}
+				lpBytes, err := RenderLocalPathConfigYAMLPreserving(mergedEntries, cur[LocalPathConfigGitPath])
 				if err != nil {
 					return nil, err
 				}
@@ -3294,33 +3297,7 @@ func isBackendEnabledInFiles(files map[string][]byte, id string) bool {
 }
 
 func parseLocalPathMapFromFiles(files map[string][]byte) []*arkv1.LocalPathNodeEntry {
-	raw, ok := files[LocalPathConfigGitPath]
-	if !ok {
-		return nil
-	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil
-	}
-	data, _ := doc["data"].(map[string]any)
-	cfgJSON, _ := data["config.json"].(string)
-	if strings.TrimSpace(cfgJSON) == "" {
-		return nil
-	}
-	var parsed struct {
-		NodePathMap []struct {
-			Node  string   `json:"node"`
-			Paths []string `json:"paths"`
-		} `json:"nodePathMap"`
-	}
-	if err := json.Unmarshal([]byte(cfgJSON), &parsed); err != nil {
-		return nil
-	}
-	out := make([]*arkv1.LocalPathNodeEntry, 0, len(parsed.NodePathMap))
-	for _, entry := range parsed.NodePathMap {
-		out = append(out, &arkv1.LocalPathNodeEntry{Node: entry.Node, Paths: entry.Paths})
-	}
-	return out
+	return parseLocalPathMapFromYAML(files[LocalPathConfigGitPath])
 }
 
 func parseAllClaimsFromFiles(files map[string][]byte) map[string]parsedClaimDoc {

@@ -130,12 +130,16 @@ func pluginIDFromPod(u *unstructured.Unstructured) string {
 }
 
 func (s *ClusterSyncer) recordPluginPodUpsert(u *unstructured.Unstructured) {
+	if u != nil && u.GetDeletionTimestamp() != nil {
+		s.recordPluginPodDelete(u)
+		return
+	}
 	pluginID := pluginIDFromPod(u)
 	if pluginID == "" {
 		return
 	}
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
-	ready := u.GetDeletionTimestamp() == nil && phase == "Running" && isPodConditionReady(u)
+	ready := phase == "Running" && isPodConditionReady(u)
 	s.mu.Lock()
 	if s.pluginPodsByID == nil {
 		s.pluginPodsByID = make(map[string]map[string]bool)
@@ -294,6 +298,35 @@ func (s *ClusterSyncer) onArkFunctionUpsert(u *unstructured.Unstructured) {
 		return
 	}
 	obs.OnArkFunctionUpsert(arkFunctionFromUnstructured(u))
+}
+
+func (s *ClusterSyncer) ReconcilePluginRuntime() {
+	s.mu.Lock()
+	secretStore := s.pluginSecretStore
+	podStore := s.podStore
+	helmStore := s.helmStore
+	s.mu.Unlock()
+	if secretStore != nil {
+		for _, obj := range secretStore.List() {
+			if u := toUnstructured(obj); u != nil && u.GetNamespace() == "ark-plugins" {
+				s.onPluginSecretUpsert(u)
+			}
+		}
+	}
+	if podStore != nil {
+		for _, obj := range podStore.List() {
+			if u := toUnstructured(obj); u != nil && u.GetNamespace() == "ark-plugins" && u.GetDeletionTimestamp() == nil {
+				s.recordPluginPodUpsert(u)
+			}
+		}
+	}
+	if helmStore != nil {
+		for _, obj := range helmStore.List() {
+			if u := toUnstructured(obj); u != nil && u.GetNamespace() == "ark-plugins" {
+				s.recordPluginHelmReleaseUpsert(u)
+			}
+		}
+	}
 }
 
 func (s *ClusterSyncer) onArkFunctionDelete(u *unstructured.Unstructured) {
