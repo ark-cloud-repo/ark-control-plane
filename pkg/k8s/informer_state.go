@@ -28,6 +28,7 @@ type vmiRuntimeMeta struct {
 	vcpu         uint32
 	creationTime time.Time
 	liveIPs      []string
+	liveIfaceIPs map[string]string
 	terminal     bool
 }
 
@@ -176,7 +177,7 @@ func preserveWorkloadFields(store *cache.Store, w *arkv1.Workload, preserveExist
 	if store == nil || w == nil {
 		return
 	}
-	prev, ok := store.GetWorkload(w.TenantId, w.Name)
+	prev, ok := store.GetWorkloadRaw(w.TenantId, w.Name)
 	if !ok || prev == nil {
 		return
 	}

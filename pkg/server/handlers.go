@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -515,44 +517,174 @@ func (s *services) CreateSubnet(ctx context.Context, req *connect.Request[arkv1.
 	return connect.NewResponse(&arkv1.CreateSubnetResponse{Subnet: sub, Receipt: resp.Receipt}), nil
 }
 
+var (
+	errSubnetNotFound    = errors.New("subnet not found in git")
+	errSubnetSeqOverflow = errors.New("subnet update sequence overflow")
+)
+
+func hasClusterActivityReadRole(id auth.Identity) bool {
+	for _, g := range id.Groups {
+		switch strings.TrimSpace(g) {
+		case "system:masters", "ark:admin", "ark:operator":
+			return true
+		}
+	}
+	return false
+}
+
+func isPluginActivityEvent(ev *arkv1.ActivityEvent) bool {
+	if ev == nil {
+		return false
+	}
+	for _, a := range ev.Actions {
+		if a == nil {
+			continue
+		}
+		if a.TargetKind == "Plugin" ||
+			a.ActionType == arkv1.ActionType_ACTION_TYPE_ENABLE_PLUGIN ||
+			a.ActionType == arkv1.ActionType_ACTION_TYPE_DISABLE_PLUGIN ||
+			a.ActionType == arkv1.ActionType_ACTION_TYPE_CONFIGURE_PLUGIN {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *services) UpdateSubnet(ctx context.Context, req *connect.Request[arkv1.UpdateSubnetRequest]) (*connect.Response[arkv1.UpdateSubnetResponse], error) {
 	sub, ok := s.store.GetSubnet(req.Msg.TenantId, req.Msg.Id)
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("subnet %s not found", req.Msg.Id))
 	}
-	sub.NatOutgoing = req.Msg.NatOutgoing
-	if req.Msg.SecurityRules != nil {
-		sub.SecurityRules = req.Msg.SecurityRules
+	p, err := adapters.ManifestPath(sub.TenantId, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	s.store.UpsertSubnet(sub)
-
-	p, _ := adapters.ManifestPath(sub.TenantId, arkv1.ResourceKind_RESOURCE_KIND_SUBNET, sub.Name)
-	y, _ := adapters.BuildSubnetYAML(sub.TenantId, sub.Name, map[string]any{
-		"id": sub.Id, "vpc_id": sub.VpcId, "cidr_block": sub.CidrBlock, "gateway_ip": sub.GatewayIp, "vlan_id": sub.VlanId, "mtu": sub.Mtu, "nat_outgoing": sub.NatOutgoing,
-	})
 	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), sub.TenantId,
+	var committedSeq uint64
+	committedSub := proto.Clone(sub).(*arkv1.Subnet)
+	committedSub.NatOutgoing = req.Msg.NatOutgoing
+	if req.Msg.SecurityRules != nil {
+		committedSub.SecurityRules = req.Msg.SecurityRules
+	}
+	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+		ctx, id.Actor, sourceIPFromContext(ctx), sub.TenantId, "",
 		"Update subnet "+sub.Name,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
 		&arkv1.ValidationTiming{PreflightUs: 80, DryRunMs: 4, ReconcileMs: 2},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_SECURITY_GROUP,
-			BadgeLabel: "UPDATE SUBNET",
-			TargetKind: "Subnet",
-			TargetName: sub.Name,
-			Summary:    fmt.Sprintf("Updated NAT/security rules for %s", sub.Name),
-			StateLabel: "Synced",
-		}},
-		[]gitengine.BundleOp{{Path: p, Content: y}},
+		nil,
+		func(_ string, curFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			raw, exists := curFiles[p]
+			if !exists {
+				return nil, errSubnetNotFound
+			}
+			doc, pErr := adapters.ParseManifest(raw)
+			if pErr != nil {
+				return nil, pErr
+			}
+			var curSeq uint64
+			if doc.Metadata.Annotations != nil {
+				if rawSeq := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/update-seq"]); rawSeq != "" {
+					parsed, parseErr := strconv.ParseUint(rawSeq, 10, 64)
+					if parseErr != nil || parsed == 0 {
+						return nil, fmt.Errorf("invalid ark.cloud/update-seq %q", rawSeq)
+					}
+					curSeq = parsed
+				}
+			}
+			if curSeq == math.MaxUint64 {
+				return nil, errSubnetSeqOverflow
+			}
+			nextSeq := curSeq + 1
+			specID := committedSub.Id
+			vpcID := committedSub.VpcId
+			cidr := committedSub.CidrBlock
+			gw := committedSub.GatewayIp
+			vlanID := committedSub.VlanId
+			mtu := committedSub.Mtu
+			if doc.Metadata.Annotations != nil {
+				if v := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/resource-id"]); v != "" {
+					specID = v
+				}
+				if v := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/vpc-id"]); v != "" {
+					vpcID = v
+				}
+				if v := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/cidr-block"]); v != "" {
+					cidr = v
+				}
+				if v := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/gateway-ip"]); v != "" {
+					gw = v
+				}
+				if rawVlan := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/vlan-id"]); rawVlan != "" {
+					if parsed, parseErr := strconv.ParseUint(rawVlan, 10, 32); parseErr == nil {
+						vlanID = uint32(parsed)
+					}
+				}
+				if rawMTU := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/mtu"]); rawMTU != "" {
+					if parsed, parseErr := strconv.ParseUint(rawMTU, 10, 32); parseErr == nil {
+						mtu = uint32(parsed)
+					}
+				}
+			}
+			if v := strFromMap(doc.Spec, "vpc"); v != "" {
+				vpcID = v
+			} else if v := strFromMap(doc.Spec, "vpc_id"); v != "" {
+				vpcID = v
+			}
+			if v := strFromMap(doc.Spec, "cidrBlock"); v != "" {
+				cidr = v
+			} else if v := strFromMap(doc.Spec, "cidr_block"); v != "" {
+				cidr = v
+			}
+			if v := strFromMap(doc.Spec, "gateway"); v != "" {
+				gw = v
+			} else if v := strFromMap(doc.Spec, "gateway_ip"); v != "" {
+				gw = v
+			}
+			if v := intFromMap(doc.Spec, "vlan_id"); v > 0 {
+				vlanID = uint32(v)
+			}
+			if v := intFromMap(doc.Spec, "mtu"); v > 0 {
+				mtu = uint32(v)
+			}
+			y, yErr := adapters.BuildSubnetYAML(committedSub.TenantId, committedSub.Name, map[string]any{
+				"id": specID, "vpc_id": vpcID, "cidr_block": cidr, "gateway_ip": gw, "vlan_id": vlanID, "mtu": mtu, "nat_outgoing": req.Msg.NatOutgoing, "update_seq": nextSeq,
+			})
+			if yErr != nil {
+				return nil, yErr
+			}
+			committedSeq = nextSeq
+			committedSub.VpcId = vpcID
+			committedSub.CidrBlock = cidr
+			committedSub.GatewayIp = gw
+			committedSub.VlanId = vlanID
+			committedSub.Mtu = mtu
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{{Path: p, Content: y}},
+				Actions: []*arkv1.ActionItem{{
+					ActionType: arkv1.ActionType_ACTION_TYPE_UPDATE_SECURITY_GROUP,
+					BadgeLabel: "UPDATE SUBNET",
+					TargetKind: "Subnet",
+					TargetName: committedSub.Name,
+					Summary:    fmt.Sprintf("Updated NAT/security rules for %s", committedSub.Name),
+					StateLabel: "Synced",
+				}},
+			}, nil
+		},
 	)
 	if err != nil {
+		if errors.Is(err, errSubnetNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, err)
+		}
+		if errors.Is(err, errSubnetSeqOverflow) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	s.store.UpsertSubnetWithSeq(committedSub, true, committedSeq)
 	s.store.RecordActivity(ev)
-	s.notifyPostCommit(ctx, rev.Id, sub.TenantId, []string{p})
+	s.notifyPostCommit(ctx, rev.Id, committedSub.TenantId, []string{p})
 	return connect.NewResponse(&arkv1.UpdateSubnetResponse{
-		Subnet:  sub,
+		Subnet:  committedSub,
 		Receipt: &arkv1.MutationReceipt{Revision: rev, Timing: ev.Timing, ActivityId: ev.Id},
 	}), nil
 }
@@ -979,8 +1111,23 @@ func (s *services) CreateJoinToken(_ context.Context, req *connect.Request[arkv1
 	return connect.NewResponse(resp), nil
 }
 
-func (s *services) ListActivities(_ context.Context, req *connect.Request[arkv1.ListActivitiesRequest]) (*connect.Response[arkv1.ListActivitiesResponse], error) {
-	events, err := s.engine.ListActivities(req.Msg.TenantId, req.Msg.Query, req.Msg.ActionFilter, req.Msg.Limit)
+func (s *services) ListActivities(ctx context.Context, req *connect.Request[arkv1.ListActivitiesRequest]) (*connect.Response[arkv1.ListActivitiesResponse], error) {
+	reqTenant := strings.TrimSpace(req.Msg.TenantId)
+	id := auth.FromContext(ctx)
+	if (s.requireAuth || id.Authenticated) &&
+		(reqTenant == "" || strings.EqualFold(reqTenant, "system") || strings.EqualFold(reqTenant, "ark-system")) &&
+		!hasClusterActivityReadRole(id) {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("cluster-wide or system activity listing requires admin or operator role"))
+	}
+	var events []*arkv1.ActivityEvent
+	var err error
+	if strings.EqualFold(reqTenant, "system") &&
+		strings.EqualFold(strings.TrimSpace(req.Msg.Query), "plugin") &&
+		req.Msg.ActionFilter == arkv1.ActionType_ACTION_TYPE_UNSPECIFIED {
+		events, err = s.engine.ListActivitiesFiltered("system", "", arkv1.ActionType_ACTION_TYPE_UNSPECIFIED, req.Msg.Limit, isPluginActivityEvent)
+	} else {
+		events, err = s.engine.ListActivities(reqTenant, req.Msg.Query, req.Msg.ActionFilter, req.Msg.Limit)
+	}
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
@@ -2050,7 +2197,7 @@ func (s *services) applyTransactionCoreWithCloudInit(
 				if s.batchWatchdog == nil && opCopy.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
 					priorIPSet := extractRuntimeSpecIPs(priorSpec)
 					if len(priorIPSet) == 0 && (opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_VIRTUAL_MACHINE || opCopy.Kind == arkv1.ResourceKind_RESOURCE_KIND_POD) {
-						if existing, ok := s.store.GetWorkload(tenant, opCopy.TargetName); ok && existing.GetSpec() != nil {
+						if existing, ok := s.store.GetWorkloadRaw(tenant, opCopy.TargetName); ok && existing.GetSpec() != nil {
 							for _, nic := range existing.GetSpec().GetNics() {
 								if ip := strings.TrimSpace(nic.GetIpAddress()); ip != "" {
 									priorIPSet[ip] = struct{}{}

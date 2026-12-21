@@ -19,6 +19,7 @@ type PluginRuntimeObserver interface {
 type FaasRuntimeObserver interface {
 	OnArkFunctionUpsert(fn *arkv1.FaasFunction)
 	OnArkFunctionDelete(name string)
+	ReconcileArkFunctions(fns []*arkv1.FaasFunction)
 }
 
 func (s *ClusterSyncer) SetPluginRuntimeObserver(obs PluginRuntimeObserver) {
@@ -243,10 +244,9 @@ func (s *ClusterSyncer) onPluginSecretDelete(u *unstructured.Unstructured) {
 	obs.OnPluginSecretKeysUpdate(pluginID, seq, nil, "")
 }
 
-func (s *ClusterSyncer) onArkFunctionUpsert(u *unstructured.Unstructured) {
-	obs := s.getFaasRuntimeObserver()
-	if obs == nil || u == nil {
-		return
+func arkFunctionFromUnstructured(u *unstructured.Unstructured) *arkv1.FaasFunction {
+	if u == nil {
+		return nil
 	}
 	image, _, _ := unstructured.NestedString(u.Object, "spec", "image")
 	rc, _, _ := unstructured.NestedString(u.Object, "spec", "runtimeClassName")
@@ -271,7 +271,7 @@ func (s *ClusterSyncer) onArkFunctionUpsert(u *unstructured.Unstructured) {
 	case "DEGRADED", "FAILED":
 		phase = arkv1.FaasFunctionPhase_FAAS_FUNCTION_PHASE_DEGRADED
 	}
-	fn := &arkv1.FaasFunction{
+	return &arkv1.FaasFunction{
 		Name:                   u.GetName(),
 		Image:                  image,
 		RuntimeClassName:       rc,
@@ -286,7 +286,14 @@ func (s *ClusterSyncer) onArkFunctionUpsert(u *unstructured.Unstructured) {
 		StatusDetail:           detail,
 		CreatedAt:              timestamppb.New(u.GetCreationTimestamp().Time),
 	}
-	obs.OnArkFunctionUpsert(fn)
+}
+
+func (s *ClusterSyncer) onArkFunctionUpsert(u *unstructured.Unstructured) {
+	obs := s.getFaasRuntimeObserver()
+	if obs == nil || u == nil {
+		return
+	}
+	obs.OnArkFunctionUpsert(arkFunctionFromUnstructured(u))
 }
 
 func (s *ClusterSyncer) onArkFunctionDelete(u *unstructured.Unstructured) {

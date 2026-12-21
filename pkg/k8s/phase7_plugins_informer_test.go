@@ -43,12 +43,14 @@ func (s *spyPluginObserver) OnFluxPluginsKustomizationReady() {
 }
 
 type spyFaasObserver struct {
-	lastFn *arkv1.FaasFunction
-	del    string
+	lastFn     *arkv1.FaasFunction
+	del        string
+	reconciled []*arkv1.FaasFunction
 }
 
-func (s *spyFaasObserver) OnArkFunctionUpsert(fn *arkv1.FaasFunction) { s.lastFn = fn }
-func (s *spyFaasObserver) OnArkFunctionDelete(name string)            { s.del = name }
+func (s *spyFaasObserver) OnArkFunctionUpsert(fn *arkv1.FaasFunction)  { s.lastFn = fn }
+func (s *spyFaasObserver) OnArkFunctionDelete(name string)             { s.del = name }
+func (s *spyFaasObserver) ReconcileArkFunctions(fns []*arkv1.FaasFunction) { s.reconciled = fns }
 
 func TestFluxPluginsKustomizationRouting(t *testing.T) {
 	targets := kustomizationTargetsForPaths("ark-tenants", []string{"plugins/ext-dns-dhcp/helmrelease.yaml"})

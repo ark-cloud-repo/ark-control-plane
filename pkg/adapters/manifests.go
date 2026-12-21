@@ -1615,6 +1615,9 @@ func BuildSubnetYAML(tenant, name string, spec map[string]any) ([]byte, error) {
 	if mtu > 0 {
 		annotations["ark.cloud/mtu"] = strconv.Itoa(mtu)
 	}
+	if updateSeq := uint64ValAny(spec["update_seq"]); updateSeq > 0 {
+		annotations["ark.cloud/update-seq"] = strconv.FormatUint(updateSeq, 10)
+	}
 
 	k8sVPC := vpcID
 	if k8sVPC == "" {
@@ -2327,6 +2330,33 @@ func intValAny(v any) int {
 		return int(n)
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+func uint64ValAny(v any) uint64 {
+	switch n := v.(type) {
+	case uint64:
+		return n
+	case uint32:
+		return uint64(n)
+	case int:
+		if n > 0 {
+			return uint64(n)
+		}
+	case int64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case float64:
+		if n > 0 {
+			return uint64(n)
+		}
+	case string:
+		parsed, err := strconv.ParseUint(strings.TrimSpace(n), 10, 64)
 		if err == nil {
 			return parsed
 		}

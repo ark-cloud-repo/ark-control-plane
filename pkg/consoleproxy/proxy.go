@@ -119,10 +119,17 @@ func (p *Proxy) checkOrigin(r *http.Request) bool {
 	if allowed["*"] || allowed[origin] {
 		return true
 	}
-	if u, err := url.Parse(origin); err == nil && u.Host != "" && u.Host == r.Host {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
 		return true
 	}
-	return false
+	return r.TLS == nil && strings.EqualFold(u.Scheme, "http")
 }
 
 func (p *Proxy) IssueTicket(tenantID, workloadID string, kind arkv1.ConsoleKind, containerName string) (string, time.Time, error) {

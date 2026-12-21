@@ -3,13 +3,13 @@ kind: PluginManifest
 metadata:
   id: faas-kata
   displayName: Kata Serverless FaaS
-  version: 1.0.0
+  version: 1.0.1
   description: Scale-to-zero MicroVM-isolated serverless functions powered by Kata Containers.
 spec:
   helmChart:
     repository: oci://ghcr.io/ark-cloud-repo/charts/faas-kata
     name: faas-kata
-    version: 1.0.0
+    version: 1.0.1
     namespace: ark-plugins
   requiredCapabilities:
     - kubevirt-read

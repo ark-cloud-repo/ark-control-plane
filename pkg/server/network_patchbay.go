@@ -40,7 +40,7 @@ func (s *services) RewireWorkloadNic(ctx context.Context, req *connect.Request[a
 	}
 
 	tenant := adapters.NormalizeTenant(req.Msg.TenantId)
-	existing, ok := s.store.GetWorkload(tenant, req.Msg.WorkloadId)
+	existing, ok := s.store.GetWorkloadRaw(tenant, req.Msg.WorkloadId)
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
 	}

@@ -321,6 +321,7 @@ func main() {
 	} else if recovered > 0 {
 		log.Printf("recovered %d pending batch reconciliation(s)", recovered)
 	}
+	watchdog.ReconcileStoreActivityStatusesFromGit(engine, store)
 
 	var syncer *k8s.ClusterSyncer
 	var nodesSyncedFn func() bool

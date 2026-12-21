@@ -288,6 +288,32 @@ func (b *Bridge) OnArkFunctionDelete(name string) {
 	b.publishDelete(strings.TrimSpace(name))
 }
 
+func (b *Bridge) ReconcileArkFunctions(fns []*arkv1.FaasFunction) {
+	if b == nil {
+		return
+	}
+	seen := make(map[string]bool, len(fns))
+	for _, fn := range fns {
+		if fn == nil || strings.TrimSpace(fn.Name) == "" {
+			continue
+		}
+		name := strings.TrimSpace(fn.Name)
+		seen[name] = true
+		b.publishUpsert(fn)
+	}
+	b.mu.RLock()
+	var stale []string
+	for name := range b.cache {
+		if !seen[name] {
+			stale = append(stale, name)
+		}
+	}
+	b.mu.RUnlock()
+	for _, name := range stale {
+		b.publishDelete(name)
+	}
+}
+
 func (b *Bridge) cachedFunctions() []*arkv1.FaasFunction {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

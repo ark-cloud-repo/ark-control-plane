@@ -15,6 +15,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	rawOwnerVMUID := extractOwnerUIDByKind(u, "VirtualMachine")
 	rawVMIGen := extractRuntimeGeneration(u)
 	rawVMIIPs := extractVMILiveIPs(u)
+	vmiIfaceIPs := extractVMILiveInterfaceIPs(u)
 	ownerVMUID := rawOwnerVMUID
 	vmiGen := rawVMIGen
 	vmiVCPU := extractVMIVCPU(u)
@@ -47,6 +48,9 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	if len(vmiIPs) == 0 && hasMeta && len(prevMeta.liveIPs) > 0 {
 		vmiIPs = prevMeta.liveIPs
 	}
+	if len(vmiIfaceIPs) == 0 && hasMeta && len(prevMeta.liveIfaceIPs) > 0 {
+		vmiIfaceIPs = prevMeta.liveIfaceIPs
+	}
 	if vmiTime.IsZero() && hasMeta {
 		vmiTime = prevMeta.creationTime
 	}
@@ -58,6 +62,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		vcpu:         vmiVCPU,
 		creationTime: vmiTime,
 		liveIPs:      vmiIPs,
+		liveIfaceIPs: vmiIfaceIPs,
 		terminal:     isTerminal,
 	}
 	for pk, pod := range rt.launcherPods {
@@ -194,6 +199,7 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 	hasPending := len(rt.pendingFailures) > 0
 	vmPresent := rt.vmPresent
 	vmDeleted := rt.vmDeleted
+	vmiMatchesCurrentVM := rt.vmUID == "" || ownerVMUID == "" || ownerVMUID == rt.vmUID
 	var traceAdapter *informerTraceAdapter
 	if s.traceAdapter != nil && s.traceAdapter.matchesVM(tenant, vmName) {
 		traceAdapter = s.traceAdapter
@@ -211,14 +217,18 @@ func (s *ClusterSyncer) onVMIUpsert(u *unstructured.Unstructured) {
 		_ = s.flushInformerTrace(traceAdapter)
 	}
 
-	if !isTerminal && len(vmiIPs) > 0 {
-		if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs, allowSynthesizeNICs); synthesized {
-			s.mu.Lock()
-			if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {
-				curRT.synthesizedStoreNICs = true
-				curRT.synthesizedStoreIPs = append([]string(nil), vmiIPs...)
+	if vmiMatchesCurrentVM {
+		if !isTerminal && (len(vmiIfaceIPs) > 0 || len(vmiIPs) > 0 || nodeName != "") {
+			if synthesized := s.syncStoreVMFromVMI(tenant, vmName, nodeName, vmiIPs, vmiIfaceIPs, allowSynthesizeNICs); synthesized {
+				s.mu.Lock()
+				if curRT := s.vmRuntime[tenant+"/"+vmName]; curRT != nil && len(curRT.desiredIPs) == 0 {
+					curRT.synthesizedStoreNICs = true
+					curRT.synthesizedStoreIPs = append([]string(nil), vmiIPs...)
+				}
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
+		} else if isTerminal && !hasActiveVMI && s.store != nil {
+			s.store.UpdateWorkloadRuntime(tenant, vmName, "", nil, true)
 		}
 	}
 
@@ -261,6 +271,9 @@ func (s *ClusterSyncer) onVMIDelete(u *unstructured.Unstructured) {
 		_ = s.flushInformerTrace(traceAdapter)
 	}
 
+	if !hasActiveVMI && s.store != nil {
+		s.store.UpdateWorkloadRuntime(tenant, vmName, "", nil, true)
+	}
 	s.emitVMRuntimeObservation(
 		tenant, vmName, ownerID,
 		flushedPending, hasActiveVMI, hasActivePods, hasPending, vmDeleted, vmPresent,
