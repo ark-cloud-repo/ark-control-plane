@@ -172,6 +172,11 @@ type batchTxState struct {
 	Reservation       *cache.BatchReservation
 }
 
+type pendingBatchStatusSync struct {
+	commitRevID string
+	reverted    bool
+}
+
 type BatchWatchdog struct {
 	mu                   sync.Mutex
 	store                *cache.Store
@@ -180,6 +185,7 @@ type BatchWatchdog struct {
 	recorder             *trace.Recorder
 	fluxTarget           FluxTargetConfig
 	runtime              map[string]*RuntimeBatchState
+	pendingStatusSync    map[string]pendingBatchStatusSync
 	nextCommitSeq        uint64
 	hooks                RuntimeBatchHooks
 	runtimePresence      RuntimePresenceChecker
@@ -224,6 +230,7 @@ func NewBatchWatchdog(store *cache.Store, engine *gitengine.Engine, val *validat
 			Path:              "tenants",
 		},
 		runtime:              make(map[string]*RuntimeBatchState),
+		pendingStatusSync:    make(map[string]pendingBatchStatusSync),
 		standaloneAutoSettle: false,
 		maxRollbackRetries:   3,
 		rollbackRetryDelay:   25 * time.Millisecond,
@@ -314,6 +321,97 @@ func batchReferenceRev(rec PendingBatchRecord) string {
 		return rev
 	}
 	return strings.TrimSpace(rec.RollbackRevID)
+}
+
+func (b *BatchWatchdog) persistAndPublishBatchStatus(batchID, commitRevID string, reverted bool) error {
+	var lastErr error
+	if b.engine != nil && strings.TrimSpace(batchID) != "" {
+		for attempt := 0; attempt < 3; attempt++ {
+			if reverted {
+				lastErr = b.engine.MarkPendingBatchReverted(batchID)
+			} else {
+				lastErr = b.engine.MarkPendingBatchSettled(batchID)
+			}
+			if lastErr == nil {
+				break
+			}
+		}
+		if lastErr != nil {
+			b.mu.Lock()
+			if b.pendingStatusSync == nil {
+				b.pendingStatusSync = make(map[string]pendingBatchStatusSync)
+			}
+			b.pendingStatusSync[batchID] = pendingBatchStatusSync{
+				commitRevID: commitRevID,
+				reverted:    reverted,
+			}
+			b.mu.Unlock()
+			return lastErr
+		}
+	}
+	b.mu.Lock()
+	delete(b.pendingStatusSync, batchID)
+	b.mu.Unlock()
+	if b.store != nil && strings.TrimSpace(commitRevID) != "" {
+		status := arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED
+		label := "Synced"
+		if reverted {
+			status = arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED
+			label = "Auto-Reverted"
+		}
+		b.store.UpdateActivityStatusByRevision(commitRevID, status, label)
+	}
+	return nil
+}
+
+func (b *BatchWatchdog) FlushPendingStatusSyncs() {
+	b.mu.Lock()
+	if len(b.pendingStatusSync) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	snapshot := make(map[string]pendingBatchStatusSync, len(b.pendingStatusSync))
+	for k, v := range b.pendingStatusSync {
+		snapshot[k] = v
+	}
+	b.mu.Unlock()
+	for batchID, entry := range snapshot {
+		_ = b.persistAndPublishBatchStatus(batchID, entry.commitRevID, entry.reverted)
+	}
+}
+
+func ReconcileStoreActivityStatusesFromGit(engine *gitengine.Engine, store *cache.Store) int {
+	if engine == nil || store == nil {
+		return 0
+	}
+	history, err := engine.ListPendingBatches()
+	if err != nil {
+		return 0
+	}
+	resolved := make(map[string]arkv1.ActivityStatus, len(history))
+	for _, entry := range history {
+		if !entry.Reverted && !entry.Settled {
+			continue
+		}
+		var rec PendingBatchRecord
+		if len(entry.Payload) == 0 || json.Unmarshal(entry.Payload, &rec) != nil {
+			continue
+		}
+		phase := strings.TrimSpace(rec.Phase)
+		revID := strings.TrimSpace(rec.CommitRevID)
+		if revID == "" && phase != "RollingBackRuntime" && phase != "Reverted" {
+			revID = strings.TrimSpace(entry.CommitRevID)
+		}
+		if revID == "" {
+			continue
+		}
+		if entry.Reverted {
+			resolved[revID] = arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED
+		} else if resolved[revID] != arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED {
+			resolved[revID] = arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED
+		}
+	}
+	return store.ReconcileResolvedActivityStatuses(resolved)
 }
 
 func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cache.BatchReservation) error {
@@ -505,10 +603,7 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 			_ = engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 		}
 		if phase == "Done" && len(supersededHere) > 0 {
-			_ = engine.MarkPendingBatchSettled(rec.BatchID)
-			if b.store != nil {
-				b.store.UpdateActivityStatusByRevision(rec.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
-			}
+			_ = b.persistAndPublishBatchStatus(rec.BatchID, rec.CommitRevID, false)
 		}
 	}
 	if hook != nil {
@@ -521,6 +616,7 @@ func (b *BatchWatchdog) RegisterCommittedBatch(rec PendingBatchRecord, res *cach
 }
 
 func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) {
+	b.FlushPendingStatusSyncs()
 	if b.engine == nil {
 		return 0, nil
 	}
@@ -597,7 +693,7 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 		rec := entry.rec
 		phase := entry.phase
 		if phase == "Reverted" {
-			_ = b.engine.MarkPendingBatchReverted(rec.BatchID)
+			_ = b.persistAndPublishBatchStatus(rec.BatchID, rec.CommitRevID, true)
 			continue
 		}
 
@@ -617,10 +713,7 @@ func (b *BatchWatchdog) RecoverPendingBatches(ctx context.Context) (int, error) 
 			}
 		}
 		if len(rec.Members) > 0 && activeMembers == 0 {
-			_ = b.engine.MarkPendingBatchSettled(rec.BatchID)
-			if b.store != nil {
-				b.store.UpdateActivityStatusByRevision(rec.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
-			}
+			_ = b.persistAndPublishBatchStatus(rec.BatchID, rec.CommitRevID, false)
 			continue
 		}
 
@@ -823,9 +916,9 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 		for _, sup := range superseded {
 			_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 		}
-		if phase == "Reverted" {
-			_ = b.engine.MarkPendingBatchReverted(batchID)
-		}
+	}
+	if phase == "Reverted" {
+		_ = b.persistAndPublishBatchStatus(batchID, snapshot.CommitRevID, true)
 	}
 	if hook != nil {
 		hook(snapshot, m, phase)
@@ -876,12 +969,11 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 	b.mu.Unlock()
 	if b.store != nil {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
-		b.store.UpdateActivityStatusByRevision(snapshot.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+	}
+	if err := b.persistAndPublishBatchStatus(batchID, snapshot.CommitRevID, false); err != nil {
+		return err
 	}
 	if b.engine != nil {
-		if err := b.engine.MarkPendingBatchSettled(batchID); err != nil {
-			return err
-		}
 		for _, sup := range superseded {
 			_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 		}
@@ -1112,10 +1204,9 @@ func (b *BatchWatchdog) CompleteRuntimeBatchRollback(ctx context.Context, batchI
 
 	if phase == "Reverted" && b.store != nil {
 		b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
-		b.store.UpdateActivityStatusByRevision(snapshot.CommitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED, "Auto-Reverted")
 	}
-	if phase == "Reverted" && b.engine != nil {
-		if err := b.engine.MarkPendingBatchReverted(batchID); err != nil {
+	if phase == "Reverted" {
+		if err := b.persistAndPublishBatchStatus(batchID, snapshot.CommitRevID, true); err != nil {
 			return "", err
 		}
 	}
@@ -1909,6 +2000,7 @@ func (b *BatchWatchdog) OnFluxKustomizationObserved(ctx context.Context, obs Flu
 }
 
 func (b *BatchWatchdog) OnRuntimeSyncComplete(ctx context.Context) {
+	b.FlushPendingStatusSyncs()
 	b.mu.Lock()
 	var rollbackIDs []string
 	var deleteIDs []string
@@ -1991,13 +2083,14 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 		if (reverted || len(superseded) > 0) && b.store != nil {
 			b.store.FlushDeferredIPReleases(b.IsIPHeldByActiveBatch)
 		}
-		if reverted && b.store != nil {
-			b.store.UpdateActivityStatusByRevision(batchCommitRev, arkv1.ActivityStatus_ACTIVITY_STATUS_AUTO_REVERTED, "Auto-Reverted")
-		}
 		if b.engine != nil {
 			for _, sup := range superseded {
 				_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 			}
+		}
+		if reverted {
+			_ = b.persistAndPublishBatchStatus(batchID, batchCommitRev, true)
+		} else if b.engine != nil {
 			_ = b.engine.MarkPendingBatchReverted(batchID)
 		}
 	}

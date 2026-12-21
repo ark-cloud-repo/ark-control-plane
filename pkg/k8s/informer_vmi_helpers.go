@@ -2,8 +2,6 @@ package k8s
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
@@ -72,39 +70,17 @@ func (s *ClusterSyncer) emitVMRuntimeObservation(
 	}
 }
 
-func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string, allowSynthesizeNICs bool) bool {
+func (s *ClusterSyncer) syncStoreVMFromVMI(tenant, vmName, nodeName string, vmiIPs []string, ifaceIPs map[string]string, allowSynthesizeNICs bool) bool {
 	if s.store == nil {
 		return false
 	}
-	cur, ok := s.store.GetWorkload(tenant, vmName)
-	if !ok || cur == nil {
-		return false
-	}
-	if nodeName != "" {
-		cur.NodeName = nodeName
-		if cur.Relations != nil {
-			cur.Relations.NodeId = nodeName
+	if allowSynthesizeNICs && len(vmiIPs) > 0 {
+		if s.store.SynthesizeWorkloadNICsIfUncommitted(tenant, vmName, nodeName, vmiIPs) {
+			return true
 		}
 	}
-	if cur.Spec == nil {
-		cur.Spec = &arkv1.WorkloadSpec{}
-	}
-	hasCommittedRev := cur.Revision != nil && strings.TrimSpace(cur.Revision.Id) != ""
-	synthesized := false
-	if allowSynthesizeNICs && !hasCommittedRev && len(cur.Spec.Nics) == 0 && len(vmiIPs) > 0 {
-		synthesized = true
-		for idx, ip := range vmiIPs {
-			nicName := fmt.Sprintf("eth%d", idx)
-			cur.Spec.Nics = append(cur.Spec.Nics, &arkv1.NetworkAttachment{
-				NicName:   nicName,
-				IpAddress: ip,
-			})
-		}
-	} else if len(cur.Spec.Nics) > 0 && cur.Spec.Nics[0].IpAddress == "" && len(vmiIPs) > 0 {
-		cur.Spec.Nics[0].IpAddress = vmiIPs[0]
-	}
-	s.store.UpsertWorkload(cur)
-	return synthesized
+	s.store.UpdateWorkloadRuntime(tenant, vmName, nodeName, ifaceIPs, false)
+	return false
 }
 
 func (s *ClusterSyncer) finishVMRuntimeDeletion(tenant, vmName, ownerID string, obs watchdog.RuntimeEventObserver) {

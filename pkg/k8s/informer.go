@@ -16,6 +16,7 @@ import (
 	"github.com/ark-cloud-os/ark-control-plane/pkg/watchdog"
 	arkv1 "github.com/ark-cloud-os/ark-proto/gen/go/ark/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -123,6 +124,8 @@ type ClusterSyncer struct {
 	pluginsFactory              dynamicinformer.DynamicSharedInformerFactory
 	faasFactory                 dynamicinformer.DynamicSharedInformerFactory
 	faasCancel                  context.CancelFunc
+	faasSynced                  k8scache.InformerSynced
+	faasStore                   k8scache.Store
 	pluginPodsByID              map[string]map[string]bool
 	pluginHelmSeqByID           map[string]uint64
 	pluginPodSeqByID            map[string]uint64
@@ -304,7 +307,7 @@ func NewClusterSyncerWithFluxNamespace(
 	if client != nil && hasGroupResource(disc, "faas.ark.cloudos.io/v1alpha1", "arkfunctions") {
 		fFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "ark-plugins", nil)
 		s.faasFactory = fFactory
-		s.register(fFactory, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
+		s.registerWithSyncTracking(fFactory, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete, false)
 	}
 	return s
 }
@@ -325,20 +328,38 @@ func hasGroupVersion(disc discovery.DiscoveryInterface, gv string) bool {
 	return err == nil && list != nil && len(list.APIResources) > 0
 }
 
-func hasGroupResource(disc discovery.DiscoveryInterface, gv, resource string) bool {
+type resourceProbeState int
+
+const (
+	resourceProbeUnknown resourceProbeState = iota
+	resourceProbePresent
+	resourceProbeAbsent
+)
+
+func probeGroupResource(disc discovery.DiscoveryInterface, gv, resource string) resourceProbeState {
 	if disc == nil {
-		return false
+		return resourceProbeUnknown
 	}
 	list, err := disc.ServerResourcesForGroupVersion(gv)
-	if err != nil || list == nil {
-		return false
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return resourceProbeAbsent
+		}
+		return resourceProbeUnknown
+	}
+	if list == nil {
+		return resourceProbeUnknown
 	}
 	for _, r := range list.APIResources {
 		if r.Name == resource {
-			return true
+			return resourceProbePresent
 		}
 	}
-	return false
+	return resourceProbeAbsent
+}
+
+func hasGroupResource(disc discovery.DiscoveryInterface, gv, resource string) bool {
+	return probeGroupResource(disc, gv, resource) == resourceProbePresent
 }
 
 func (s *ClusterSyncer) SetPreUpsertHookForTest(hook func(schema.GroupVersionResource, *unstructured.Unstructured)) {
@@ -352,6 +373,16 @@ func (s *ClusterSyncer) register(
 	gvr schema.GroupVersionResource,
 	upsert func(*unstructured.Unstructured),
 	del func(*unstructured.Unstructured),
+) {
+	s.registerWithSyncTracking(factory, gvr, upsert, del, true)
+}
+
+func (s *ClusterSyncer) registerWithSyncTracking(
+	factory dynamicinformer.DynamicSharedInformerFactory,
+	gvr schema.GroupVersionResource,
+	upsert func(*unstructured.Unstructured),
+	del func(*unstructured.Unstructured),
+	trackGlobalSync bool,
 ) {
 	inf := factory.ForResource(gvr).Informer()
 	runUpsert := func(u *unstructured.Unstructured) {
@@ -388,7 +419,9 @@ func (s *ClusterSyncer) register(
 	}
 	store := inf.GetStore()
 	s.mu.Lock()
-	s.synced = append(s.synced, syncedFn)
+	if trackGlobalSync {
+		s.synced = append(s.synced, syncedFn)
+	}
 	switch gvr {
 	case gvrVM:
 		s.vmSynced = syncedFn
@@ -411,6 +444,9 @@ func (s *ClusterSyncer) register(
 		s.nodeSynced = syncedFn
 	case gvrHelmRelease:
 		s.helmSynced = syncedFn
+	case gvrArkFunction:
+		s.faasSynced = syncedFn
+		s.faasStore = store
 	}
 	s.mu.Unlock()
 }
@@ -482,8 +518,13 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 		faasCtx, faasCancel := context.WithCancel(runCtx)
 		s.mu.Lock()
 		s.faasCancel = faasCancel
+		faasFn := s.faasSynced
+		faasStore := s.faasStore
 		s.mu.Unlock()
 		s.faasFactory.Start(faasCtx.Done())
+		if faasFn != nil && faasStore != nil {
+			go s.reconcileFaasAfterSync(faasCtx, faasFn, faasStore)
+		}
 	}
 	if !k8scache.WaitForCacheSync(syncCtx.Done(), s.synced...) {
 		if syncCtx.Err() != nil {
@@ -719,25 +760,56 @@ func (s *ClusterSyncer) reconcileFaasInformerLoop(ctx context.Context) {
 	}
 }
 
+func (s *ClusterSyncer) reconcileFaasAfterSync(ctx context.Context, syncedFn k8scache.InformerSynced, store k8scache.Store) {
+	if !k8scache.WaitForCacheSync(ctx.Done(), syncedFn) {
+		return
+	}
+	obs := s.getFaasRuntimeObserver()
+	if obs == nil || store == nil {
+		return
+	}
+	items := store.List()
+	fns := make([]*arkv1.FaasFunction, 0, len(items))
+	for _, obj := range items {
+		if u := toUnstructured(obj); u != nil {
+			if fn := arkFunctionFromUnstructured(u); fn != nil {
+				fns = append(fns, fn)
+			}
+		}
+	}
+	obs.ReconcileArkFunctions(fns)
+}
+
 func (s *ClusterSyncer) reconcileFaasInformer(ctx context.Context) {
 	if s.client == nil || s.disc == nil {
 		return
 	}
-	present := hasGroupResource(s.disc, "faas.ark.cloudos.io/v1alpha1", "arkfunctions")
+	state := probeGroupResource(s.disc, "faas.ark.cloudos.io/v1alpha1", "arkfunctions")
+	if state == resourceProbeUnknown {
+		return
+	}
 	s.mu.Lock()
 	active := s.faasFactory != nil
 	s.mu.Unlock()
-	if present && !active {
+	if state == resourceProbePresent && !active {
 		faasCtx, faasCancel := context.WithCancel(ctx)
 		ff := dynamicinformer.NewFilteredDynamicSharedInformerFactory(s.client, 0, "ark-plugins", nil)
-		s.register(ff, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete)
+		s.registerWithSyncTracking(ff, gvrArkFunction, s.onArkFunctionUpsert, s.onArkFunctionDelete, false)
 		s.mu.Lock()
 		s.faasFactory = ff
 		s.faasCancel = faasCancel
+		faasFn := s.faasSynced
+		faasStore := s.faasStore
 		s.mu.Unlock()
 		ff.Start(faasCtx.Done())
-	} else if !present && active {
+		if faasFn != nil && faasStore != nil {
+			go s.reconcileFaasAfterSync(faasCtx, faasFn, faasStore)
+		}
+	} else if state == resourceProbeAbsent && active {
 		s.stopFaasInformer()
+		if obs := s.getFaasRuntimeObserver(); obs != nil {
+			obs.ReconcileArkFunctions(nil)
+		}
 	}
 }
 
@@ -746,6 +818,8 @@ func (s *ClusterSyncer) stopFaasInformer() {
 	cancel := s.faasCancel
 	s.faasCancel = nil
 	s.faasFactory = nil
+	s.faasSynced = nil
+	s.faasStore = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -845,7 +919,7 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 	storeHasCommittedRev := false
 	storeHasZeroNICs := false
 	if s.store != nil {
-		if w, ok := s.store.GetWorkload(tenant, vmName); ok && w != nil && w.Spec != nil {
+		if w, ok := s.store.GetWorkloadRaw(tenant, vmName); ok && w != nil && w.Spec != nil {
 			storeHasSpec = true
 			storeHasCommittedRev = w.Revision != nil && strings.TrimSpace(w.Revision.Id) != ""
 			storeHasZeroNICs = len(w.Spec.Nics) == 0
@@ -971,7 +1045,7 @@ func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
 	eventIPs := extractVMDesiredIPs(u)
 	var prev *arkv1.Workload
 	if s.store != nil {
-		if cur, ok := s.store.GetWorkload(tenant, u.GetName()); ok && cur != nil {
+		if cur, ok := s.store.GetWorkloadRaw(tenant, u.GetName()); ok && cur != nil {
 			prev = cur
 		}
 	}

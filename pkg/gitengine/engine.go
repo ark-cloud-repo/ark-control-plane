@@ -914,6 +914,10 @@ func (e *Engine) commitTreeWithPendingLocked(
 }
 
 func (e *Engine) ListActivities(tenant, query string, filter arkv1.ActionType, limit uint32) ([]*arkv1.ActivityEvent, error) {
+	return e.ListActivitiesFiltered(tenant, query, filter, limit, nil)
+}
+
+func (e *Engine) ListActivitiesFiltered(tenant, query string, filter arkv1.ActionType, limit uint32, extra func(*arkv1.ActivityEvent) bool) ([]*arkv1.ActivityEvent, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -942,6 +946,9 @@ func (e *Engine) ListActivities(tenant, query string, filter arkv1.ActionType, l
 			return nil
 		}
 		if filter != arkv1.ActionType_ACTION_TYPE_UNSPECIFIED && !hasActionType(ev.Actions, filter) {
+			return nil
+		}
+		if extra != nil && !extra(ev) {
 			return nil
 		}
 		if q != "" && !matchesActivityQuery(ev, q) {

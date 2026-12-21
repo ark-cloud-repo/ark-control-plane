@@ -101,6 +101,48 @@ func extractVMILiveIPs(u *unstructured.Unstructured) []string {
 	return ips
 }
 
+func extractVMILiveInterfaceIPs(u *unstructured.Unstructured) map[string]string {
+	if u == nil {
+		return nil
+	}
+	ifaces, ok, _ := unstructured.NestedSlice(u.Object, "status", "interfaces")
+	if !ok || len(ifaces) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for idx, item := range ifaces {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(asString(m["name"]))
+		if name == "" && idx == 0 {
+			name = "default"
+		}
+		if name == "" {
+			continue
+		}
+		ip := firstCleanedIP(asString(m["ipAddress"]))
+		if ip == "" {
+			if rawList, ok := m["ipAddresses"].([]any); ok {
+				for _, entry := range rawList {
+					if cand := firstCleanedIP(asString(entry)); cand != "" {
+						ip = cand
+						break
+					}
+				}
+			}
+		}
+		if ip != "" {
+			out[name] = ip
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func extractPodLiveIPs(u *unstructured.Unstructured) []string {
 	if u == nil {
 		return nil
