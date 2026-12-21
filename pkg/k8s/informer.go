@@ -136,6 +136,8 @@ type ClusterSyncer struct {
 	dsSynced                    k8scache.InformerSynced
 	nodeSynced                  k8scache.InformerSynced
 	helmSynced                  k8scache.InformerSynced
+	helmStore                   k8scache.Store
+	pluginSecretStore           k8scache.Store
 	dvStore                     k8scache.Store
 	dsStore                     k8scache.Store
 	imageCMStore                k8scache.Store
@@ -444,6 +446,9 @@ func (s *ClusterSyncer) registerWithSyncTracking(
 		s.nodeSynced = syncedFn
 	case gvrHelmRelease:
 		s.helmSynced = syncedFn
+		s.helmStore = store
+	case gvrSecret:
+		s.pluginSecretStore = store
 	case gvrArkFunction:
 		s.faasSynced = syncedFn
 		s.faasStore = store
@@ -534,6 +539,7 @@ func (s *ClusterSyncer) StartWithSyncTimeout(runCtx, syncCtx context.Context) er
 	}
 	s.ReconcileObservedCatalogImages()
 	s.ReconcileStorageRuntime()
+	s.ReconcilePluginRuntime()
 	s.notifyRequiredInformersSynced()
 	if obs := s.getBatchObserver(); obs != nil {
 		obs.OnRuntimeSyncComplete(runCtx)
@@ -735,6 +741,7 @@ func (s *ClusterSyncer) watchPendingCRDs(ctx context.Context) {
 					go func() {
 						if helmFn != nil && k8scache.WaitForCacheSync(ctx.Done(), helmFn) {
 							s.ReconcileStorageRuntime()
+							s.ReconcilePluginRuntime()
 						}
 					}()
 				case "faas.ark.cloudos.io/v1alpha1":
@@ -1668,6 +1675,9 @@ func (s *ClusterSyncer) recomputeSubnetsForVpcLocked(vpcIDs ...string) {
 }
 
 func (s *ClusterSyncer) onSubnetUpsert(u *unstructured.Unstructured) {
+	if u == nil || u.GetDeletionTimestamp() != nil {
+		return
+	}
 	s.netMu.Lock()
 	defer s.netMu.Unlock()
 	id := resourceID(u)

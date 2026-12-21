@@ -421,6 +421,81 @@ func ValidateISCSIConfig(
 	return nil
 }
 
+func parseLocalPathMapFromYAML(raw []byte) []*arkv1.LocalPathNodeEntry {
+	if len(raw) == 0 {
+		return nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	data, _ := doc["data"].(map[string]any)
+	cfgJSON, _ := data["config.json"].(string)
+	if strings.TrimSpace(cfgJSON) == "" {
+		return nil
+	}
+	var parsed struct {
+		NodePathMap []struct {
+			Node  string   `json:"node"`
+			Paths []string `json:"paths"`
+		} `json:"nodePathMap"`
+	}
+	if err := json.Unmarshal([]byte(cfgJSON), &parsed); err != nil {
+		return nil
+	}
+	out := make([]*arkv1.LocalPathNodeEntry, 0, len(parsed.NodePathMap))
+	for _, entry := range parsed.NodePathMap {
+		out = append(out, &arkv1.LocalPathNodeEntry{Node: entry.Node, Paths: entry.Paths})
+	}
+	return out
+}
+
+func MergeLocalPathEntries(existing, incoming []*arkv1.LocalPathNodeEntry) ([]*arkv1.LocalPathNodeEntry, error) {
+	normIncoming, err := ValidateAndNormalizeLocalPathEntries(incoming)
+	if err != nil {
+		return nil, err
+	}
+	merged := make([]*arkv1.LocalPathNodeEntry, 0, len(existing)+len(normIncoming))
+	idxByNode := make(map[string]int, len(existing)+len(normIncoming))
+	seenByNode := make(map[string]map[string]struct{}, len(existing)+len(normIncoming))
+
+	addEntry := func(node string, paths []string) {
+		trimmedNode := strings.TrimSpace(node)
+		if trimmedNode == "" {
+			return
+		}
+		idx, exists := idxByNode[trimmedNode]
+		if !exists {
+			idx = len(merged)
+			idxByNode[trimmedNode] = idx
+			merged = append(merged, &arkv1.LocalPathNodeEntry{Node: trimmedNode})
+			seenByNode[trimmedNode] = make(map[string]struct{}, len(paths))
+		}
+		seen := seenByNode[trimmedNode]
+		for _, p := range paths {
+			clean := strings.TrimSpace(p)
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			merged[idx].Paths = append(merged[idx].Paths, clean)
+		}
+	}
+
+	for _, e := range existing {
+		if e != nil {
+			addEntry(e.Node, e.Paths)
+		}
+	}
+	for _, e := range normIncoming {
+		addEntry(e.Node, e.Paths)
+	}
+	return merged, nil
+}
+
 func RenderLocalPathConfigYAML(entries []*arkv1.LocalPathNodeEntry) ([]byte, error) {
 	return RenderLocalPathConfigYAMLPreserving(entries, nil)
 }

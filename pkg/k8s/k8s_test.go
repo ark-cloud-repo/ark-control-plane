@@ -57,6 +57,7 @@ func TestServerSideDryRunnerHTTPAndFake(t *testing.T) {
 		path   string
 		dryRun string
 		fm     string
+		force  string
 		user   string
 		groups []string
 	}
@@ -70,6 +71,7 @@ func TestServerSideDryRunnerHTTPAndFake(t *testing.T) {
 			path:   r.URL.Path,
 			dryRun: r.URL.Query().Get("dryRun"),
 			fm:     r.URL.Query().Get("fieldManager"),
+			force:  r.URL.Query().Get("force"),
 			user:   r.Header.Get("Impersonate-User"),
 			groups: r.Header.Values("Impersonate-Group"),
 		})
@@ -130,8 +132,8 @@ func TestServerSideDryRunnerHTTPAndFake(t *testing.T) {
 		if req.path != tc.wantPath {
 			t.Errorf("case %d: expected path %s, got %s", i, tc.wantPath, req.path)
 		}
-		if req.dryRun != "All" || req.fm != "ark-control-plane" {
-			t.Errorf("case %d: unexpected query dryRun=%q fieldManager=%q", i, req.dryRun, req.fm)
+		if req.dryRun != "All" || req.fm != "ark-control-plane" || req.force != "true" {
+			t.Errorf("case %d: unexpected query dryRun=%q fieldManager=%q force=%q", i, req.dryRun, req.fm, req.force)
 		}
 		if req.user != "alice@ark.io" || len(req.groups) != 2 {
 			t.Errorf("case %d: unexpected impersonation user=%q groups=%v", i, req.user, req.groups)
@@ -166,6 +168,143 @@ func TestServerSideDryRunnerHTTPAndFake(t *testing.T) {
 	}
 	if fakePatchAction == nil || fakePatchAction.GetName() != "vm-fake" || fakePatchAction.GetNamespace() != "prod-core" {
 		t.Fatalf("unexpected fake patch action: %+v", fakePatchAction)
+	}
+}
+
+func TestReconcilePluginRuntimeReplaysSecretsPodsAndHelmReleases(t *testing.T) {
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvrVM:                "VirtualMachineList",
+		gvrVMI:               "VirtualMachineInstanceList",
+		gvrPod:               "PodList",
+		gvrVpc:               "VpcList",
+		gvrSubnet:            "SubnetList",
+		gvrPVC:               "PersistentVolumeClaimList",
+		gvrNode:              "NodeList",
+		gvrStorageClass:      "StorageClassList",
+		gvrFluxKustomization: "KustomizationList",
+		gvrNamespace:         "NamespaceList",
+		gvrConfigMap:         "ConfigMapList",
+		gvrDataVolume:        "DataVolumeList",
+		gvrDataSource:        "DataSourceList",
+		gvrHelmRelease:       "HelmReleaseList",
+		gvrSecret:            "SecretList",
+	}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind)
+	fakeDisc := &fakediscovery.FakeDiscovery{Fake: &k8stesting.Fake{}}
+	fakeDisc.Resources = []*metav1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "configmaps"}, {Name: "secrets"}}},
+		{GroupVersion: "helm.toolkit.fluxcd.io/v2", APIResources: []metav1.APIResource{{Name: "helmreleases"}}},
+	}
+
+	ctx := context.Background()
+	_, _ = dynClient.Resource(gvrSecret).Namespace("ark-plugins").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]any{
+				"name":        "ark-plugin-ai-jev-mcp-secrets",
+				"namespace":   "ark-plugins",
+				"labels":      map[string]any{"ark.cloud/plugin-id": "ai-jev-mcp"},
+				"annotations": map[string]any{"ark.cloud/secret-revision": "rev-9"},
+			},
+			"data": map[string]any{"GEMINI_API_KEY": "a2V5"},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = dynClient.Resource(gvrPod).Namespace("ark-plugins").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "ai-jev-mcp-0",
+				"namespace": "ark-plugins",
+				"labels":    map[string]any{"ark.cloud/plugin-id": "ai-jev-mcp"},
+			},
+			"status": map[string]any{
+				"phase":      "Running",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = dynClient.Resource(gvrPod).Namespace("ark-plugins").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":              "ai-jev-mcp-terminating",
+				"namespace":         "ark-plugins",
+				"deletionTimestamp": "2026-12-20T00:00:00Z",
+				"labels":            map[string]any{"ark.cloud/plugin-id": "ai-jev-mcp"},
+			},
+			"status": map[string]any{
+				"phase":      "Running",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = dynClient.Resource(gvrHelmRelease).Namespace("ark-plugins").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata": map[string]any{
+				"name":       "ai-jev-mcp",
+				"namespace":  "ark-plugins",
+				"generation": int64(3),
+				"labels":     map[string]any{"ark.cloud/plugin-id": "ai-jev-mcp"},
+			},
+			"status": map[string]any{
+				"observedGeneration": int64(3),
+				"conditions":         []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)}},
+			},
+		},
+	}, metav1.CreateOptions{})
+	_, _ = dynClient.Resource(gvrHelmRelease).Namespace("csi-nfs").Create(ctx, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata":   map[string]any{"name": "csi-driver-nfs", "namespace": "csi-nfs"},
+		},
+	}, metav1.CreateOptions{})
+
+	syncer := NewClusterSyncerWithDiscovery(dynClient, fakeDisc, cache.NewStore(true), metav1.NamespaceAll)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := syncer.Start(runCtx); err != nil {
+		t.Fatalf("syncer Start: %v", err)
+	}
+
+	pObs := &spyPluginObserver{}
+	syncer.SetPluginRuntimeObserver(pObs)
+	syncer.ReconcilePluginRuntime()
+
+	if pObs.helmID != "ai-jev-mcp" || pObs.helmState != "Ready" || !pObs.helmReady {
+		t.Fatalf("expected ai-jev-mcp HelmRelease replayed, got %+v", pObs)
+	}
+	if pObs.podID != "ai-jev-mcp" || pObs.podReady != 1 || pObs.podDes != 1 {
+		t.Fatalf("expected 1/1 non-terminating plugin pod, got %+v", pObs)
+	}
+	if strings.Join(pObs.secKeys, ",") != "GEMINI_API_KEY" || pObs.secNonce != "rev-9" {
+		t.Fatalf("expected secret keys replayed, got %+v", pObs)
+	}
+}
+
+func TestOnSubnetUpsertIgnoresTerminatingSubnet(t *testing.T) {
+	store := cache.NewStore(true)
+	syncer := NewClusterSyncer(nil, store, "")
+	syncer.onSubnetUpsert(&unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "kubeovn.io/v1",
+			"kind":       "Subnet",
+			"metadata": map[string]any{
+				"name":              "sub-deleting",
+				"deletionTimestamp": "2026-12-20T00:00:00Z",
+				"annotations":       map[string]any{"ark.cloud/tenant": "prod-core"},
+			},
+			"spec": map[string]any{"vpc": "ovn-cluster", "cidrBlock": "10.20.99.0/24"},
+		},
+	})
+	if _, exists := store.GetSubnet("prod-core", "sub-deleting"); exists {
+		t.Fatal("expected terminating subnet to be ignored by onSubnetUpsert")
 	}
 }
 

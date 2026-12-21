@@ -17,10 +17,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 )
 
 type DynamicClientFactory func(cfg *rest.Config) (dynamic.Interface, error)
@@ -145,6 +146,7 @@ func (r *ServerSideDryRunner) ValidateTenantNamespace(ctx context.Context, tenan
 	}
 	opts := metav1.PatchOptions{
 		FieldManager: "ark-control-plane",
+		Force:        ptr.To(true),
 		DryRun:       []string{metav1.DryRunAll},
 	}
 	existing, getErr := dynClient.Resource(gvrNamespace).Get(ctx, ns, metav1.GetOptions{})
@@ -157,7 +159,7 @@ func (r *ServerSideDryRunner) ValidateTenantNamespace(ctx context.Context, tenan
 		if convErr != nil {
 			return false, fmt.Errorf("convert namespace dry-run manifest: %w", convErr)
 		}
-		if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); patchErr != nil {
+		if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, k8stypes.ApplyPatchType, nsJSON, opts); patchErr != nil {
 			return false, patchErr
 		}
 		return true, nil
@@ -169,7 +171,7 @@ func (r *ServerSideDryRunner) ValidateTenantNamespace(ctx context.Context, tenan
 	if convErr != nil {
 		return false, fmt.Errorf("convert namespace dry-run manifest: %w", convErr)
 	}
-	if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); patchErr != nil {
+	if _, patchErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, k8stypes.ApplyPatchType, nsJSON, opts); patchErr != nil {
 		return false, patchErr
 	}
 	return true, nil
@@ -227,9 +229,10 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 
 	opts := metav1.PatchOptions{
 		FieldManager: "ark-control-plane",
+		Force:        ptr.To(true),
 		DryRun:       []string{metav1.DryRunAll},
 	}
-	_, err = resClient.Patch(ctx, name, types.ApplyPatchType, payload, opts)
+	_, err = resClient.Patch(ctx, name, k8stypes.ApplyPatchType, payload, opts)
 	if err != nil && target.namespaced && !adapters.IsAutoManagedNamespaceExcluded(ns) && isMissingNamespaceError(err, ns) {
 		nsManifest, nsBuildErr := adapters.BuildNamespaceYAML(ns)
 		if nsBuildErr != nil {
@@ -239,7 +242,7 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		if nsConvErr != nil {
 			return fmt.Errorf("convert namespace dry-run manifest: %w", nsConvErr)
 		}
-		if _, nsErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, types.ApplyPatchType, nsJSON, opts); nsErr != nil {
+		if _, nsErr := dynClient.Resource(gvrNamespace).Patch(ctx, ns, k8stypes.ApplyPatchType, nsJSON, opts); nsErr != nil {
 			return nsErr
 		}
 		copyObj := obj.DeepCopy()
@@ -248,7 +251,7 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 		if mErr != nil {
 			return fmt.Errorf("marshal fallback dry-run payload: %w", mErr)
 		}
-		_, err = dynClient.Resource(target.gvr).Namespace("default").Patch(ctx, name, types.ApplyPatchType, fallbackPayload, opts)
+		_, err = dynClient.Resource(target.gvr).Namespace("default").Patch(ctx, name, k8stypes.ApplyPatchType, fallbackPayload, opts)
 		return err
 	}
 	if err != nil && kind == arkv1.ResourceKind_RESOURCE_KIND_SUBNET {
@@ -260,7 +263,7 @@ func (r *ServerSideDryRunner) DryRun(ctx context.Context, kind arkv1.ResourceKin
 			copyObj := obj.DeepCopy()
 			if setErr := unstructured.SetNestedField(copyObj.Object, "ovn-cluster", "spec", "vpc"); setErr == nil {
 				if fallbackPayload, mErr := json.Marshal(copyObj.Object); mErr == nil {
-					_, err = resClient.Patch(ctx, name, types.ApplyPatchType, fallbackPayload, opts)
+					_, err = resClient.Patch(ctx, name, k8stypes.ApplyPatchType, fallbackPayload, opts)
 				}
 			}
 		}
