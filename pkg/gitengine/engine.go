@@ -990,7 +990,43 @@ func (e *Engine) applyResolvedActivityStatusLocked(c *object.Commit, ev *arkv1.A
 				a.StateLabel = "Synced"
 			}
 		}
+		return
 	}
+	if e.allPendingBatchMembersSupersededLocked(payload.PendingBatchID, payload.PendingBatch) {
+		ev.Status = arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED
+		for _, a := range ev.Actions {
+			if a != nil {
+				a.StateLabel = "Synced"
+			}
+		}
+	}
+}
+
+func (e *Engine) allPendingBatchMembersSupersededLocked(batchID string, raw []byte) bool {
+	if len(raw) == 0 || strings.TrimSpace(batchID) == "" {
+		return false
+	}
+	var rec struct {
+		Members []struct {
+			TenantID   string             `json:"tenant_id"`
+			Kind       arkv1.ResourceKind `json:"kind"`
+			Name       string             `json:"name"`
+			Superseded bool               `json:"superseded"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil || len(rec.Members) == 0 {
+		return false
+	}
+	for _, m := range rec.Members {
+		if m.Superseded {
+			continue
+		}
+		key := fmt.Sprintf("%s|%s|%s", adapters.NormalizeTenant(m.TenantID), m.Kind.String(), strings.TrimSpace(m.Name))
+		if _, err := e.repo.Storer.Reference(supersededMemberRefName(batchID, key)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) GetActivity(tenant, activityID string) (*arkv1.ActivityEvent, error) {

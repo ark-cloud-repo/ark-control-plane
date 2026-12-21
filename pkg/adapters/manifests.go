@@ -1798,10 +1798,16 @@ func BuildNodeRolesYAML(tenant, name string, spec map[string]any) ([]byte, error
 		"ark.cloud/tenant":                  ns,
 		"kustomize.toolkit.fluxcd.io/prune": "disabled",
 	}
-	if len(roles) > 0 {
-		if encoded, err := marshalCompactJSON(roles); err == nil {
-			annotations["ark.cloud/roles"] = encoded
-		}
+	if roles == nil {
+		roles = []string{}
+	}
+	if encoded, err := marshalCompactJSON(roles); err == nil {
+		annotations["ark.cloud/roles"] = encoded
+	}
+	if rawSeq := strings.TrimSpace(stringVal(spec, "update_seq")); rawSeq != "" && rawSeq != "0" {
+		annotations["ark.cloud/update-seq"] = rawSeq
+	} else if seq := uint64ValAny(spec["update_seq"]); seq > 0 {
+		annotations["ark.cloud/update-seq"] = strconv.FormatUint(seq, 10)
 	}
 
 	doc := ManifestDocument{
@@ -2130,7 +2136,7 @@ func ExtractArkSpec(doc *ManifestDocument) map[string]any {
 			}
 		} else if rolesJSON := annVal(anns, "ark.cloud/roles"); rolesJSON != "" {
 			var parsed []string
-			if json.Unmarshal([]byte(rolesJSON), &parsed) == nil && len(parsed) > 0 {
+			if json.Unmarshal([]byte(rolesJSON), &parsed) == nil {
 				out["roles"] = stringSliceToAny(parsed)
 			}
 		} else if labelRoles := rolesFromNodeLabels(doc.Metadata.Labels); len(labelRoles) > 0 {
@@ -2856,17 +2862,21 @@ func rolesFromNodeLabels(labels map[string]string) []string {
 	if len(labels) == 0 {
 		return nil
 	}
+	labelActive := func(k string) bool {
+		v := strings.TrimSpace(strings.ToLower(labels[k]))
+		return v != "" && v != "false" && v != "0"
+	}
 	var roles []string
-	if labels["node-role.cloudos.io/controller"] != "" || labels["node-role.kubernetes.io/control-plane"] != "" {
+	if labelActive("node-role.cloudos.io/controller") || labelActive("node-role.kubernetes.io/control-plane") {
 		roles = append(roles, "CONTROLLER")
 	}
-	if labels["node-role.cloudos.io/network-gw"] != "" {
+	if labelActive("node-role.cloudos.io/network-gw") {
 		roles = append(roles, "NETWORK_GW")
 	}
-	if labels["node-role.cloudos.io/storage"] != "" {
+	if labelActive("node-role.cloudos.io/storage") {
 		roles = append(roles, "STORAGE")
 	}
-	if labels["node-role.cloudos.io/compute"] != "" || labels["node-role.kubernetes.io/worker"] != "" {
+	if labelActive("node-role.cloudos.io/compute") || labelActive("node-role.kubernetes.io/worker") {
 		roles = append(roles, "COMPUTE")
 	}
 	return roles

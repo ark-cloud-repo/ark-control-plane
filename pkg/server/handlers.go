@@ -205,14 +205,65 @@ func (s *services) DeleteWorkload(ctx context.Context, req *connect.Request[arkv
 	if existing.Kind == arkv1.WorkloadKind_WORKLOAD_KIND_POD {
 		resKind = arkv1.ResourceKind_RESOURCE_KIND_POD
 	}
-	op := &arkv1.TransactionOperation{
+	ops := []*arkv1.TransactionOperation{{
 		OperationId: "op-delete-workload",
 		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
 		Kind:        resKind,
 		TenantId:    existing.TenantId,
 		TargetName:  existing.Name,
+	}}
+	if s.engine != nil {
+		if files, err := s.engine.CurrentTreeFiles(); err == nil {
+			normTenant := adapters.NormalizeTenant(existing.TenantId)
+			fipPrefix := "tenants/" + normTenant + "/floating-ip/"
+			var paths []string
+			for p := range files {
+				if strings.HasPrefix(p, fipPrefix) && strings.HasSuffix(p, "/manifest.yaml") {
+					paths = append(paths, p)
+				}
+			}
+			sort.Strings(paths)
+			for i, p := range paths {
+				doc, pErr := adapters.ParseManifest(files[p])
+				if pErr != nil {
+					continue
+				}
+				wid := strings.TrimSpace(strFromMap(doc.Spec, "workload_id"))
+				if wid == "" && doc.Metadata.Annotations != nil {
+					wid = strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/workload-id"])
+				}
+				if wid != existing.Id && wid != existing.Name {
+					continue
+				}
+				fip := strings.TrimSpace(strFromMap(doc.Spec, "floating_ip"))
+				if fip == "" && doc.Metadata.Annotations != nil {
+					fip = strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/floating-ip"])
+				}
+				rest := strings.TrimPrefix(p, fipPrefix)
+				dirName := strings.TrimSuffix(rest, "/manifest.yaml")
+				if dirName == "" || strings.Contains(dirName, "/") {
+					dirName = doc.Metadata.Name
+				}
+				if fip == "" {
+					fip = dirName
+				}
+				specStruct, _ := structpb.NewStruct(map[string]any{
+					"workload_id": wid,
+					"nic_name":    strFromMap(doc.Spec, "nic_name"),
+					"floating_ip": fip,
+				})
+				ops = append(ops, &arkv1.TransactionOperation{
+					OperationId: fmt.Sprintf("op-delete-fip-%d", i),
+					Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
+					Kind:        arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP,
+					TenantId:    existing.TenantId,
+					TargetName:  dirName,
+					Spec:        specStruct,
+				})
+			}
+		}
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Delete %s %s", adapters.KindDisplayName(resKind), existing.Name), []*arkv1.TransactionOperation{op})
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Delete %s %s", adapters.KindDisplayName(resKind), existing.Name), ops)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +324,7 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 		tenant,
 		"",
 		fmt.Sprintf("%s %s", req.Msg.Action.String(), w.Name),
-		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED,
 		"",
 		&arkv1.ValidationTiming{PreflightUs: 40, DryRunMs: 1, ReconcileMs: 2},
 		onLeaseAcquired,
@@ -303,7 +354,7 @@ func (s *services) PowerActionWorkload(ctx context.Context, req *connect.Request
 					TargetName: w.Name,
 					Summary:    fmt.Sprintf("Power action %s on %s", req.Msg.Action.String(), w.Name),
 					Deltas:     []*arkv1.FieldDelta{{Field: "run_strategy", BeforeValue: beforeStrategy, AfterValue: targetRunStrategy}},
-					StateLabel: "Reconciling",
+					StateLabel: "Synced",
 				}},
 			}, nil
 		},
@@ -740,24 +791,83 @@ func (s *services) AttachFloatingIp(ctx context.Context, req *connect.Request[ar
 }
 
 func (s *services) ReleaseFloatingIp(ctx context.Context, req *connect.Request[arkv1.ReleaseFloatingIpRequest]) (*connect.Response[arkv1.ReleaseFloatingIpResponse], error) {
-	w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.WorkloadId)
-	if !ok {
-		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
+	normTenant := adapters.NormalizeTenant(req.Msg.TenantId)
+	targetName := strings.TrimSpace(req.Msg.FloatingIp)
+	workloadID := strings.TrimSpace(req.Msg.WorkloadId)
+	workloadLabel := workloadID
+	nicName := req.Msg.NicName
+	fipAddr := targetName
+	if w, ok := s.store.GetWorkload(req.Msg.TenantId, req.Msg.WorkloadId); ok {
+		normTenant = w.TenantId
+		workloadID = w.Id
+		workloadLabel = w.Name
+	} else {
+		foundOrphan := false
+		if s.engine != nil && fipAddr != "" {
+			if files, err := s.engine.CurrentTreeFiles(); err == nil {
+				fipPrefix := "tenants/" + normTenant + "/floating-ip/"
+				for p, raw := range files {
+					if !strings.HasPrefix(p, fipPrefix) || !strings.HasSuffix(p, "/manifest.yaml") {
+						continue
+					}
+					doc, pErr := adapters.ParseManifest(raw)
+					if pErr != nil {
+						continue
+					}
+					rest := strings.TrimPrefix(p, fipPrefix)
+					dirName := strings.TrimSuffix(rest, "/manifest.yaml")
+					docFIP := strings.TrimSpace(strFromMap(doc.Spec, "floating_ip"))
+					if docFIP == "" && doc.Metadata.Annotations != nil {
+						docFIP = strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/floating-ip"])
+					}
+					if docFIP != fipAddr && dirName != fipAddr && doc.Metadata.Name != fipAddr {
+						continue
+					}
+					if dirName != "" && !strings.Contains(dirName, "/") {
+						targetName = dirName
+					}
+					if docFIP != "" {
+						fipAddr = docFIP
+					}
+					if manifestWID := strings.TrimSpace(strFromMap(doc.Spec, "workload_id")); manifestWID != "" {
+						workloadID = manifestWID
+						if workloadLabel == "" {
+							workloadLabel = manifestWID
+						}
+					} else if doc.Metadata.Annotations != nil {
+						if annWID := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/workload-id"]); annWID != "" {
+							workloadID = annWID
+							if workloadLabel == "" {
+								workloadLabel = annWID
+							}
+						}
+					}
+					if nicName == "" {
+						nicName = strFromMap(doc.Spec, "nic_name")
+					}
+					foundOrphan = true
+					break
+				}
+			}
+		}
+		if !foundOrphan {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("workload %s not found", req.Msg.WorkloadId))
+		}
 	}
 	specStruct, _ := structpb.NewStruct(map[string]any{
-		"workload_id": w.Id,
-		"nic_name":    req.Msg.NicName,
-		"floating_ip": req.Msg.FloatingIp,
+		"workload_id": workloadID,
+		"nic_name":    nicName,
+		"floating_ip": fipAddr,
 	})
 	op := &arkv1.TransactionOperation{
 		OperationId: "op-release-fip",
 		Action:      arkv1.OperationAction_OPERATION_ACTION_DELETE,
 		Kind:        arkv1.ResourceKind_RESOURCE_KIND_FLOATING_IP,
-		TenantId:    w.TenantId,
-		TargetName:  req.Msg.FloatingIp,
+		TenantId:    normTenant,
+		TargetName:  targetName,
 		Spec:        specStruct,
 	}
-	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Release floating IP %s from %s", req.Msg.FloatingIp, w.Name), []*arkv1.TransactionOperation{op})
+	resp, err := s.applyTransaction(ctx, arkv1.TransactionMode_TRANSACTION_MODE_IMMEDIATE, fmt.Sprintf("Release floating IP %s from %s", fipAddr, workloadLabel), []*arkv1.TransactionOperation{op})
 	if err != nil {
 		return nil, err
 	}
@@ -1022,33 +1132,66 @@ func (s *services) UpdateNodeRoles(ctx context.Context, req *connect.Request[ark
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("node %s not found", req.Msg.Name))
 	}
-	node.Roles = req.Msg.Roles
-	s.store.UpsertNode(node)
 	roleStrs := make([]string, 0, len(req.Msg.Roles))
 	for _, r := range req.Msg.Roles {
 		roleStrs = append(roleStrs, r.String())
 	}
-	p, _ := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, node.Name)
-	y, _ := adapters.BuildNodeRolesYAML("system", node.Name, map[string]any{"id": node.Name, "roles": roleStrs})
+	p, err := adapters.ManifestPath("system", arkv1.ResourceKind_RESOURCE_KIND_NODE_ROLES, node.Name)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	id := auth.FromContext(ctx)
-	ev, rev, err := s.engine.CommitBundle(
-		ctx, id.Actor, sourceIPFromContext(ctx), "system",
+	var committedSeq uint64
+	ev, rev, _, err := s.engine.CommitWithLeaseCheck(
+		ctx, id.Actor, sourceIPFromContext(ctx), "system", "",
 		"Update roles for node "+node.Name,
 		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "",
 		&arkv1.ValidationTiming{PreflightUs: 50, DryRunMs: 3, ReconcileMs: 2},
-		[]*arkv1.ActionItem{{
-			ActionType: arkv1.ActionType_ACTION_TYPE_UPGRADE_NODE,
-			BadgeLabel: "NODE ROLES",
-			TargetKind: "NodeRoles",
-			TargetName: node.Name,
-			Summary:    fmt.Sprintf("Updated roles on %s", node.Name),
-			StateLabel: "Synced",
-		}},
-		[]gitengine.BundleOp{{Path: p, Content: y}},
+		nil,
+		func(_ string, curFiles map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
+			var curSeq uint64
+			if raw, exists := curFiles[p]; exists {
+				if doc, pErr := adapters.ParseManifest(raw); pErr == nil && doc.Metadata.Annotations != nil {
+					if rawSeq := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/update-seq"]); rawSeq != "" {
+						parsed, parseErr := strconv.ParseUint(rawSeq, 10, 64)
+						if parseErr != nil || parsed == 0 {
+							return nil, fmt.Errorf("invalid ark.cloud/update-seq %q", rawSeq)
+						}
+						curSeq = parsed
+					}
+				}
+			}
+			if curSeq == math.MaxUint64 {
+				return nil, fmt.Errorf("node role update sequence overflow for %s", node.Name)
+			}
+			nextSeq := curSeq + 1
+			y, bErr := adapters.BuildNodeRolesYAML("system", node.Name, map[string]any{
+				"id":         node.Name,
+				"roles":      roleStrs,
+				"update_seq": nextSeq,
+			})
+			if bErr != nil {
+				return nil, bErr
+			}
+			committedSeq = nextSeq
+			return &gitengine.LeaseCommitResult{
+				Ops: []gitengine.BundleOp{{Path: p, Content: y}},
+				Actions: []*arkv1.ActionItem{{
+					ActionType: arkv1.ActionType_ACTION_TYPE_UPGRADE_NODE,
+					BadgeLabel: "NODE ROLES",
+					TargetKind: "NodeRoles",
+					TargetName: node.Name,
+					Summary:    fmt.Sprintf("Updated roles on %s", node.Name),
+					StateLabel: "Synced",
+				}},
+			}, nil
+		},
 	)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	node.Roles = append([]arkv1.NodeRole(nil), req.Msg.Roles...)
+	s.store.UpsertNodeRolesWithSeq(node.Name, req.Msg.Roles, committedSeq)
 	s.store.RecordActivity(ev)
 	s.notifyPostCommit(ctx, rev.Id, "system", []string{p})
 	return connect.NewResponse(&arkv1.UpdateNodeRolesResponse{
