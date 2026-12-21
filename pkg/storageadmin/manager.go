@@ -1656,7 +1656,7 @@ func (m *Manager) DeleteStoragePool(
 	var committedDrainingSC []byte
 	if _, rev, _, err := m.engine.CommitWithLeaseCheck(
 		ctx, actor, sourceIP, "system", "", fmt.Sprintf("Drain storage pool %s", poolName),
-		arkv1.ActivityStatus_ACTIVITY_STATUS_RECONCILING, "", nil, nil,
+		arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "", nil, nil,
 		func(_ string, cur map[string][]byte, _ func(string) string) (*gitengine.LeaseCommitResult, error) {
 			if _, tomb := cur[TombstoneGitPath(poolName)]; tomb {
 				return nil, fmt.Errorf("%w: pool %q already tombstoned", ErrPoolTombstoned, poolName)

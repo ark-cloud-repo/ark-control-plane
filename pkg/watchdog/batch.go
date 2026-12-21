@@ -875,8 +875,9 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 	st.Record.Members[idx].ObservedCutover = true
 	m := st.Record.Members[idx]
 	var superseded []supersededMemberRef
+	var settledBatches []supersededSettledBatch
 	if st.Phase == "RollingBackRuntime" {
-		superseded = b.markSupersededPriorMembersForMemberLocked(st, m)
+		superseded, settledBatches = b.markSupersededPriorMembersForMemberLocked(st, m)
 		if m.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE || m.Action == arkv1.OperationAction_OPERATION_ACTION_UPDATE {
 			b.releaseMemberUnusedNewIPsLocked(m)
 		}
@@ -917,6 +918,13 @@ func (b *BatchWatchdog) ObserveMemberCutoverOrStop(_ context.Context, batchID, o
 			_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
 		}
 	}
+	if b.store != nil {
+		for _, sb := range settledBatches {
+			if strings.TrimSpace(sb.commitRevID) != "" {
+				b.store.UpdateActivityStatusByRevision(sb.commitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+			}
+		}
+	}
 	if phase == "Reverted" {
 		_ = b.persistAndPublishBatchStatus(batchID, snapshot.CommitRevID, true)
 	}
@@ -943,7 +951,7 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 			return fmt.Errorf("member %s has not completed observed runtime cutover or stop", m.Name)
 		}
 	}
-	superseded := b.markSupersededPriorMembersLocked(st)
+	superseded, settledBatches := b.markSupersededPriorMembersLocked(st)
 	st.Phase = "Done"
 	settledActiveIPs := make(map[batchTargetKey]map[string]bool)
 	for _, m := range st.Record.Members {
@@ -976,6 +984,13 @@ func (b *BatchWatchdog) SettleBatchReconcileSucceeded(_ context.Context, batchID
 	if b.engine != nil {
 		for _, sup := range superseded {
 			_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
+		}
+	}
+	if b.store != nil {
+		for _, sb := range settledBatches {
+			if strings.TrimSpace(sb.commitRevID) != "" {
+				b.store.UpdateActivityStatusByRevision(sb.commitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+			}
 		}
 	}
 	if hook != nil {
@@ -1273,22 +1288,37 @@ func (b *BatchWatchdog) hasPriorActiveBatchForMemberLocked(st *RuntimeBatchState
 	return false
 }
 
-func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) []supersededMemberRef {
-	if settled == nil {
-		return nil
-	}
-	var superseded []supersededMemberRef
-	for _, sm := range settled.Record.Members {
-		superseded = append(superseded, b.markSupersededPriorMembersForMemberLocked(settled, sm)...)
-	}
-	return superseded
+type supersededSettledBatch struct {
+	batchID     string
+	commitRevID string
 }
 
-func (b *BatchWatchdog) markSupersededPriorMembersForMemberLocked(settled *RuntimeBatchState, sm BatchMember) []supersededMemberRef {
-	if settled == nil || sm.Superseded {
-		return nil
+func (b *BatchWatchdog) markSupersededPriorMembersLocked(settled *RuntimeBatchState) ([]supersededMemberRef, []supersededSettledBatch) {
+	if settled == nil {
+		return nil, nil
 	}
 	var superseded []supersededMemberRef
+	var settledBatches []supersededSettledBatch
+	seenSettled := make(map[string]bool)
+	for _, sm := range settled.Record.Members {
+		sup, done := b.markSupersededPriorMembersForMemberLocked(settled, sm)
+		superseded = append(superseded, sup...)
+		for _, sb := range done {
+			if !seenSettled[sb.batchID] {
+				seenSettled[sb.batchID] = true
+				settledBatches = append(settledBatches, sb)
+			}
+		}
+	}
+	return superseded, settledBatches
+}
+
+func (b *BatchWatchdog) markSupersededPriorMembersForMemberLocked(settled *RuntimeBatchState, sm BatchMember) ([]supersededMemberRef, []supersededSettledBatch) {
+	if settled == nil || sm.Superseded {
+		return nil, nil
+	}
+	var superseded []supersededMemberRef
+	var settledBatches []supersededSettledBatch
 	for _, other := range b.runtime {
 		if other == nil || other == settled || other.CommitSeq >= settled.CommitSeq {
 			continue
@@ -1296,6 +1326,7 @@ func (b *BatchWatchdog) markSupersededPriorMembersForMemberLocked(settled *Runti
 		if other.Phase != "Monitoring" && other.Phase != "Degraded" {
 			continue
 		}
+		changed := false
 		for j := range other.Record.Members {
 			om := &other.Record.Members[j]
 			if om.Superseded {
@@ -1304,14 +1335,30 @@ func (b *BatchWatchdog) markSupersededPriorMembersForMemberLocked(settled *Runti
 			if om.Kind == sm.Kind && om.Name == sm.Name &&
 				adapters.NormalizeTenant(om.TenantID) == adapters.NormalizeTenant(sm.TenantID) {
 				om.Superseded = true
+				changed = true
 				superseded = append(superseded, supersededMemberRef{
 					batchID: other.Record.BatchID,
 					member:  *om,
 				})
 			}
 		}
+		if changed && len(other.Record.Members) > 0 {
+			allSuperseded := true
+			for _, cand := range other.Record.Members {
+				if !cand.Superseded {
+					allSuperseded = false
+					break
+				}
+			}
+			if allSuperseded {
+				settledBatches = append(settledBatches, supersededSettledBatch{
+					batchID:     other.Record.BatchID,
+					commitRevID: other.Record.CommitRevID,
+				})
+			}
+		}
 	}
-	return superseded
+	return superseded, settledBatches
 }
 
 func (b *BatchWatchdog) releaseSupersededPriorMembersLocked(superseded []supersededMemberRef, settledActiveIPs map[batchTargetKey]map[string]bool) {
@@ -2055,11 +2102,12 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 		reverted := false
 		var batchCommitRev string
 		var superseded []supersededMemberRef
+		var settledBatches []supersededSettledBatch
 		b.mu.Lock()
 		st2, ok := b.runtime[batchID]
 		if ok && st2 != nil && st2.Phase == "RollingBackRuntime" {
 			batchCommitRev = st2.Record.CommitRevID
-			superseded = b.markSupersededPriorMembersLocked(st2)
+			superseded, settledBatches = b.markSupersededPriorMembersLocked(st2)
 			restoredActiveIPs := make(map[batchTargetKey]map[string]bool)
 			for _, rm := range st2.Record.Members {
 				if rm.Superseded || rm.Action == arkv1.OperationAction_OPERATION_ACTION_CREATE {
@@ -2086,6 +2134,13 @@ func (b *BatchWatchdog) reconcileAbsentRollbackMembers(ctx context.Context, batc
 		if b.engine != nil {
 			for _, sup := range superseded {
 				_ = b.engine.MarkPendingBatchMemberSuperseded(sup.batchID, memberSupersededKey(sup.member))
+			}
+		}
+		if b.store != nil {
+			for _, sb := range settledBatches {
+				if strings.TrimSpace(sb.commitRevID) != "" {
+					b.store.UpdateActivityStatusByRevision(sb.commitRevID, arkv1.ActivityStatus_ACTIVITY_STATUS_APPLIED, "Synced")
+				}
 			}
 		}
 		if reverted {

@@ -967,6 +967,9 @@ func (s *ClusterSyncer) desiredVMSpecLocked(tenant, vmName string, rt *vmRuntime
 }
 
 func (s *ClusterSyncer) onVMUpsert(u *unstructured.Unstructured) {
+	if u == nil || u.GetDeletionTimestamp() != nil {
+		return
+	}
 	id := resourceID(u)
 	tenant := resourceTenant(u)
 	statusStr, _, _ := unstructured.NestedString(u.Object, "status", "printableStatus")
@@ -1915,19 +1918,28 @@ func (s *ClusterSyncer) onNodeUpsert(u *unstructured.Unstructured) {
 		activeSlot = anns["ark.cloud/active-slot"]
 	}
 
+	var liveSeq uint64
+	if anns != nil {
+		if rawSeq := strings.TrimSpace(anns["ark.cloud/update-seq"]); rawSeq != "" {
+			if parsed, err := strconv.ParseUint(rawSeq, 10, 64); err == nil {
+				liveSeq = parsed
+			}
+		}
+	}
+	nodeRoles := extractNodeRoles(u.GetLabels(), anns)
 	nodeMilli := parseCPUMilli(cpuStr)
-	s.store.UpsertNodeWithMilliCPU(&arkv1.Node{
+	s.store.UpsertNodeFromInformer(&arkv1.Node{
 		Name:           u.GetName(),
 		InternalIp:     internalIP,
 		TalosVersion:   talosVer,
 		K8SVersion:     kubeletVer,
 		ActiveSlot:     activeSlot,
-		Roles:          extractNodeRoles(u.GetLabels()),
+		Roles:          nodeRoles,
 		Ready:          ready,
 		Cordoned:       cordoned,
 		CpuCores:       uint32(nodeMilli / 1000),
 		MemoryTotalMib: parseMemoryMiB(memStr),
-	}, nodeMilli)
+	}, nodeMilli, liveSeq)
 	s.store.SetSingleNodeCluster(len(s.store.ListNodes()) <= 1)
 }
 
@@ -2749,15 +2761,47 @@ func extractVolumeAttachments(u *unstructured.Unstructured, isVM bool) []*arkv1.
 	return out
 }
 
-func extractNodeRoles(labels map[string]string) []arkv1.NodeRole {
+func extractNodeRoles(labels, annotations map[string]string) []arkv1.NodeRole {
+	if annotations != nil {
+		if rawRoles := strings.TrimSpace(annotations["ark.cloud/roles"]); rawRoles != "" {
+			var parsed []string
+			if json.Unmarshal([]byte(rawRoles), &parsed) == nil {
+				out := make([]arkv1.NodeRole, 0, len(parsed))
+				seen := make(map[arkv1.NodeRole]bool, len(parsed))
+				for _, r := range parsed {
+					var role arkv1.NodeRole
+					switch strings.ToUpper(strings.TrimSpace(r)) {
+					case "CONTROLLER", "NODE_ROLE_CONTROLLER", "CONTROL-PLANE":
+						role = arkv1.NodeRole_NODE_ROLE_CONTROLLER
+					case "NETWORK_GW", "NODE_ROLE_NETWORK_GW", "NETWORK-GW":
+						role = arkv1.NodeRole_NODE_ROLE_NETWORK_GW
+					case "STORAGE", "NODE_ROLE_STORAGE":
+						role = arkv1.NodeRole_NODE_ROLE_STORAGE
+					case "COMPUTE", "NODE_ROLE_COMPUTE", "WORKER":
+						role = arkv1.NodeRole_NODE_ROLE_COMPUTE
+					default:
+						continue
+					}
+					if !seen[role] {
+						seen[role] = true
+						out = append(out, role)
+					}
+				}
+				return out
+			}
+		}
+	}
 	if len(labels) == 0 {
 		return []arkv1.NodeRole{arkv1.NodeRole_NODE_ROLE_COMPUTE}
 	}
 	var roles []arkv1.NodeRole
 	hasAny := func(keys ...string) bool {
 		for _, k := range keys {
-			if _, ok := labels[k]; ok {
-				return true
+			if raw, ok := labels[k]; ok {
+				v := strings.TrimSpace(strings.ToLower(raw))
+				if v != "false" && v != "0" {
+					return true
+				}
 			}
 		}
 		return false

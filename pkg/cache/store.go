@@ -26,8 +26,8 @@ type NamespaceInfo struct {
 }
 
 type Store struct {
-	mu                sync.RWMutex
-	singleNodeCluster bool
+	mu                 sync.RWMutex
+	singleNodeCluster  bool
 	workloads          map[string]*arkv1.Workload
 	workloadMilliCPU   map[string]int64
 	workloadRuntimeIPs map[string]map[string]string
@@ -38,15 +38,17 @@ type Store struct {
 	subnetGen          map[string]uint64
 	subnetUpdateSeq    map[string]uint64
 	nextSubnetGen      uint64
-	volumes           map[string]*arkv1.Volume
-	snapshots         map[string]*arkv1.VolumeSnapshot
-	pools             map[string]*arkv1.StoragePool
-	nodes             map[string]*arkv1.Node
-	nodeMilliCPU      map[string]int64
-	nodeInternalIPs   map[string][]string
-	namespaces        map[string]NamespaceInfo
-	plugins           map[string]*arkv1.PluginManifest
-	activities        []*arkv1.ActivityEvent
+	volumes            map[string]*arkv1.Volume
+	snapshots          map[string]*arkv1.VolumeSnapshot
+	pools              map[string]*arkv1.StoragePool
+	nodes              map[string]*arkv1.Node
+	nodeMilliCPU       map[string]int64
+	nodeInternalIPs    map[string][]string
+	nodeRoleSeq        map[string]uint64
+	nodeRoleCommitted  map[string][]arkv1.NodeRole
+	namespaces         map[string]NamespaceInfo
+	plugins            map[string]*arkv1.PluginManifest
+	activities         []*arkv1.ActivityEvent
 
 	ipMu                 sync.Mutex
 	ipLocks              map[string]string
@@ -106,6 +108,8 @@ func NewStore(singleNode bool) *Store {
 		nodes:              make(map[string]*arkv1.Node),
 		nodeMilliCPU:       make(map[string]int64),
 		nodeInternalIPs:    make(map[string][]string),
+		nodeRoleSeq:        make(map[string]uint64),
+		nodeRoleCommitted:  make(map[string][]arkv1.NodeRole),
 		namespaces:         make(map[string]NamespaceInfo),
 		plugins:            make(map[string]*arkv1.PluginManifest),
 		ipLocks:            make(map[string]string),
@@ -966,8 +970,69 @@ func (s *Store) UpsertNode(n *arkv1.Node) {
 }
 
 func (s *Store) UpsertNodeWithMilliCPU(n *arkv1.Node, milliCPU int64) {
+	s.upsertNodeInternal(n, milliCPU, 0, true)
+}
+
+func (s *Store) UpsertNodeFromInformer(n *arkv1.Node, milliCPU int64, updateSeq uint64) {
+	s.upsertNodeInternal(n, milliCPU, updateSeq, false)
+}
+
+func (s *Store) UpsertNodeRolesWithSeq(name string, roles []arkv1.NodeRole, updateSeq uint64) {
+	rolesCopy := append([]arkv1.NodeRole(nil), roles...)
+	s.mu.Lock()
+	if s.nodeRoleSeq == nil {
+		s.nodeRoleSeq = make(map[string]uint64)
+	}
+	if s.nodeRoleCommitted == nil {
+		s.nodeRoleCommitted = make(map[string][]arkv1.NodeRole)
+	}
+	curSeq := s.nodeRoleSeq[name]
+	if curSeq > 0 && updateSeq < curSeq {
+		s.mu.Unlock()
+		return
+	}
+	if updateSeq > curSeq {
+		s.nodeRoleSeq[name] = updateSeq
+	}
+	s.nodeRoleCommitted[name] = rolesCopy
+	if n, ok := s.nodes[name]; ok && n != nil {
+		n.Roles = append([]arkv1.NodeRole(nil), rolesCopy...)
+	}
+	s.recomputeNodeCountsLocked()
+	s.mu.Unlock()
+}
+
+func (s *Store) GetNodeRoleUpdateSeq(name string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodeRoleSeq[name]
+}
+
+func (s *Store) upsertNodeInternal(n *arkv1.Node, milliCPU int64, updateSeq uint64, authoritative bool) {
 	clone := proto.Clone(n).(*arkv1.Node)
 	s.mu.Lock()
+	if s.nodeRoleSeq == nil {
+		s.nodeRoleSeq = make(map[string]uint64)
+	}
+	if s.nodeRoleCommitted == nil {
+		s.nodeRoleCommitted = make(map[string][]arkv1.NodeRole)
+	}
+	curSeq := s.nodeRoleSeq[clone.Name]
+	if !authoritative {
+		if committed, hasCommitted := s.nodeRoleCommitted[clone.Name]; hasCommitted && curSeq >= updateSeq {
+			clone.Roles = append([]arkv1.NodeRole(nil), committed...)
+		} else if curSeq > updateSeq {
+			if prev, ok := s.nodes[clone.Name]; ok && prev != nil {
+				clone.Roles = append([]arkv1.NodeRole(nil), prev.Roles...)
+			}
+		} else if updateSeq > curSeq {
+			s.nodeRoleSeq[clone.Name] = updateSeq
+			s.nodeRoleCommitted[clone.Name] = append([]arkv1.NodeRole(nil), clone.Roles...)
+		}
+	} else if updateSeq > curSeq {
+		s.nodeRoleSeq[clone.Name] = updateSeq
+		s.nodeRoleCommitted[clone.Name] = append([]arkv1.NodeRole(nil), clone.Roles...)
+	}
 	s.nodes[clone.Name] = clone
 	if milliCPU > 0 {
 		if s.nodeMilliCPU == nil {
@@ -2076,6 +2141,8 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	newVpcs := make(map[string]*arkv1.Vpc)
 	newSubnets := make(map[string]*arkv1.Subnet)
 	newSubnetSeq := make(map[string]uint64)
+	newNodeRoleSeq := make(map[string]uint64)
+	newNodeRoleCommitted := make(map[string][]arkv1.NodeRole)
 	newVolumes := make(map[string]*arkv1.Volume)
 	newIPLocks := make(map[string]string)
 
@@ -2217,6 +2284,50 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 				}
 				newIPLocks[fip] = owner
 			}
+		case "NodeRoles", "Node":
+			nodeName := strings.TrimSpace(doc.Metadata.Name)
+			if nodeName == "" {
+				nodeName = id
+			}
+			var parsedSeq uint64
+			if doc.Metadata.Annotations != nil {
+				if rawSeq := strings.TrimSpace(doc.Metadata.Annotations["ark.cloud/update-seq"]); rawSeq != "" {
+					p, pErr := strconv.ParseUint(rawSeq, 10, 64)
+					if pErr != nil || p == 0 {
+						return fmt.Errorf("node-roles %s invalid ark.cloud/update-seq %q: %v", nodeName, rawSeq, pErr)
+					}
+					parsedSeq = p
+				}
+			}
+			if rawRoles, exists := doc.Spec["roles"]; exists {
+				if roleStrs, ok := rawRoles.([]any); ok {
+					roles := make([]arkv1.NodeRole, 0, len(roleStrs))
+					seen := make(map[arkv1.NodeRole]bool, len(roleStrs))
+					for _, item := range roleStrs {
+						var role arkv1.NodeRole
+						switch strings.ToUpper(strings.TrimSpace(asString(item))) {
+						case "CONTROLLER", "NODE_ROLE_CONTROLLER", "CONTROL-PLANE":
+							role = arkv1.NodeRole_NODE_ROLE_CONTROLLER
+						case "NETWORK_GW", "NODE_ROLE_NETWORK_GW", "NETWORK-GW":
+							role = arkv1.NodeRole_NODE_ROLE_NETWORK_GW
+						case "STORAGE", "NODE_ROLE_STORAGE":
+							role = arkv1.NodeRole_NODE_ROLE_STORAGE
+						case "COMPUTE", "NODE_ROLE_COMPUTE", "WORKER":
+							role = arkv1.NodeRole_NODE_ROLE_COMPUTE
+						default:
+							continue
+						}
+						if !seen[role] {
+							seen[role] = true
+							roles = append(roles, role)
+						}
+					}
+					newNodeRoleCommitted[nodeName] = roles
+				}
+			}
+			if parsedSeq > 0 {
+				newNodeRoleSeq[nodeName] = parsedSeq
+			}
 		}
 	}
 
@@ -2242,6 +2353,13 @@ func (s *Store) SyncFromGitTree(files map[string][]byte, rev *arkv1.RevisionRef)
 	s.vpcs = newVpcs
 	s.subnets = newSubnets
 	s.subnetUpdateSeq = newSubnetSeq
+	s.nodeRoleSeq = newNodeRoleSeq
+	s.nodeRoleCommitted = newNodeRoleCommitted
+	for name, roles := range newNodeRoleCommitted {
+		if n, ok := s.nodes[name]; ok && n != nil {
+			n.Roles = append([]arkv1.NodeRole(nil), roles...)
+		}
+	}
 	s.volumes = newVolumes
 	s.recomputeSubnetCountsLocked()
 	s.recomputeNodeCountsLocked()
